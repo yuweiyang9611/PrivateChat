@@ -32,6 +32,12 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputTargetFilter.cs" Link="Agent\InputTargetFilter.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputController.cs" Link="Agent\InputController.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsoleOwnership.cs" Link="Agent\ConsoleOwnership.cs" />
+    <!-- 服务模式的键鼠线程（排队、全部松开、文字分段）和它挂的桌面（假的那个；真切桌面的 DesktopFollower 在 InputDesktop.cs，不编进来） -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputPump.cs" Link="Agent\InputPump.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopAttacher.cs" Link="Agent\DesktopAttacher.cs" />
+    <!-- 服务模式的桌面状态（现在在哪种界面上、能不能看 / 操作、围栏）和假的输入桌面文件（真电脑上看的那个在 SystemDesktopProbe.cs，不编进来） -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopGate.cs" Link="Agent\DesktopGate.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
   </ItemGroup>
 
   <!-- 被控端程序是 net11.0-windows 的 WinForms 程序，这个测试项目引用不了它。

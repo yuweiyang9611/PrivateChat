@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  codecFromAnnexB, CUSTOM_DEFAULT, CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, encode, Features, FrameType, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint,
-  normalizeVideoSettings, parseAgentFrame, Quality, scanCodeOf, SpecialKey, StatsFlags, Transport, TransportState, utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, WheelAccumulator,
+  codecFromAnnexB, CUSTOM_DEFAULT, CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, desktopKindName, DesktopReason, desktopReasonName, encode, Features, FrameType,
+  legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint, normalizeVideoSettings, parseAgentFrame, Quality, scanCodeOf, SpecialKey, StatsFlags, Transport, TransportState,
+  utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, ViewerFeatures, WheelAccumulator,
 } from './protocol'
 
 const buf = (bytes: number[]) => new Uint8Array(bytes).buffer
@@ -32,6 +33,25 @@ describe('Agent 帧解析（与 C# RemoteFrames 的布局一致）', () => {
     expect(parseAgentFrame(buf([0x0a, 1, 3]))).toEqual({ type: 'transport', state: TransportState.Realtime, generation: 3, detail: '' })
     expect(parseAgentFrame(new Uint8Array([0x0a, 2, 0, ...new TextEncoder().encode('连不上')]).buffer)).toEqual({ type: 'transport', state: TransportState.RealtimeFailed, generation: 0, detail: '连不上' })
     expect(parseAgentFrame(buf([0x0a, 1]))).toBeNull()
+  })
+
+  it('对方电脑在哪种界面上（Desktop）：段号、界面、标志、原因、新画面的时间戳，小端；不认识的界面、原因原样留着', () => {
+    // 段号 0x1234、UAC、能看 + 有新画面、原因 NotYet、时间戳 0x01020304（和 C# 的测试是同一串字节）
+    expect(parseAgentFrame(buf([0x0b, 0x34, 0x12, 1, 9, 1, 4, 3, 2, 1]))).toEqual({
+      type: 'desktop', epoch: 0x1234, kind: DesktopKind.SecurePrompt, see: true, operate: false, sas: false, fresh: true,
+      reason: DesktopReason.NotYet, fromTimestamp: 0x01020304,
+    })
+    expect(parseAgentFrame(buf([0x0b, 0xff, 0xff, 0, 6, 0, 0, 0, 0, 0]))).toMatchObject({ epoch: 0xffff, kind: DesktopKind.Normal, see: false, operate: true, sas: true, reason: 0 })
+    // 以后加的界面、原因：数原样留着，名字就是数本身
+    const later = parseAgentFrame(buf([0x0b, 1, 0, 42, 0, 99, 0, 0, 0, 0]))
+    expect(later).toMatchObject({ kind: 42, reason: 99 })
+    expect(desktopKindName(42)).toBe('42')
+    expect(desktopReasonName(99)).toBe('99')
+    expect(desktopKindName(DesktopKind.LockScreen)).toBe('LockScreen')
+    expect(desktopReasonName(DesktopReason.NotYet)).toBe('NotYet')
+    // 多出来的字节不管；太短的不解
+    expect(parseAgentFrame(buf([0x0b, 1, 0, 1, 1, 1, 0, 0, 0, 0, 7, 7]))).toMatchObject({ kind: 1, see: true })
+    expect(parseAgentFrame(buf([0x0b, 1, 0, 1, 1, 1, 0, 0, 0]))).toBeNull()
   })
 
   it('老版本被控端（0.6 及以前）发来的帧照样能解：没有的字段按 0 算', () => {
@@ -83,6 +103,16 @@ describe('控制端帧编码', () => {
     expect(Array.from(encode.maxFps(0))).toEqual([0x1f, 0])
     expect(Array.from(encode.maxFps(999))).toEqual([0x1f, 255])
     expect(Array.from(encode.maxFps(-2))).toEqual([0x1f, 0])
+  })
+
+  it('跟着对方电脑的界面走：ViewerHello（能做什么）、DesktopSeen（段号 u16，小端；和 C# 的字节一致）', () => {
+    expect(Array.from(encode.viewerHello(ViewerFeatures.FollowsDesktop))).toEqual([0x21, 1])
+    expect(Array.from(encode.viewerHello(ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop))).toEqual([0x21, 3])
+    expect(Array.from(encode.desktopSeen(0xabcd))).toEqual([0x22, 0xcd, 0xab])
+    expect(Array.from(encode.desktopSeen(0x10001))).toEqual([0x22, 1, 0]) // 只有 16 位
+    expect(FrameType.ViewerHello).toBe(0x21)
+    expect(FrameType.DesktopSeen).toBe(0x22)
+    expect(FrameType.Desktop).toBe(0x0b)
   })
 
   it('画质（SetVideo）：9 字节，模式、最大宽高、帧率、码率上限，小端', () => {

@@ -12,6 +12,14 @@ internal static class ConsoleSession
 
     public enum LockState { Unknown, Locked, Unlocked }
 
+    /// <summary>
+    /// 一个会话的锁屏标志、连接状态（WTS_CONNECTSTATE_CLASS：0 Active、1 Connected……；问不到 -1）、登录时间（问不到 null）。
+    /// </summary>
+    public readonly record struct SessionInfo(LockState Lock, int ConnectState, DateTime? LogonTime)
+    {
+        public static readonly SessionInfo Unknown = new(LockState.Unknown, -1, null);
+    }
+
     public static uint ActiveId() => Native.WTSGetActiveConsoleSessionId();
 
     public static uint CurrentProcessSession() => Native.ProcessIdToSessionId((uint)Environment.ProcessId, out var session) ? session : None;
@@ -20,19 +28,33 @@ internal static class ConsoleSession
     /// 这个会话锁没锁屏（WTSSessionInfoEx 的 SessionFlags；Windows 10 起 0 = 锁着、1 = 没锁）。
     /// Windows 11 锁屏时输入桌面的名字有时还是 "Default"，要靠这个才看得出来。问不到时 Unknown。
     /// </summary>
-    public static LockState Lock(uint sessionId)
+    public static LockState Lock(uint sessionId) => Info(sessionId).Lock;
+
+    /// <summary>
+    /// 一次 WTSQuerySessionInformation(WTSSessionInfoEx) 问到锁屏标志、连接状态、登录时间（desktop-watch 每 50 ms 问一次，所以只问一次）。
+    /// </summary>
+    public static SessionInfo Info(uint sessionId)
     {
-        if (!Native.WTSQuerySessionInformationW(IntPtr.Zero, sessionId, Native.WTSSessionInfoEx, out var buffer, out _) || buffer == 0) return LockState.Unknown;
+        if (!Native.WTSQuerySessionInformationW(IntPtr.Zero, sessionId, Native.WTSSessionInfoEx, out var buffer, out var bytes) || buffer == 0) return SessionInfo.Unknown;
         try
         {
-            // WTSINFOEXW：Level（DWORD），8 字节处起 WTSINFOEX_LEVEL1_W：SessionId、SessionState、SessionFlags
-            if (Marshal.ReadInt32(buffer) != 1) return LockState.Unknown;
-            return Marshal.ReadInt32(buffer, 16) switch
+            // WTSINFOEXW：Level（DWORD），8 字节处起 WTSINFOEX_LEVEL1_W：SessionId、SessionState（12）、SessionFlags（16）、
+            // 三个名字（WCHAR[33]、[21]、[18]），对齐到 8 字节后是 LogonTime（168，FILETIME）
+            if (Marshal.ReadInt32(buffer) != 1) return SessionInfo.Unknown;
+            var state = Marshal.ReadInt32(buffer, 12);
+            var flags = Marshal.ReadInt32(buffer, 16) switch
             {
                 Native.WTS_SESSIONSTATE_LOCK => LockState.Locked,
                 Native.WTS_SESSIONSTATE_UNLOCK => LockState.Unlocked,
                 _ => LockState.Unknown,
             };
+            DateTime? logon = null;
+            if (bytes >= Native.LogonTimeOffset + 8 && Marshal.ReadInt64(buffer, Native.LogonTimeOffset) is > 0 and var fileTime)
+            {
+                try { logon = DateTime.FromFileTimeUtc(fileTime); }
+                catch (ArgumentOutOfRangeException) { }
+            }
+            return new SessionInfo(flags, state, logon);
         }
         finally
         {
@@ -84,6 +106,7 @@ internal static class ConsoleSession
         public const int WTSSessionInfoEx = 25;
         public const int WTS_SESSIONSTATE_LOCK = 0;
         public const int WTS_SESSIONSTATE_UNLOCK = 1;
+        public const int LogonTimeOffset = 168;
 
         [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
         [DllImport("kernel32.dll")] public static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);

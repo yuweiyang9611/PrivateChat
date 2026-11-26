@@ -1,4 +1,7 @@
-import { codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, Transport, TransportState, type MonitorInfo, type QualityPreset, type VideoSettings } from './protocol'
+import {
+  codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, Transport, TransportState, ViewerFeatures,
+  type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
+} from './protocol'
 import { RemoteAudio } from './RemoteAudio'
 import { RemoteRealtime, pageVisible, realtimeSupported } from './RemoteRealtime'
 import { FrameRateGovernor } from './FrameRateGovernor'
@@ -51,6 +54,8 @@ export interface RemoteClientEvents {
   audio: (s: AudioState) => void
   /** 线路的状态变了。线路只由用户切；快速线路出了问题时带着 problem，页面据此提示用户 */
   line: (s: LineState, problem?: LineProblem) => void
+  /** 对方电脑现在在哪种界面上、为什么停了（被控端装成系统服务后才有；这边连上时说过 ViewerHello 才发） */
+  desktop: (d: DesktopState) => void
 }
 
 /**
@@ -505,6 +510,9 @@ export class RemoteClient {
         // 告诉它这边跟不上时会说（MaxFps，现在不限）：被控端 0.8.4 起收到过这一条才按最高 30 帧发，
         // 没收到（还没更新的旧页面）就照旧按 20 / 15 帧发，免得旧页面在慢设备上跟不上又说不出来
         this.send(encode.maxFps(0))
+        // 告诉它这边认得 Desktop 帧：对方电脑锁屏、弹出管理员确认时，它会说在哪种界面上、为什么停了（没说过的老页面只收到"已暂停"）。
+        // 这边还不回 DesktopSeen，所以不说 AcksDesktop：被控端在平常桌面以外不给看（见 ViewerFeatures）
+        this.send(encode.viewerHello(ViewerFeatures.FollowsDesktop))
         // 要不要走快速线路等它的 VideoConfig 来了再说（里面有它支不支持）
       }
     } catch {
@@ -565,6 +573,11 @@ export class RemoteClient {
         return
       case 'clipboard':
         this.on.clipboard?.(f.text)
+        return
+      case 'desktop':
+        this.on.desktop?.({
+          epoch: f.epoch, kind: f.kind, see: f.see, operate: f.operate, sas: f.sas, fresh: f.fresh, reason: f.reason, fromTimestamp: f.fromTimestamp,
+        })
         return
     }
   }

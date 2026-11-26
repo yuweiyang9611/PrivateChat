@@ -508,6 +508,15 @@ export default {
       unsupported: '这个浏览器不能显示远程画面，请用最新的 Chrome、Edge 或 Safari。',
       secureDesktop: '远程画面与操作已暂停',
       secureDesktopHint: '请对方在电脑上解锁或处理 Windows 安全提示。回到桌面后会自动恢复。',
+      // 对方电脑说了为什么停的（装成系统服务的远程协助程序才会说）
+      desktopHints: {
+        localOff: '这台电脑没打开「锁屏和管理员确认时也能远程」，请对方在电脑上处理。',
+        serverOff: '电脑的主人在网页上关掉了这个功能。',
+        needsUacConsent: '对方同意时没有勾「也允许处理管理员确认（UAC）」，请对方在电脑上点「是」或「否」。',
+        unattendedUacOff: '这台电脑只在电脑前的人同意并勾选时才允许处理管理员确认，请对方在电脑上点「是」或「否」。',
+        lockNeedsPin: '对方电脑锁着屏。锁屏时只有输了 PIN 或在免同意名单里的家人才能远程。',
+        localUser: '电脑前有人在用，你的键鼠先停一下。',
+      },
       captureFailed: '对方电脑截屏失败：{msg}',
       end: '结束',
       quality: '画质',

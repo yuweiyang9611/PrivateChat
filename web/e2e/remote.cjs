@@ -18,7 +18,10 @@
 // 截屏方式跟着环境变量 PRIVATECHAT_AGENT_CAPTURE 走（测试画面用不着；E2E_REAL_SCREEN=1 那一段会说用的是哪种，
 // 设成 dxgi 时还断言用上了桌面复制——锁着屏的电脑上跑不了这一段）。
 // E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑（--service-dev），另外多一段：主显示器的右半边装成管理员权限的窗口
-// （--test-elevated right），那上面的点击、按键、文字、特殊键不到对方电脑，移动和松开照样到，提醒只有一次。
+// （--test-elevated right），那上面的点击、按键、文字、特殊键不到对方电脑，移动和松开照样到，提醒只有一次；
+// 再发一段 20 KB 的长文字（服务模式在单独的键鼠线程上分段发），到对方电脑上要完整、顺序不乱；
+// 再用假的输入桌面（--test-desktop 文件）装成 UAC、锁屏、认不出来、换了用户：马上暂停并说明原因，暂停时绕过页面发的键鼠也到不了，
+// 回到桌面接着用；装成老网页（不说 ViewerHello）时和以前一样只看到"已暂停"。
 // 前提：compose 栈已启动，装有 Edge；用法：cd web && node e2e/remote.cjs [--agent-tls13] [--realtime] [--encoder hardware]
 // 对着另一套 compose 栈跑：E2E_BASE（网页地址）、E2E_COMPOSE（docker compose 命令，带 -p / -f）
 const fs = require('fs')
@@ -122,7 +125,24 @@ function startAgent(dir, consent, source = 'pattern', extraEnv = {}, extraArgs =
 
 function inputs(agent) {
   if (!fs.existsSync(agent.inputLog)) return []
-  return fs.readFileSync(agent.inputLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+  // 只读写完了的行（被控端可能正在写下一行：长文字一段一段地写，一会儿就是几百行）
+  const raw = fs.readFileSync(agent.inputLog, 'utf8')
+  return raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map((l) => JSON.parse(l))
+}
+
+/** 键鼠日志里连着的几行文字接成一段（服务模式在键鼠线程上分段发文字，每段最多 32 个字；普通模式一段就是一行） */
+function texts(list) {
+  const out = []
+  let run = null
+  for (const e of list) {
+    if (e.t === 'text') run = (run ?? '') + e.text
+    else if (run !== null) {
+      out.push(run)
+      run = null
+    }
+  }
+  if (run !== null) out.push(run)
+  return out
 }
 
 /** 画布上某个相对位置的像素（RGB） */
@@ -688,9 +708,9 @@ async function moveOnCanvas(page, fx, fy) {
   await admin.locator('.el-dropdown-menu__item', { hasText: 'Win 键' }).click()
   const typed = await until(() => {
     const list = inputs(agent)
-    return list.some((e) => e.t === 'text' && e.text === '你好，世界') && list.some((e) => e.t === 'key' && e.scan === 0xe05b) ? list : null
+    return texts(list).includes('你好，世界') && list.some((e) => e.t === 'key' && e.scan === 0xe05b) ? list : null
   }, 5000)
-  check('文字输入框发中文（输入法打好的字）', !!typed?.some((e) => e.t === 'text' && e.text === '你好，世界'))
+  check('文字输入框发中文（输入法打好的字）', !!typed && texts(typed).includes('你好，世界'))
   check('特殊键：Win 键', !!typed?.some((e) => e.t === 'key' && e.scan === 0xe05b && e.down))
 
   // 点在画面外的黑边上：不在对方电脑上点击
@@ -1068,7 +1088,7 @@ async function moveOnCanvas(page, fx, fy) {
     await admin.locator('[data-testid=remote-text]').press('Enter')
     const leftGot = await until(() => {
       const list = inputs(agent).slice(leftFrom)
-      return list.some((e) => e.t === 'text' && e.text === '左边的字') ? list : null
+      return texts(list).includes('左边的字') ? list : null
     }, 5000)
     const left = leftGot ?? inputs(agent).slice(leftFrom)
     check('左半边：点击、滚轮、按键、文字照样到对方电脑',
@@ -1114,8 +1134,200 @@ async function moveOnCanvas(page, fx, fy) {
       return list.some((e) => e.t === 'button' && e.button === 'Left' && !e.down) ? list : null
     }, 5000)
     check('回到左半边又能点了', !!back?.some((e) => e.t === 'button' && e.button === 'Left' && e.down), back ?? inputs(agent).slice(backFrom))
+
+    // 长文字（20 KB，带表情符号）：服务模式在单独的键鼠线程上一段一段发（每段最多 32 个字，一对代理项不拆开），
+    // 到对方电脑上要完整、顺序不乱。鼠标还在左半边（平常的窗口）
+    let longText = ''
+    for (let i = 0; Buffer.byteLength(longText) < 20 * 1024; i++) longText += `${i}号字😀`
+    const longFrom = inputs(agent).length
+    await admin.locator('[data-testid=remote-text]').fill(longText)
+    await admin.locator('[data-testid=remote-text]').press('Enter')
+    const longGot = await until(() => texts(inputs(agent).slice(longFrom)).includes(longText), 15000)
+    const longChunks = inputs(agent).slice(longFrom).filter((e) => e.t === 'text')
+    const longSplit = longChunks.filter((e) => e.text.length > 32 || /[\ud800-\udbff]$/.test(e.text) || /^[\udc00-\udfff]/.test(e.text))
+    check('20 KB 的长文字完整、按顺序到对方电脑（一段一段发，每段最多 32 个字，表情符号不拆开）',
+      !!longGot && longChunks.length > 1 && longSplit.length === 0,
+      { chars: longText.length, chunks: longChunks.length, badChunks: longSplit.slice(0, 3), got: texts(inputs(agent).slice(longFrom)).map((s) => s.length) })
     admin.off('websocket', countNotices)
     await endHere()
+  }
+
+  // ---- 服务模式：输入桌面换了（UAC、锁屏、认不出来）马上暂停、说清楚为什么；回到平常的桌面接着用（只在 E2E_AGENT_MODE=service-dev 时跑）----
+  // --test-desktop 文件：工作进程每次都读这个文件当作输入桌面（{name, locked, console, active, loggedOn, consent}，见 Platform/DesktopProbe.cs）。
+  // 这一步还不跟过去：平常桌面以外一律暂停，原因是"还不支持"（NotYet）；问不到锁屏标志的是认不出来（Unknown）。
+  // 暂停时控制端发的键鼠（这里绕过页面直接往连接上发）一样都到不了对方电脑；按着的键回到桌面后才松开（全部松开只在平常的桌面上发）。
+  // 没说过 ViewerHello 的老网页看到的和 0.8.12 一样（遮罩没有原因，也收不到 Desktop 帧）。控制台换了会话（切换用户）：远程结束，控制端看到原因
+  if (SERVICE_DEV) {
+    const desktopFile = path.join(dir, 'desktop.json')
+    const setDesktop = (state = {}) => fs.writeFileSync(desktopFile,
+      JSON.stringify({ name: 'Default', locked: false, console: true, active: true, loggedOn: true, consent: false, ...state }))
+    setDesktop()
+    // 记下这个页面的控制连接：页面暂停时自己不发键鼠，要绕过它直接发，看被控端自己挡不挡
+    await admin.addInitScript(() => {
+      const send = WebSocket.prototype.send
+      WebSocket.prototype.send = function (data) {
+        if (this.url.endsWith('/controller')) window.__controllerSocket = this
+        return send.call(this, data)
+      }
+    })
+    const sendRaw = (page, bytes) => page.evaluate((b) => {
+      const ws = window.__controllerSocket
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false
+      ws.send(new Uint8Array(b))
+      return true
+    }, bytes)
+    /** 暂停的遮罩（安全桌面那一种）：对方说的界面、原因、提示；没有遮罩是 null */
+    const coverNow = (page) => page.evaluate(() => {
+      const c = document.querySelector('[data-testid=remote-blocked][role=status]')
+      return c ? { kind: c.getAttribute('data-desktop-kind'), reason: c.getAttribute('data-desktop-reason'), hint: c.querySelector('[data-testid=remote-blocked-hint]')?.textContent ?? '' } : null
+    }).catch(() => null)
+    /** 等遮罩出来（want 不为空时要满足它）；返回遮罩和用了多久 */
+    const waitCover = async (page, want, timeout = 5000) => {
+      const t0 = Date.now()
+      const got = await until(async () => {
+        const c = await coverNow(page)
+        return c && (!want || want(c)) ? c : null
+      }, timeout, 20)
+      return { got, ms: Date.now() - t0 }
+    }
+    /** 等遮罩收起、画面接着出 */
+    const waitResumed = (page) => until(async () => !(await coverNow(page)) && (await shownFps(page)) >= 3, 10000, 50)
+    const defaultHint = '请对方在电脑上解锁或处理 Windows 安全提示'
+    const deskLines = (from) => agent.out.slice(from).match(/桌面：[^\r\n]*/g) ?? []
+
+    const deskMark = await controlWithHook({}, ['--test-desktop', desktopFile])
+    const deskStreaming = await until(async () => (await canvasSize(admin)) === '1280x720' && (await shownFps(admin)) >= 5, 20000)
+    const deskSeam = /测试：输入桌面按文件 .+ 来/.test(agent.out.slice(deskMark))
+    check('--test-desktop：远程控制照常开始，工作进程按文件看输入桌面；网页说了它认得对方电脑的界面（ViewerHello）',
+      !!deskStreaming && deskSeam && !(await coverNow(admin)) && agent.out.slice(deskMark).includes('控制端认得对方电脑的界面'),
+      { size: await canvasSize(admin), seam: agent.out.slice(deskMark).match(/测试：[^\r\n]*/g) ?? [], desk: deskLines(deskMark) })
+
+    // 先按住 Shift（之后暂停了也还按着）
+    const holdFrom = inputs(agent).length
+    await moveOnCanvas(admin, 0.25, 0.5)
+    await admin.mouse.down()
+    await admin.mouse.up()
+    await admin.keyboard.down('Shift')
+    const held = await until(() => inputs(agent).slice(holdFrom).some((e) => e.t === 'key' && e.scan === 0x2a && e.down), 5000)
+
+    // 换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停
+    const pauseMark = agent.out.length
+    const pauseFrom = inputs(agent).length
+    setDesktop({ name: 'Winlogon' })
+    const uac = await waitCover(admin, (c) => c.reason === 'NotYet')
+    check('输入桌面换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停，界面是 SecurePrompt、原因是"还不支持"（NotYet），提示是默认的那句',
+      !!held && !!uac.got && uac.ms <= 300 && uac.got.kind === 'SecurePrompt' && uac.got.hint.includes(defaultHint),
+      { held: !!held, ms: uac.ms, cover: uac.got ?? await coverNow(admin), desk: deskLines(pauseMark) })
+
+    // 暂停时：绕过页面发点击、按键、滚轮、文字、移动；页面自己也不发
+    const move = Buffer.alloc(9)
+    move[0] = 0x10
+    move.writeFloatLE(0.3, 1)
+    move.writeFloatLE(0.3, 5)
+    let injected = true
+    for (const bytes of [[0x11, 0, 1], [0x11, 0, 0], [0x13, 0x1e, 0, 1, 0], [0x13, 0x1e, 0, 0, 0], [0x12, 0, 0, 0x88, 0xff], [0x18, ...Buffer.from('暂停时的字')], [...move]])
+      injected = (await sendRaw(admin, bytes)) && injected
+    await admin.keyboard.press('a')
+    await sleep(800)
+    const during = inputs(agent).slice(pauseFrom)
+    check('暂停时绕过页面发的点击、按键、滚轮、文字、移动一样都没到对方电脑；按着的 Shift 也先不松（全部松开只在平常的桌面上发）',
+      injected && during.length === 0, { injected, during })
+
+    // 回到平常的桌面：画面接着出，按着的 Shift 这时才松开，之后又能点、能打字
+    setDesktop()
+    const resumeAt = Date.now()
+    const resumed = await waitResumed(admin)
+    const resumeMs = Date.now() - resumeAt
+    const released = await until(() => inputs(agent).slice(pauseFrom).some((e) => e.t === 'key' && e.scan === 0x2a && !e.down), 5000)
+    await admin.keyboard.up('Shift')
+    const againFrom = inputs(agent).length
+    await moveOnCanvas(admin, 0.25, 0.5)
+    await admin.mouse.down()
+    await admin.mouse.up()
+    await admin.keyboard.press('a')
+    const again = await until(() => {
+      const list = inputs(agent).slice(againFrom)
+      return list.some((e) => e.t === 'button' && e.down) && list.some((e) => e.t === 'key' && e.scan === 0x1e && e.down) ? list : null
+    }, 5000)
+    check('回到平常的桌面：遮罩收起、画面接着出，按着的 Shift 这时才松开，之后又能点、能打字',
+      !!resumed && !!released && !!again, { resumeMs, released: !!released, again: again ?? inputs(agent).slice(againFrom), desk: deskLines(pauseMark) })
+
+    // 锁着屏（Windows 11 的幕布：输入桌面还叫 Default，锁屏标志说锁着）
+    setDesktop({ locked: true })
+    const lock = await waitCover(admin, (c) => c.kind === 'LockScreen')
+    check('锁着屏（输入桌面还是 Default）：暂停，界面是 LockScreen、原因 NotYet', lock.got?.reason === 'NotYet' && lock.got.hint.includes(defaultHint),
+      { ms: lock.ms, cover: lock.got ?? await coverNow(admin) })
+    setDesktop()
+    check('解锁后接着出画面', !!(await waitResumed(admin)))
+
+    // 问不到锁屏标志（Winlogon 可能是锁屏的密码框）：认不出来
+    const unknownMark = agent.out.length
+    setDesktop({ name: 'Winlogon', locked: null })
+    const unknown = await waitCover(admin, (c) => c.kind === 'Unknown')
+    await sleep(300)
+    const causes = agent.out.slice(unknownMark).match(/桌面：认不出来，先暂停（问不到锁屏标志（输入桌面 Winlogon）[^\r\n]*/g) ?? []
+    check('问不到锁屏标志（Winlogon）：认不出来，暂停，原因 Unknown；被控端日志里说了为什么（同样的原因只说一次）',
+      unknown.got?.reason === 'Unknown' && unknown.got.hint.includes(defaultHint) && causes.length === 1,
+      { ms: unknown.ms, cover: unknown.got ?? await coverNow(admin), causes, desk: deskLines(unknownMark) })
+    setDesktop()
+    check('认得出来以后接着出画面', !!(await waitResumed(admin)))
+    await endHere()
+
+    // 装成没更新的老网页：不说 ViewerHello。看到的和 0.8.12 一样：遮罩没有原因（默认的提示），也收不到 Desktop 帧
+    const old = await adminCtx.newPage()
+    old.on('pageerror', (e) => console.log('  [old pageerror]', String(e).slice(0, 200)))
+    await old.addInitScript(() => {
+      const send = WebSocket.prototype.send
+      WebSocket.prototype.send = function (data) {
+        if (this.url.endsWith('/controller') && data instanceof Uint8Array && data[0] === 0x21) return undefined
+        return send.call(this, data)
+      }
+    })
+    let oldDesktopFrames = 0
+    old.on('websocket', (ws) => {
+      if (!ws.url().endsWith('/controller')) return
+      ws.on('framereceived', ({ payload }) => {
+        if (Buffer.isBuffer(payload) && payload[0] === 0x0b) oldDesktopFrames++
+      })
+    })
+    const oldMark = agent.out.length
+    await old.goto(BASE + '/devices')
+    const oldCard = old.locator('[data-testid=device]', { hasText: 'E2E 测试电脑' })
+    await oldCard.locator('[data-testid=device-online]', { hasText: '在线' }).waitFor({ timeout: 10000 })
+    await oldCard.locator('[data-testid=device-control]').click()
+    await old.waitForURL(/\/remote\//, { timeout: 10000 })
+    const oldStreaming = await until(async () => (await canvasSize(old)) === '1280x720' && (await shownFps(old)) >= 3, 20000)
+    setDesktop({ name: 'Winlogon' })
+    const oldCover = await waitCover(old, null)
+    await sleep(300)
+    check('没说 ViewerHello 的老网页：和以前一样只看到"已暂停"的遮罩（默认的提示、没有 data-desktop-kind），也收不到 Desktop 帧',
+      !!oldStreaming && !!oldCover.got && oldCover.got.kind === null && oldCover.got.reason === null && oldCover.got.hint.includes(defaultHint)
+        && oldDesktopFrames === 0 && !agent.out.slice(oldMark).includes('控制端认得对方电脑的界面'),
+      { streaming: !!oldStreaming, ms: oldCover.ms, cover: oldCover.got, oldDesktopFrames })
+    setDesktop()
+    check('老网页：回到平常的桌面后画面接着出', !!(await waitResumed(old)))
+    await old.locator('[data-testid=remote-end]').click()
+    await old.locator('[data-testid=remote-ended]').waitFor({ timeout: 10000 }).catch(() => undefined)
+    await old.close()
+
+    // 控制台换成了别的会话（快速切换用户、远程桌面接管）：马上暂停（认不出来），连着两次（每秒看一次）就结束远程，控制端看到原因
+    await admin.goto(BASE + '/devices')
+    await card.locator('[data-testid=device-online]', { hasText: '在线' }).waitFor({ timeout: 10000 })
+    const consoleMark = agent.out.length
+    await card.locator('[data-testid=device-control]').click()
+    await admin.waitForURL(/\/remote\//, { timeout: 10000 })
+    const consoleStreaming = await until(async () => (await shownFps(admin)) >= 3, 20000)
+    const consoleToast = admin.locator('.el-message', { hasText: '这台电脑换了用户或被远程桌面接管' }).first().waitFor({ timeout: 10000 }).then(() => true, () => false)
+    const switchedAt = Date.now()
+    setDesktop({ console: false })
+    const switched = await waitCover(admin, (c) => c.kind === 'Unknown')
+    const consoleEnded = await admin.locator('[data-testid=remote-ended]').waitFor({ timeout: 10000 }).then(() => true, () => false)
+    const endedMs = Date.now() - switchedAt
+    check('控制台换成了别的会话：马上暂停（认不出来），约 2 秒内结束远程，控制端看到"这台电脑换了用户或被远程桌面接管"',
+      !!consoleStreaming && !!switched.got && (await consoleToast) && consoleEnded && endedMs <= 5000
+        && agent.out.slice(consoleMark).includes('切换了用户或被远程桌面接管，结束远程'),
+      { streaming: !!consoleStreaming, pauseMs: switched.ms, endedMs, cover: switched.got, agent: agent.out.slice(consoleMark).match(/(控制台|桌面)[^\r\n]*/g) ?? [] })
+    setDesktop()
   }
 
   // ---- 对方拒绝 ----

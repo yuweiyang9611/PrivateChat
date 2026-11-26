@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RemoteClient } from './RemoteClient'
 import { ViewerTelemetry } from './viewerTelemetry'
-import { Features, FrameType, Transport, TransportState } from './protocol'
+import { DesktopKind, DesktopReason, Features, FrameType, Transport, TransportState, ViewerFeatures } from './protocol'
 
 let paintFast: (video: HTMLVideoElement, mediaMs: number | null) => void
 vi.mock('./RemoteRealtime', async (load) => ({
@@ -18,11 +18,14 @@ class AgentSocket {
   static current: AgentSocket
   readyState = AgentSocket.OPEN
   transports: number[] = []
+  /** 发出去的每一帧（字节） */
+  frames: number[][] = []
   onmessage?: (event: { data: string | ArrayBuffer }) => void
 
   constructor() { AgentSocket.current = this }
   close() {}
   send(frame: Uint8Array) {
+    this.frames.push(Array.from(frame))
     if (frame[0] === FrameType.SetTransport) this.transports.push(frame[1]!)
   }
   config() {
@@ -37,6 +40,7 @@ let client: RemoteClient
 let telemetry: ViewerTelemetry
 let agent: AgentSocket
 const line = vi.fn()
+const desktop = vi.fn()
 beforeEach(() => {
   vi.useFakeTimers()
   vi.stubGlobal('WebSocket', AgentSocket)
@@ -44,7 +48,7 @@ beforeEach(() => {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
-  client = new RemoteClient('demo', canvas, { line }, telemetry)
+  client = new RemoteClient('demo', canvas, { line, desktop }, telemetry)
   client.setTransport(true)
   client.connect()
   agent = AgentSocket.current
@@ -58,6 +62,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.useRealTimers()
   line.mockClear()
+  desktop.mockClear()
 })
 
 it('收到视频配置或排队解码都不算出图，手动切回中继后实际绘制才记录首帧', () => {
@@ -162,4 +167,15 @@ it('五次自动重试耗尽后保持快速线路的失败提示，用户可重�
   expect(agent.transports).toEqual(Array(6).fill(Transport.Realtime))
   client.retryRealtime()
   expect(agent.transports).toEqual(Array(7).fill(Transport.Realtime))
+})
+
+it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），收到的 Desktop 帧交给页面', () => {
+  const hellos = () => agent.frames.filter((f) => f[0] === FrameType.ViewerHello)
+  // 还不回 DesktopSeen：只说 FollowsDesktop，不说 AcksDesktop
+  expect(hellos()).toEqual([[FrameType.ViewerHello, ViewerFeatures.FollowsDesktop]])
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+  expect(hellos()).toHaveLength(2)
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Desktop, 7, 0, DesktopKind.LockScreen, 0, DesktopReason.NotYet, 0, 0, 0, 0).buffer })
+  expect(desktop).toHaveBeenCalledWith({ epoch: 7, kind: DesktopKind.LockScreen, see: false, operate: false, sas: false, fresh: false, reason: DesktopReason.NotYet, fromTimestamp: 0 })
 })

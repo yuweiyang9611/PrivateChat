@@ -14,9 +14,11 @@ namespace PrivateChat.Agent.Service;
 
 /// <summary>
 /// 服务开始一次远程时交给工作进程的东西（管道只有 SYSTEM 能连，设备令牌只在内存里过）。
-/// UsePattern / BusyPattern / DryInputPath / TestElevatedRegion 是自动化测试用的（测试脚本扮演服务；--service-dev 的参数），
+/// UsePattern / BusyPattern / DryInputPath / TestElevatedRegion / TestDesktopPath 是自动化测试用的（测试脚本扮演服务；--service-dev 的参数），
 /// 工作进程只在 PRIVATECHAT_AGENT_TEST=1、而且自己不是以 SYSTEM 跑的时候认（见 <see cref="SessionWorker.TestSeamsAllowed"/>）。
 /// TestElevatedRegion："right" = 主显示器的右半边当作管理员权限的窗口（<see cref="RegionTargetProbe"/>）。
+/// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；没给 = 什么都不给，只有平常的桌面）。
+/// TestDesktopPath：假的输入桌面（<see cref="FileDesktopProbe"/>：每次都读这个文件，测试脚本改它来装成锁屏、UAC）。
 /// 后加的字段都放在最后、带默认值（服务和工作进程是同一个 exe，缺了就是 null）。
 /// </summary>
 internal sealed record WorkerStart(
@@ -27,7 +29,9 @@ internal sealed record WorkerStart(
     bool UsePattern = false,
     bool BusyPattern = false,
     string? DryInputPath = null,
-    string? TestElevatedRegion = null);
+    string? TestElevatedRegion = null,
+    SecureDesktopGrant? Grant = null,
+    string? TestDesktopPath = null);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -123,11 +127,22 @@ internal static class SessionWorker
         var outputs = start.ValidatedOutputs.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
         // 以 SYSTEM 注入时 Windows 不再挡管理员权限的窗口：按普通模式的规矩自己挡（InputTargetFilter）
         var filter = new InputTargetFilter(TargetProbe(test ? start.TestElevatedRegion : null, dryInput is not null, pattern));
-        var input = new InputController(dryInput is not null ? new DryRunInputSink(dryInput) : new SendInputSink(), filter);
+        // 键鼠在单独的线程上注入（InputPump）：没送进去的松开记着，之后再发
+        var input = new InputController(dryInput is not null ? new DryRunInputSink(dryInput) : new SendInputSink(), filter, keepFailedUps: true);
+        var own = ConsoleSession.CurrentProcessSession();
+        // desktop-watch 怎么看输入桌面：测试钩子按文件来；测试画面一直是平常的桌面（和以前一样，测试画面不查锁屏）；真屏幕问 Windows
+        var desktopFile = test && start.TestDesktopPath is { Length: > 0 } path ? new FileDesktopProbe(path, own) : null;
+        if (desktopFile is not null) AgentLog.Info($"测试：输入桌面按文件 {start.TestDesktopPath} 来（--test-desktop）");
+        IDesktopProbe probe = desktopFile is not null ? desktopFile : pattern ? new ConstantProbe(own) : new SystemDesktopProbe(own);
+        // 键鼠线程挂在哪个桌面上：真注入时是 DesktopFollower（这一步只认 Default，不切桌面）；键鼠只写日志、测试画面时用假的，不碰 SetThreadDesktop
+        // （有假的输入桌面时，假的 attacher 也按它说现在的输入桌面叫什么）
+        Func<IDesktopAttacher> attacher = dryInput is not null || pattern
+            ? () => new FakeDesktopAttacher(desktopFile is null ? null : desktopFile.InputDesktopName)
+            : () => new DesktopFollower();
         IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : start.BusyPattern ? new BusyPatternSource() : new TestPatternSource();
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
-            new ServiceSession(filter, ConsoleSession.CurrentProcessSession()));
+            new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None));
     }
 
     /// <summary>

@@ -6,14 +6,18 @@ namespace PrivateChat.Agent.Input;
 
 // 这个文件不碰 Windows（测试项目把它直接编进去）。SendInput 那一层在 SendInputSink.cs。
 
-/// <summary>真正把键鼠送进系统的那一层（SendInput，或测试时写日志）。坐标是虚拟桌面上的物理像素。</summary>
+/// <summary>
+/// 真正把键鼠送进系统的那一层（SendInput，或测试时写日志）。坐标是虚拟桌面上的物理像素。
+/// 返回 false = 系统没把这一下全收下（SendInput 返回的个数不够：多半是这个线程不在输入桌面上）。
+/// 管理员权限的窗口挡掉的（UIPI）照样返回 true，看不出来。
+/// </summary>
 public interface IInputSink
 {
-    void MouseMove(int x, int y);
-    void MouseButton(RemoteMouseButton button, bool down);
-    void Wheel(int dx, int dy);
-    void Key(ushort scanCode, bool down);
-    void Text(string text);
+    bool MouseMove(int x, int y);
+    bool MouseButton(RemoteMouseButton button, bool down);
+    bool Wheel(int dx, int dy);
+    bool Key(ushort scanCode, bool down);
+    bool Text(string text);
 }
 
 /// <summary>
@@ -21,8 +25,11 @@ public interface IInputSink
 /// 记住按下没松开的键和鼠标键，控制端失焦、断开、会话结束时全部松开（不留"卡住的 Ctrl"）。
 /// filter：服务模式的工作进程里才有（<see cref="InputTargetFilter"/>，管理员权限的窗口不收按下、滚轮、文字、特殊键）；
 /// 被挡掉的按下不记下（全部松开时不去松它），它的松开照样发出去。普通模式是 null，和以前一样。
+/// keepFailedUps：服务模式（键鼠在 <see cref="InputPump"/> 的线程上发）才开：没送进去的松开还记着，
+/// 之后 <see cref="TryReleaseAll"/> 再发一次（桌面换了一下、松开没送到，不留卡住的键）。普通模式 false，和以前一样。
+/// 返回 bool 的那些：false = 有没送进系统的（见 <see cref="IInputSink"/>）；挡掉的、不用发的算 true。
 /// </summary>
-public sealed class InputController(IInputSink sink, InputTargetFilter? filter = null)
+public sealed class InputController(IInputSink sink, InputTargetFilter? filter = null, bool keepFailedUps = false)
 {
     private readonly HashSet<ushort> _keys = [];
     private readonly HashSet<RemoteMouseButton> _buttons = [];
@@ -33,18 +40,19 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
     // 常用扫描码（集合 1；0xE0 前缀的是扩展键）
     private const ushort Ctrl = 0x1D, Shift = 0x2A, Alt = 0x38, Tab = 0x0F, Esc = 0x01, LeftWin = 0xE05B, PrintScreen = 0xE037;
 
-    public void MouseMove(Rectangle screen, float x, float y)
+    public bool MouseMove(Rectangle screen, float x, float y)
     {
-        if (!float.IsFinite(x) || !float.IsFinite(y)) return;
+        if (!float.IsFinite(x) || !float.IsFinite(y)) return true;
         var px = screen.X + (int)Math.Round(Math.Clamp(x, 0f, 1f) * (screen.Width - 1));
         var py = screen.Y + (int)Math.Round(Math.Clamp(y, 0f, 1f) * (screen.Height - 1));
         filter?.Moved(px, py);
-        sink.MouseMove(px, py);
+        return sink.MouseMove(px, py);
     }
 
-    public void MouseButton(RemoteMouseButton button, bool down)
+    public bool MouseButton(RemoteMouseButton button, bool down)
     {
         var allowed = !down || filter is null || filter.Allows(InputEventKind.ButtonDown);
+        var pressed = false;
         lock (_gate)
         {
             if (down)
@@ -52,81 +60,101 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
                 if (!allowed)
                 {
                     _dropped.Add(button);
-                    return;
+                    return true;
                 }
                 _dropped.Remove(button);
                 _buttons.Add(button);
             }
             else
             {
-                var pressed = _buttons.Remove(button);
+                pressed = _buttons.Remove(button);
                 var dropped = _dropped.Remove(button);
-                if (!pressed && !dropped) return; // 没按下过的松开：忽略（避免凭空多一次点击）
+                if (!pressed && !dropped) return true; // 没按下过的松开：忽略（避免凭空多一次点击）
             }
         }
-        sink.MouseButton(button, down);
+        var sent = sink.MouseButton(button, down);
+        if (!sent && !down && pressed && keepFailedUps)
+            lock (_gate) _buttons.Add(button); // 松开没送进去：还记着，全部松开时再发
+        return sent;
     }
 
-    public void Wheel(short dx, short dy)
-    {
-        if ((dx != 0 || dy != 0) && (filter is null || filter.Allows(InputEventKind.Wheel))) sink.Wheel(dx, dy);
-    }
+    public bool Wheel(short dx, short dy)
+        => (dx == 0 && dy == 0) || (filter is not null && !filter.Allows(InputEventKind.Wheel)) || sink.Wheel(dx, dy);
 
-    public void Key(ushort scanCode, bool down)
+    public bool Key(ushort scanCode, bool down)
     {
-        if (scanCode == 0) return;
-        if (down && filter is not null && !filter.Allows(InputEventKind.KeyDown)) return; // 挡掉的按下不记下；松开照样发（下面）
+        if (scanCode == 0) return true;
+        if (down && filter is not null && !filter.Allows(InputEventKind.KeyDown)) return true; // 挡掉的按下不记下；松开照样发（下面）
         lock (_gate)
         {
             if (down) _keys.Add(scanCode);
             else _keys.Remove(scanCode); // 自动重复的按下、多余的松开都原样转发，系统能处理
         }
-        sink.Key(scanCode, down);
+        return down ? sink.Key(scanCode, true) : Up(scanCode);
     }
 
-    public void Text(string text)
+    public bool Text(string text) => Text(text, out _);
+
+    /// <summary>同上；blocked = true：落在管理员权限的窗口上，挡掉了（没发，返回 true）。</summary>
+    public bool Text(string text, out bool blocked)
     {
-        if (text.Length > 0 && (filter is null || filter.Allows(InputEventKind.Text))) sink.Text(text);
+        blocked = text.Length > 0 && filter is not null && !filter.Allows(InputEventKind.Text);
+        return text.Length == 0 || blocked || sink.Text(text);
     }
 
     /// <summary>
     /// 浏览器拦不住的组合键，由控制端工具栏按钮触发。返回 false 表示做不到（Ctrl+Alt+Del 只有系统服务能发）。
     /// 被 filter 挡掉时返回 true（已经经 <see cref="InputTargetFilter.Blocked"/> 告诉控制端了，不是"做不到"）。
     /// </summary>
-    public bool Special(RemoteSpecialKey key)
+    public bool Special(RemoteSpecialKey key) => Special(key, out _);
+
+    /// <summary>同上；delivered = false：有没送进系统的。</summary>
+    public bool Special(RemoteSpecialKey key, out bool delivered)
     {
+        delivered = true;
         if (filter is not null && key is (RemoteSpecialKey.Win or RemoteSpecialKey.PrintScreen or RemoteSpecialKey.TaskManager or RemoteSpecialKey.AltTab)
             && !filter.Allows(InputEventKind.Special))
             return true;
         switch (key)
         {
             case RemoteSpecialKey.Win:
-                Tap(LeftWin);
+                delivered = Tap(LeftWin);
                 return true;
             case RemoteSpecialKey.PrintScreen:
-                Tap(PrintScreen);
+                delivered = Tap(PrintScreen);
                 return true;
             case RemoteSpecialKey.TaskManager:
-                Chord(Ctrl, Shift, Esc);
+                delivered = Chord(Ctrl, Shift, Esc);
                 return true;
             case RemoteSpecialKey.AltTab:
-                Chord(Alt, Tab);
+                delivered = Chord(Alt, Tab);
                 return true;
             default:
                 return false;
         }
     }
 
-    private void Tap(ushort scan)
+    private bool Tap(ushort scan)
     {
-        sink.Key(scan, true);
-        sink.Key(scan, false);
+        var down = sink.Key(scan, true);
+        return Up(scan) && down;
     }
 
-    private void Chord(params ushort[] scans)
+    private bool Chord(params ushort[] scans)
     {
-        foreach (var s in scans) sink.Key(s, true);
-        for (var i = scans.Length - 1; i >= 0; i--) sink.Key(scans[i], false);
+        var ok = true;
+        foreach (var s in scans) ok &= sink.Key(s, true);
+        for (var i = scans.Length - 1; i >= 0; i--) ok &= Up(scans[i]);
+        return ok;
+    }
+
+    /// <summary>发一个键的松开；没送进去、又是服务模式时记下来（全部松开时再发）。</summary>
+    private bool Up(ushort scan)
+    {
+        var sent = sink.Key(scan, false);
+        if (!sent && keepFailedUps)
+            lock (_gate) _keys.Add(scan);
+        return sent;
     }
 
     /// <summary>松开记着的（真发出去了的）按下；被挡掉的那些本来就没按下去。</summary>
@@ -145,6 +173,35 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
         foreach (var k in keys) sink.Key(k, false);
         foreach (var b in buttons) sink.MouseButton(b, false);
     }
+
+    /// <summary>
+    /// 服务模式的键鼠线程用：和 <see cref="ReleaseAll"/> 一样，只是松开没送进去的还记着（返回 false），之后再调一次再发。
+    /// </summary>
+    public bool TryReleaseAll()
+    {
+        List<ushort> keys;
+        List<RemoteMouseButton> buttons;
+        lock (_gate)
+        {
+            keys = [.. _keys];
+            buttons = [.. _buttons];
+            _dropped.Clear();
+        }
+        var ok = true;
+        foreach (var k in keys)
+        {
+            if (sink.Key(k, false))
+                lock (_gate) _keys.Remove(k);
+            else ok = false;
+        }
+        foreach (var b in buttons)
+        {
+            if (sink.MouseButton(b, false))
+                lock (_gate) _buttons.Remove(b);
+            else ok = false;
+        }
+        return ok;
+    }
 }
 
 /// <summary>测试用：不碰真实键鼠，每个输入写一行 JSON（e2e 读这个文件断言）。</summary>
@@ -152,14 +209,15 @@ public sealed class DryRunInputSink(string path) : IInputSink
 {
     private readonly Lock _gate = new();
 
-    private void Log(object entry)
+    private bool Log(object entry)
     {
         lock (_gate) File.AppendAllText(path, JsonSerializer.Serialize(entry) + Environment.NewLine);
+        return true;
     }
 
-    public void MouseMove(int x, int y) => Log(new { t = "move", x, y });
-    public void MouseButton(RemoteMouseButton button, bool down) => Log(new { t = "button", button = button.ToString(), down });
-    public void Wheel(int dx, int dy) => Log(new { t = "wheel", dx, dy });
-    public void Key(ushort scanCode, bool down) => Log(new { t = "key", scan = scanCode, down });
-    public void Text(string text) => Log(new { t = "text", text });
+    public bool MouseMove(int x, int y) => Log(new { t = "move", x, y });
+    public bool MouseButton(RemoteMouseButton button, bool down) => Log(new { t = "button", button = button.ToString(), down });
+    public bool Wheel(int dx, int dy) => Log(new { t = "wheel", dx, dy });
+    public bool Key(ushort scanCode, bool down) => Log(new { t = "key", scan = scanCode, down });
+    public bool Text(string text) => Log(new { t = "text", text });
 }

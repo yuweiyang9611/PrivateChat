@@ -220,11 +220,17 @@ public class InputControllerTests
     private sealed class RecordingSink : IInputSink
     {
         public readonly List<string> Events = [];
-        public void MouseMove(int x, int y) => Events.Add($"move {x},{y}");
-        public void MouseButton(RemoteMouseButton button, bool down) => Events.Add($"{button} {(down ? "down" : "up")}");
-        public void Wheel(int dx, int dy) => Events.Add($"wheel {dx},{dy}");
-        public void Key(ushort scanCode, bool down) => Events.Add($"key {scanCode:x} {(down ? "down" : "up")}");
-        public void Text(string text) => Events.Add($"text {text}");
+        public bool MouseMove(int x, int y) => Add($"move {x},{y}");
+        public bool MouseButton(RemoteMouseButton button, bool down) => Add($"{button} {(down ? "down" : "up")}");
+        public bool Wheel(int dx, int dy) => Add($"wheel {dx},{dy}");
+        public bool Key(ushort scanCode, bool down) => Add($"key {scanCode:x} {(down ? "down" : "up")}");
+        public bool Text(string text) => Add($"text {text}");
+
+        private bool Add(string e)
+        {
+            Events.Add(e);
+            return true;
+        }
     }
 
     /// <summary>右半边是"管理员权限的窗口"（键盘落在鼠标最后在的那一半上）。</summary>
@@ -302,7 +308,8 @@ public class InputControllerTests
         var (input, sink, blocked) = Create();
         input.MouseMove(Primary, 0.75f, 0.5f);
         input.Wheel(0, -120);
-        input.Text("右边");
+        Assert.True(input.Text("右边", out var textBlocked)); // 挡掉了：没发，告诉键鼠线程剩下的段别发了
+        Assert.True(textBlocked);
         Assert.True(input.Special(RemoteSpecialKey.Win)); // 挡掉了，不是"做不到"
         Assert.True(input.Special(RemoteSpecialKey.TaskManager));
         Assert.False(input.Special(RemoteSpecialKey.CtrlAltDel)); // 照旧：只有系统服务能发
@@ -313,7 +320,8 @@ public class InputControllerTests
         sink.Events.Clear();
         input.MouseMove(Primary, 0.25f, 0.5f);
         input.Wheel(0, -120);
-        input.Text("左边");
+        Assert.True(input.Text("左边", out textBlocked));
+        Assert.False(textBlocked);
         Assert.True(input.Special(RemoteSpecialKey.Win));
         Assert.Equal(["move 320,360", "wheel 0,-120", "text 左边", "key e05b down", "key e05b up"], sink.Events);
     }

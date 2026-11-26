@@ -153,4 +153,42 @@ public class RemoteFramesTests
         Assert.Null(RemoteFrames.ParseControl(bytes.AsSpan(0, 9))); // 太短
         Assert.Null(RemoteFrames.ParseControl(RemoteFrames.Transport(RemoteTransportState.Realtime, 1))); // 这是被控端发的
     }
+
+    [Fact]
+    public void Desktop_frames_have_the_documented_layout()
+    {
+        // 被控端 → 控制端：段号（u16）、界面、标志（1 能看、2 能操作、4 能按 Ctrl+Alt+Del、8 有新画面了）、原因、新画面的时间戳（u32），都是小端
+        var frame = new DesktopFrame(0x1234, RemoteDesktopKind.SecurePrompt, RemoteDesktopFlags.See | RemoteDesktopFlags.Fresh, RemoteDesktopReason.NotYet, 0x01020304);
+        var bytes = RemoteFrames.Desktop(frame);
+        Assert.Equal([0x0B, 0x34, 0x12, 1, 9, 1, 4, 3, 2, 1], bytes);
+        Assert.Equal(frame, RemoteFrames.ParseDesktop(bytes));
+        // 段号只有 16 位
+        Assert.Equal(0xFFFF, RemoteFrames.ParseDesktop(RemoteFrames.Desktop(frame with { Epoch = 0xFFFF }))!.Epoch);
+        Assert.Equal(1, RemoteFrames.ParseDesktop(RemoteFrames.Desktop(frame with { Epoch = 0x10001 }))!.Epoch);
+        // 以后加的界面、原因原样带过去（网页不认识的用默认的提示）
+        Assert.Equal((RemoteDesktopKind)9, RemoteFrames.ParseDesktop(RemoteFrames.Desktop(frame with { Kind = (RemoteDesktopKind)9 }))!.Kind);
+        Assert.Null(RemoteFrames.ParseDesktop(bytes.AsSpan(0, 9))); // 太短
+        // 方向不对：被控端不收它
+        Assert.Null(RemoteFrames.ParseControl(bytes));
+        Assert.False(RemoteFrames.IsInput(RemoteFrameType.Desktop));
+    }
+
+    [Fact]
+    public void Viewer_hello_and_desktop_seen_are_parsed_and_are_not_input()
+    {
+        Assert.Equal([0x21, 1], RemoteFrames.ViewerHello(RemoteViewerFeatures.FollowsDesktop));
+        Assert.Equal([0x21, 3], RemoteFrames.ViewerHello(RemoteViewerFeatures.FollowsDesktop | RemoteViewerFeatures.AcksDesktop)); // 和网页的一致
+        Assert.Equal(new ControlFrame.ViewerHello(RemoteViewerFeatures.FollowsDesktop), RemoteFrames.ParseControl(RemoteFrames.ViewerHello(RemoteViewerFeatures.FollowsDesktop)));
+        // 以后加的位原样留着（被控端只看认识的）
+        Assert.Equal(new ControlFrame.ViewerHello((RemoteViewerFeatures)0x81), RemoteFrames.ParseControl([0x21, 0x81]));
+        Assert.Null(RemoteFrames.ParseControl([0x21]));
+
+        Assert.Equal([0x22, 0xCD, 0xAB], RemoteFrames.DesktopSeen(0xABCD));
+        Assert.Equal(new ControlFrame.DesktopSeen(0xABCD), RemoteFrames.ParseControl(RemoteFrames.DesktopSeen(0xABCD)));
+        Assert.Null(RemoteFrames.ParseControl([0x22, 1]));
+
+        // 只看模式下中继照样转（不是键鼠）
+        Assert.False(RemoteFrames.IsInput(RemoteFrameType.ViewerHello));
+        Assert.False(RemoteFrames.IsInput(RemoteFrameType.DesktopSeen));
+    }
 }

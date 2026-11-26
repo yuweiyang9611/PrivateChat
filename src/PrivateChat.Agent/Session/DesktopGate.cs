@@ -1,0 +1,300 @@
+using PrivateChat.Agent.Input;
+using PrivateChat.Contracts.Remote;
+
+namespace PrivateChat.Agent.Session;
+
+// 这个文件不碰 Windows（测试项目把它直接编进去）。
+
+/// <summary>收到一个输入时桌面状态的样子（拿着锁取的）：之后代数、段（epoch）对不上了，或者那时围栏还关着，这个输入就不发。</summary>
+public readonly record struct GateStamp(int Generation, int Epoch, bool FenceOpen);
+
+/// <summary><see cref="DesktopGate.OnControl"/> 的结果。</summary>
+public enum GateControl
+{
+    /// <summary>不是给这里的帧（照常处理）。</summary>
+    NotMine,
+    /// <summary>处理了，能不能看 / 操作没变。</summary>
+    Handled,
+    /// <summary>处理了，能不能看 / 操作变了（新的一段，要全部松开）。</summary>
+    Changed,
+}
+
+/// <summary>
+/// 服务模式：现在在哪种界面上、这次远程能不能看 / 操作，只有这一份（docs/DESIGN.md"远程协助：UAC、锁屏"）。
+/// 只在它的锁里改、读（SessionRunner 的桌面状态锁；键鼠线程注入时也拿这把锁）。desktop-watch 线程每 50 ms 告诉它看到的（<see cref="Observe"/>），
+/// 采集线程、键鼠线程、收数据的线程只读它；它们自己发现不对时只能让它更紧（请 desktop-watch 马上再看一次）。
+/// - 变紧（能看 / 能操作变成不能，或者换到一种给得更少的界面）马上生效；变松要连着两次、隔至少 100 ms 看到同样的才生效
+///   （锁屏的那一下，输入桌面先换、锁屏标志后到，中间那一刻会被认成 UAC）。两次之间隔了 1 秒以上（睡眠、线程卡住）也算新的一段。
+///   换到另一个界面（种类或桌面名变了）时，原来那里能看 / 能操作的马上停（新的一段，先什么都不给），新界面上能给的也要这样看准了才给。
+///   控制端换了（ViewerHello）能给的多了，也要现在这个界面已经看准了；只看了一次的等 desktop-watch 再看。
+/// - 每次生效都是新的一段：代数（Generation）、段号（Epoch，u16）都加一；之前收到、还排着的输入都作废。
+/// - 围栏：能看的安全界面上的每一段、以及这之后回到平常桌面的第一段，控制端说"画出来了"（DesktopSeen）之前点的都不算
+///   （它点的是旧画面）。只认会回 DesktopSeen 的控制端说的（ViewerHello 说过 AcksDesktop）；画面确认（FrameAck）不算。
+/// - 没说过 AcksDesktop 的控制端在平常桌面以外一律看不了（围栏要它来开，它不会开）：老网页（没说过 ViewerHello）和 0.8.12 一样只收到"安全桌面"的状态；
+///   只说了 FollowsDesktop 的还收到 Desktop 帧，知道在哪种界面上、为什么停了。
+/// - <see cref="Report"/>：跟着走的控制端先收到 Desktop 帧；然后能看了 / 看不了时发一条 Status（Ok / SecureDesktop，和以前一样）。都发出去了才算报过。
+/// 普通（按用户运行）模式不用它，还是 NormalDesktopGuard。
+/// </summary>
+public sealed class DesktopGate
+{
+    /// <summary>变松要连着两次看到、隔至少这么久（以后按虚拟机里量到的锁屏标志延迟定）。</summary>
+    public const int WidenAfterMs = 100;
+    /// <summary>两次看之间隔了这么久以上：算新的一段（之前看到的画面不算数了）。</summary>
+    public const int GapMs = 1000;
+    /// <summary>看不了时 Status 里的说明（和以前一样）。</summary>
+    public const string PausedText = "对方电脑在锁屏或系统安全提示界面";
+
+    private readonly RemoteSessionMode _mode;
+    private readonly Func<RemoteDesktopKind, (DesktopAccess Access, RemoteDesktopReason Reason)> _decide;
+
+    /// <summary>第一次看到之前什么都不给、什么都不报。</summary>
+    private bool _known;
+    private RemoteDesktopReason _reason = RemoteDesktopReason.Unknown;
+    /// <summary>切不过去（ReportFollowFailure）：这一段的原因改成 CannotFollow，下一段就清掉。</summary>
+    private bool _followFailed;
+    private (RemoteDesktopKind Kind, string? Name, DesktopAccess Access, RemoteDesktopReason Reason, long Since)? _candidate;
+    private long? _lastProbeAt;
+    /// <summary>现在这个界面（Kind、Name）从什么时候起一直看到（中间隔了 1 秒以上就从那次重新算）；看准了没有（连着两次、隔至少 100 ms）。</summary>
+    private long _screenSince;
+    private bool _screenConfirmed;
+    /// <summary>上一段能看安全界面：之后回到平常桌面的第一段也要围栏。</summary>
+    private bool _armNextNormal;
+    private bool _reportPending;
+    /// <summary>给这个控制端报过的 Status 是能看（true）还是看不了（false）；还没报过是 null。</summary>
+    private bool? _statusSee;
+
+    /// <param name="decide">这种界面上这次远程能不能看 / 操作、看不了的原因（<see cref="DesktopPolicy.Decide"/>、<see cref="DesktopPolicy.Reason"/>）。</param>
+    public DesktopGate(RemoteSessionMode mode, Func<RemoteDesktopKind, (DesktopAccess Access, RemoteDesktopReason Reason)> decide)
+    {
+        _mode = mode;
+        _decide = decide;
+    }
+
+    /// <summary>换一次控制端加一。</summary>
+    public int PeerGeneration { get; private set; }
+    /// <summary>每次生效、换控制端都加一：之前收到的输入、剪贴板都作废。</summary>
+    public int Generation { get; private set; }
+    /// <summary>第几段（u16，会绕回 0）：Desktop 帧、DesktopSeen 里带的就是它。</summary>
+    public int Epoch { get; private set; }
+    public RemoteDesktopKind Kind { get; private set; } = RemoteDesktopKind.Unknown;
+    /// <summary>输入桌面的名字（Default、Winlogon……；打不开时 null）。</summary>
+    public string? Name { get; private set; }
+    public DesktopAccess Access { get; private set; } = DesktopAccess.None;
+    public RemoteDesktopReason Reason => _followFailed ? RemoteDesktopReason.CannotFollow : _reason;
+    /// <summary>这个控制端说过它跟着走（ViewerHello 带 FollowsDesktop）：给它发 Desktop 帧。</summary>
+    public bool ViewerFollows { get; private set; }
+    /// <summary>这个控制端还说过它会回 DesktopSeen（ViewerHello 带 FollowsDesktop 和 AcksDesktop）：只有它能看、操作安全界面，围栏只给它开。</summary>
+    public bool ViewerAcks { get; private set; }
+    /// <summary>控制端说画出来了的那一段（还没说过 -1）。</summary>
+    public int SeenEpoch { get; private set; } = -1;
+    /// <summary>这一段有围栏：控制端说画出来了之前，收到的输入都不发。</summary>
+    public bool FenceArmed { get; private set; }
+    public bool FenceOpen => !FenceArmed || SeenEpoch == Epoch;
+    /// <summary>已经看到过一次了（之前什么都不给、什么都不报）。</summary>
+    public bool Known => _known;
+    /// <summary>有变化还没报给控制端。</summary>
+    public bool ReportPending => _known && _reportPending;
+
+    /// <summary>
+    /// desktop-watch 看到的：snapshot（名字用它的）、认出来的界面、什么时候看的（毫秒）。返回 true = 生效了（新的一段：要全部松开、告诉采集线程、报给控制端）。
+    /// </summary>
+    public bool Observe(DesktopSnapshot snapshot, RemoteDesktopKind kind, long nowMs)
+    {
+        // 隔了 1 秒以上（睡眠、线程卡住）：之前的画面、排着的输入都不算数了，等着变松的也从头看
+        var gap = _lastProbeAt is { } last && nowMs - last > GapMs;
+        _lastProbeAt = nowMs;
+        if (gap) _candidate = null;
+        var (access, reason) = Resolve(kind);
+        var name = snapshot.Name;
+        var sameScreen = _known && kind == Kind && SameName(name, Name);
+        if (sameScreen)
+        {
+            // 同一个界面又看到一次：和这一轮第一次看到隔了至少 100 ms 就算看准了（隔了 1 秒以上的从这次重新算）
+            if (gap) (_screenSince, _screenConfirmed) = (nowMs, false);
+            else if (nowMs - _screenSince >= WidenAfterMs) _screenConfirmed = true;
+            if (access == Access && reason == _reason)
+            {
+                _candidate = null;
+                return gap && BumpEpoch();
+            }
+            // 同一个界面上能给的变了（ViewerHello 时还没看准、先没给的）：变紧马上；变松要这个界面看准了
+            _candidate = null;
+            if (Gains(access) && !_screenConfirmed) return gap && BumpEpoch();
+            Apply(kind, name, access, reason);
+            return true;
+        }
+        if (access == DesktopAccess.None)
+        {
+            // 换到了看不了的界面：马上
+            _candidate = null;
+            (_screenSince, _screenConfirmed) = (nowMs, false);
+            Apply(kind, name, access, reason);
+            return true;
+        }
+        if (_known && Access != DesktopAccess.None)
+        {
+            // 从能看的界面换到了另一个能看的：原来那里的马上停（先什么都不给），新界面上的等看准了再给（上面"同一个界面"那里）
+            _candidate = null;
+            (_screenSince, _screenConfirmed) = (nowMs, false);
+            Apply(kind, name, DesktopAccess.None, reason);
+            return true;
+        }
+        // 从看不了的换到能看的：原来那里没什么可停的，先不动，连着两次看到同样的再换过去
+        if (_candidate is not { } c || c.Kind != kind || !SameName(c.Name, name) || c.Access != access || c.Reason != reason)
+        {
+            _candidate = (kind, name, access, reason, nowMs);
+            return gap && BumpEpoch();
+        }
+        if (nowMs - c.Since < WidenAfterMs) return false;
+        _candidate = null;
+        (_screenSince, _screenConfirmed) = (c.Since, true);
+        Apply(kind, name, access, reason);
+        return true;
+    }
+
+    /// <summary>比现在多给了（多了能看或能操作）。</summary>
+    private bool Gains(DesktopAccess access) => (access.See && !Access.See) || (access.Operate && !Access.Operate);
+
+    /// <summary>以后用的：同一种界面上换了一个提示（前台窗口变了）、换了显示器，也算新的一段。返回 true = 生效了。</summary>
+    public bool BumpEpoch()
+    {
+        if (!_known) return false;
+        Apply(Kind, Name, Access, _reason);
+        return true;
+    }
+
+    /// <summary>采集线程跟不过去（切桌面失败）：这一段的原因改成 CannotFollow，报给控制端，下一段就清掉。</summary>
+    public void ReportFollowFailure()
+    {
+        if (_followFailed) return;
+        _followFailed = true;
+        _reportPending = true;
+    }
+
+    /// <summary>ViewerHello：这个控制端能不能跟着走、会不会回 DesktopSeen。返回 true = 能不能看 / 操作因此变了（新的一段）。</summary>
+    public bool SetViewer(RemoteViewerFeatures features)
+    {
+        ViewerFollows = (features & RemoteViewerFeatures.FollowsDesktop) != 0;
+        ViewerAcks = ViewerFollows && (features & RemoteViewerFeatures.AcksDesktop) != 0;
+        // 不会回 DesktopSeen 了：它开不了围栏，这一段也不围（它在安全界面上本来就看不了）
+        if (!ViewerAcks) (FenceArmed, _armNextNormal) = (false, false);
+        _reportPending = true;
+        if (!_known) return false;
+        var (access, reason) = Resolve(Kind);
+        if (access == Access && reason == _reason) return false;
+        // 多给了：这个界面要已经看准了（连着两次、隔至少 100 ms）。只看了一次的（锁屏那一下会被认成 UAC）等 desktop-watch 再看
+        if (Gains(access) && !_screenConfirmed) return false;
+        Apply(Kind, Name, access, reason);
+        return true;
+    }
+
+    /// <summary>DesktopSeen：控制端画出了这一段的新画面。只认会回 DesktopSeen 的控制端说的、只认现在这一段。返回 true = 记下了。</summary>
+    public bool OnSeen(int epoch)
+    {
+        if (!ViewerAcks || !_known || epoch != Epoch) return false;
+        SeenEpoch = epoch;
+        return true;
+    }
+
+    /// <summary>
+    /// 控制端发来的帧里给这里的（ViewerHello、DesktopSeen）；别的（画面确认 FrameAck 也一样）都是 NotMine，不碰围栏。
+    /// </summary>
+    public GateControl OnControl(ControlFrame frame)
+    {
+        switch (frame)
+        {
+            case ControlFrame.ViewerHello h:
+                return SetViewer(h.Features) ? GateControl.Changed : GateControl.Handled;
+            case ControlFrame.DesktopSeen s:
+                OnSeen(s.Epoch);
+                return GateControl.Handled;
+            default:
+                return GateControl.NotMine;
+        }
+    }
+
+    /// <summary>换了控制端（或者走了）：新来的还没说过 ViewerHello、什么都没看过，重新算一段。</summary>
+    public void ResetPeer()
+    {
+        PeerGeneration++;
+        Generation++;
+        ViewerFollows = false;
+        ViewerAcks = false;
+        SeenEpoch = -1;
+        FenceArmed = false;
+        _armNextNormal = false;
+        _statusSee = null;
+        _reportPending = true;
+        if (!_known) return;
+        var (access, reason) = Resolve(Kind);
+        Apply(Kind, Name, access, reason);
+    }
+
+    /// <summary>收到一个输入时取（拿着锁）：交给键鼠线程的那一份就是它。</summary>
+    public GateStamp Snapshot() => new(Generation, Epoch, FenceOpen);
+
+    /// <summary>
+    /// 键鼠线程拿着锁问：这个输入现在还能不能发。attachedName：键鼠线程挂着的桌面（平常桌面上不看，那里一直是 Default）。
+    /// </summary>
+    public bool CanApply(InputItem item, string? attachedName)
+        => _known && _mode == RemoteSessionMode.Control && Access.Operate
+            && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen
+            && (Kind == RemoteDesktopKind.Normal || SameName(attachedName, Name));
+
+    /// <summary>剪贴板只在平常的桌面上、控制模式、现在能操作（刚从安全界面回来、还没看准的那一下不算）、代数没变时读写。</summary>
+    public bool CanUseClipboard(int generation)
+        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && generation == Generation;
+
+    /// <summary>
+    /// 有变化就报给控制端（拿着锁调；send 只往发送队列里放，不等）：跟着走的先发 Desktop 帧；能看 / 看不了变了（或者这个控制端还没收到过）再发 Status。
+    /// 有一样没发出去就还算没报，下次再来。
+    /// </summary>
+    public void Report(Func<DesktopFrame, bool> sendDesktop, Func<bool, bool> sendStatus)
+    {
+        if (!ReportPending) return;
+        if (ViewerFollows && !sendDesktop(Frame())) return;
+        if (_statusSee != Access.See)
+        {
+            if (!sendStatus(Access.See)) return;
+            _statusSee = Access.See;
+        }
+        _reportPending = false;
+    }
+
+    /// <summary>现在的样子写成 Desktop 帧（这一步还不发"有新画面了"、不发能按 Ctrl+Alt+Del）。</summary>
+    public DesktopFrame Frame()
+        => new(Epoch, Kind, (Access.See ? RemoteDesktopFlags.See : 0) | (Access.Operate ? RemoteDesktopFlags.Operate : 0), Reason);
+
+    /// <summary>
+    /// 不会回 DesktopSeen 的控制端（老网页、只说了 FollowsDesktop 的）在平常桌面以外一律看不了：围栏要它来开，它不会开。
+    /// 本来能看的，原因说成"还不支持"（是它这个版本不行）。
+    /// </summary>
+    private (DesktopAccess Access, RemoteDesktopReason Reason) Resolve(RemoteDesktopKind kind)
+    {
+        var (access, reason) = _decide(kind);
+        if (kind == RemoteDesktopKind.Normal) return (access, RemoteDesktopReason.None);
+        if (ViewerAcks) return (access, reason);
+        return (DesktopAccess.None, access.See ? RemoteDesktopReason.NotYet : reason);
+    }
+
+    private void Apply(RemoteDesktopKind kind, string? name, DesktopAccess access, RemoteDesktopReason reason)
+    {
+        // 上一段有围栏、控制端还没说画出来了：这一段接着围（不然隔了一下的同一种界面会把围栏放开）
+        var carried = FenceArmed && SeenEpoch != Epoch;
+        Generation++;
+        Epoch = (Epoch + 1) & 0xFFFF;
+        Kind = kind;
+        Name = name;
+        Access = access;
+        _reason = reason;
+        _followFailed = false;
+        _known = true;
+        _reportPending = true;
+        var secureSeen = access.See && kind != RemoteDesktopKind.Normal;
+        FenceArmed = ViewerAcks && (secureSeen || (kind == RemoteDesktopKind.Normal && (_armNextNormal || carried)));
+        if (secureSeen) _armNextNormal = true;
+        else if (kind == RemoteDesktopKind.Normal) _armNextNormal = false;
+    }
+
+    private static bool SameName(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+}

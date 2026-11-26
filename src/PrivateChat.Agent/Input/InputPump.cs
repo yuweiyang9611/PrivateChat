@@ -1,0 +1,432 @@
+using System.Collections.Concurrent;
+using PrivateChat.Agent.Platform;
+using PrivateChat.Contracts.Remote;
+
+namespace PrivateChat.Agent.Input;
+
+// 这个文件不碰 Windows（测试项目把它直接编进去）。
+
+/// <summary>
+/// 交给键鼠线程的一个输入。Generation：收到时桌面状态的代数（之后换了控制端、进了锁屏就对不上了，丢掉）。
+/// Epoch、FenceOpen 是以后跟随安全桌面时用的，现在固定是 (0, true)。
+/// </summary>
+public sealed record InputItem(ControlFrame Frame, int Generation, int Epoch = 0, bool FenceOpen = true);
+
+/// <summary>键鼠线程发一个输入的结果。</summary>
+public enum InputApplied
+{
+    /// <summary>发出去了，系统也全收下了（不用发的也算）。</summary>
+    Sent,
+    /// <summary>SendInput 没全收下（多半是这个线程不在输入桌面上）。</summary>
+    Failed,
+    /// <summary>落在不让远程操作的窗口上（管理员权限的窗口），挡掉了没发。文字的话剩下的段也不发了。</summary>
+    Blocked,
+}
+
+/// <summary>
+/// 服务模式：键鼠在一个单独的线程（remote-input）上注入，不再在收数据的线程池线程上注入。
+/// 以后这个线程还要跟着输入桌面切（SetThreadDesktop 只管调用它的线程，线程池的线程不能切）；现在只认平常的桌面，和 0.8.13 一样。
+/// - 收数据的线程只管 <see cref="Post"/>，从不等。这个线程注入时要拿桌面状态那把锁（gateLock），拿着那把锁的人也只调
+///   <see cref="Post"/>、<see cref="RequestReleaseAll"/>，不会等这个线程，所以不会互相等死。
+/// - 每个输入：lock(gateLock){ canApply 说不行就丢掉；行就 apply }。apply 只是 SendInput，不等任何东西；结果见 <see cref="InputApplied"/>。
+/// - 文字按最多 32 个 UTF-16 码元一段发（一次 SendInput 最多 64 个事件），回车、Tab 单独一段；段与段之间放开锁、再看一次还能不能发。
+///   先看窗口、再 SendInput 的空子（管理员权限的窗口正好这时弹到前台）一次最多漏过去一段：不带回车、Tab 的一截字，或者一个回车 / Tab，
+///   打进去的一行字自己不会被提交。有一段被挡掉了，这段文字剩下的都不发。
+/// - 队列最多 4096 个。满了：移动换掉队尾那个移动（队尾不是移动就丢掉）；松开、全部松开变成"排着的处理完以后全部松开"；
+///   按下、滚轮、特殊键丢掉；文字丢掉并触发 <see cref="Overflowed"/>（告诉控制端没打完）；一直满着 2 秒触发 <see cref="Stuck"/>（结束这次远程）。
+/// - 排着的文字另外有个上限（<see cref="TextBudget"/> 个 UTF-16 码元，正在打的那段不算）：控制端发得比这边打得快时，后来的文字丢掉、
+///   触发 <see cref="Overflowed"/>，不会越排越多（以前在收数据的线程上打字，TCP 自己会让对方慢下来）。
+/// - <see cref="RequestReleaseAll"/>：设个标志、叫醒线程，下一个输入之前先全部松开。不看控制模式、控制端在不在、会话是不是在收尾
+///   （和以前的全部松开一样），但只在允许的桌面上发（allowDesktop，现在只有 Default）；没送进去的松开还记着，之后挂上允许的桌面时再发。
+/// - 排得深过 32 个时，连着的移动只留最后一个；别的都按收到的顺序来。
+/// - <see cref="Complete"/>：等线程退出（最多给的时间，SendInput 卡住了就不等了），之后 Post 的都丢掉。
+/// </summary>
+public sealed class InputPump
+{
+    public const string ThreadName = "remote-input";
+    public const int Capacity = 4096;
+    public const int TextChunk = 32;
+    /// <summary>排着的文字最多这么多个 UTF-16 码元（一段文字最长 1 MB，大约 2 MB 内存）。排着的没有文字时，再长的一段也收下。</summary>
+    public const int TextBudget = RemoteFrames.MaxTextBytes;
+    public const int CoalesceDepth = 32;
+    public const int StuckMs = 2000;
+    /// <summary>全部松开没发出去（不在允许的桌面上、SendInput 没全收下）：隔这么久再试。</summary>
+    public const int RetryMs = 200;
+
+    private static readonly ControlFrame ReleaseFrame = new ControlFrame.ReleaseAll();
+
+    /// <summary>队列里的一格：队列满了时最后那个移动能换成新的（这个线程已经取走了就算丢掉）。</summary>
+    private sealed class Slot(InputItem item)
+    {
+        public InputItem Item = item;
+    }
+
+    private readonly Func<IDesktopAttacher> _attacherFactory;
+    private readonly object _gateLock;
+    private readonly Func<InputItem, string?, bool> _canApply;
+    private readonly Func<ControlFrame, InputApplied> _apply;
+    private readonly Action _recheck;
+    private readonly Func<string, bool> _allowDesktop;
+
+    private readonly ConcurrentQueue<Slot> _queue = new();
+    /// <summary>排着的个数：先加再入队、出队后再减，只会比队列里的多，不会少。</summary>
+    private int _count;
+    /// <summary>排着的文字有多少个 UTF-16 码元：同上，先加再入队、出队后再减。</summary>
+    private int _textQueued;
+    private readonly AutoResetEvent _wake = new(false);
+    private Thread? _thread;
+    private volatile bool _completed;
+
+    // Post 那边的状态，只在 _post 锁里改（这个线程不拿这把锁）
+    private readonly Lock _post = new();
+    private Slot? _tail;
+    private long _fullSince = -1;
+    private bool _stuck;
+    private bool _textDropNoticed;
+
+    /// <summary>RequestReleaseAll：下一个输入之前先全部松开。</summary>
+    private volatile bool _releaseNow;
+    /// <summary>队列满时丢掉过松开：排着的处理完以后全部松开（先松的话，排在前面的按下会在松开之后才按下去，卡住）。</summary>
+    private volatile bool _releaseWhenDrained;
+    // 下面三个只有这个线程碰：全部松开还欠着（隔 RetryMs 再试）、什么时候再试、"先等一下"说过没有
+    private bool _releaseOwed;
+    private long _retryAt;
+    private bool _releaseDeferred;
+
+    /// <summary>毫秒时钟（测试换成假的）。</summary>
+    internal Func<long> Now { get; init; } = () => Environment.TickCount64;
+
+    /// <summary>队列满了、或者排着的文字太多了，丢掉了一段文字（又收下一个输入之前只说一次）。在调 Post 的线程上触发。</summary>
+    public event Action? Overflowed;
+    /// <summary>队列一直满着 2 秒（这个线程卡住了）：只触发一次。在调 Post 的线程上触发。</summary>
+    public event Action? Stuck;
+    /// <summary>处理一个输入时出了意外的错（这个输入算了，接着处理下一个）。在这个线程上触发。</summary>
+    public event Action<Exception>? Error;
+    /// <summary>写日志用的说明（全部松开先等一下、补发出去了）。在这个线程上触发。</summary>
+    public event Action<string>? Note;
+
+    /// <param name="attacherFactory">在这个线程上调：这个线程挂在哪个桌面上（只能在建它的线程上用）。</param>
+    /// <param name="gateLock">桌面状态那把锁：每个输入拿着它看能不能发、发出去。</param>
+    /// <param name="canApply">拿着锁调：这个输入现在还能不能发（第二个参数是这个线程挂着的桌面）。</param>
+    /// <param name="apply">拿着锁调：发出去（只是 SendInput，不能等东西）；ReleaseAll 是全部松开。</param>
+    /// <param name="recheck">SendInput 没全收下：请桌面那边马上再看一次（多半是输入桌面换了）。</param>
+    /// <param name="allowDesktop">全部松开只在这些桌面上发。</param>
+    public InputPump(Func<IDesktopAttacher> attacherFactory, object gateLock, Func<InputItem, string?, bool> canApply,
+        Func<ControlFrame, InputApplied> apply, Action recheck, Func<string, bool> allowDesktop)
+    {
+        _attacherFactory = attacherFactory;
+        _gateLock = gateLock;
+        _canApply = canApply;
+        _apply = apply;
+        _recheck = recheck;
+        _allowDesktop = allowDesktop;
+    }
+
+    /// <summary>排着还没处理的个数。</summary>
+    public int Pending => Math.Max(0, Volatile.Read(ref _count));
+
+    /// <summary>这个线程还在不在跑。</summary>
+    public bool Running => _thread is { IsAlive: true };
+
+    public void Start()
+    {
+        if (_thread is not null) throw new InvalidOperationException("键鼠线程已经起来了");
+        // MTA，不建窗口、不装钩子：以后要 SetThreadDesktop（有窗口、钩子的线程切不过去）
+        var thread = new Thread(Run) { IsBackground = true, Name = ThreadName };
+        if (OperatingSystem.IsWindows()) thread.SetApartmentState(ApartmentState.MTA);
+        _thread = thread;
+        thread.Start();
+    }
+
+    /// <summary>
+    /// 排一个输入，从不等。返回 false = 丢掉了（队列满了的按下、滚轮、特殊键、文字，排着的文字太多时的文字，或者已经 <see cref="Complete"/> 了）；
+    /// 满了时换掉了队尾的移动、松开变成了全部松开都算 true。
+    /// </summary>
+    public bool Post(InputItem item)
+    {
+        if (_completed) return false;
+        bool queued = false, textDropped = false, stuck = false;
+        var text = item.Frame is ControlFrame.Text t ? t.Value.Length : 0;
+        lock (_post)
+        {
+            if (Volatile.Read(ref _count) < Capacity)
+            {
+                var textQueued = Volatile.Read(ref _textQueued);
+                if (text > 0 && textQueued > 0 && textQueued + text > TextBudget)
+                {
+                    // 排着的文字太多了（控制端发得比这边打得快）：这段丢掉，告诉控制端没打完
+                    if (!_textDropNoticed) _textDropNoticed = textDropped = true;
+                }
+                else
+                {
+                    var slot = new Slot(item);
+                    Interlocked.Increment(ref _count);
+                    if (text > 0) Interlocked.Add(ref _textQueued, text);
+                    _queue.Enqueue(slot);
+                    _tail = slot;
+                    _fullSince = -1;
+                    _textDropNoticed = false;
+                    queued = true;
+                }
+            }
+            else
+            {
+                var now = Now();
+                if (_fullSince < 0) _fullSince = now;
+                else if (!_stuck && now - _fullSince >= StuckMs) _stuck = stuck = true;
+                switch (item.Frame)
+                {
+                    case ControlFrame.MouseMove when _tail is { } tail && Volatile.Read(ref tail.Item).Frame is ControlFrame.MouseMove:
+                        Volatile.Write(ref tail.Item, item);
+                        queued = true;
+                        break;
+                    case ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false } or ControlFrame.ReleaseAll:
+                        _releaseWhenDrained = true;
+                        queued = true;
+                        break;
+                    case ControlFrame.Text when !_textDropNoticed:
+                        _textDropNoticed = textDropped = true;
+                        break;
+                }
+            }
+        }
+        if (queued) Wake();
+        if (textDropped) Overflowed?.Invoke();
+        if (stuck) Stuck?.Invoke();
+        return queued;
+    }
+
+    /// <summary>下一个输入之前先全部松开（换了控制端、进了锁屏、会话收尾）。从不等，拿着 gateLock 也能调。</summary>
+    public void RequestReleaseAll()
+    {
+        _releaseNow = true;
+        Wake();
+    }
+
+    /// <summary>
+    /// 不再收新的输入，等这个线程把要全部松开的松开、退出。返回 false = 给的时间里没退出（SendInput 卡住了），不等它了。
+    /// </summary>
+    public bool Complete(TimeSpan timeout)
+    {
+        _completed = true;
+        Wake();
+        var thread = _thread;
+        return thread is null || thread == Thread.CurrentThread || thread.Join(timeout);
+    }
+
+    private void Wake()
+    {
+        try
+        {
+            _wake.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 线程已经退出了
+        }
+    }
+
+    private void Run()
+    {
+        IDesktopAttacher? attacher = null;
+        try
+        {
+            attacher = _attacherFactory();
+            while (true)
+            {
+                if (_releaseNow || (_releaseOwed && Now() >= _retryAt)) Guarded(attacher, null);
+                if (_completed) break;
+                if (TryTake(out var item))
+                {
+                    Guarded(attacher, item);
+                    continue;
+                }
+                if (_releaseWhenDrained)
+                {
+                    _releaseWhenDrained = false;
+                    Guarded(attacher, null);
+                    continue;
+                }
+                _wake.WaitOne(_releaseOwed ? (int)Math.Clamp(_retryAt - Now(), 1, RetryMs) : Timeout.Infinite);
+            }
+        }
+        catch (Exception ex)
+        {
+            Report(ex);
+        }
+        finally
+        {
+            _completed = true;
+            try
+            {
+                attacher?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Report(ex);
+            }
+            _wake.Dispose();
+        }
+    }
+
+    /// <summary>处理一个输入（null = 全部松开）；出了意外的错只报出去，接着处理下一个。</summary>
+    private void Guarded(IDesktopAttacher attacher, InputItem? item)
+    {
+        try
+        {
+            if (item is null) Release(attacher);
+            else Process(item, attacher);
+        }
+        catch (Exception ex)
+        {
+            Report(ex);
+        }
+    }
+
+    private void Report(Exception ex)
+    {
+        try
+        {
+            Error?.Invoke(ex);
+        }
+        catch (Exception)
+        {
+            // 写日志出错也不能让这个线程停下
+        }
+    }
+
+    private bool TryTake(out InputItem item)
+    {
+        item = null!;
+        if (!_queue.TryDequeue(out var slot)) return false;
+        Interlocked.Decrement(ref _count);
+        item = Volatile.Read(ref slot.Item);
+        // 文字的格子不会被换掉（满了时只换队尾的移动）
+        if (item.Frame is ControlFrame.Text t && t.Value.Length > 0) Interlocked.Add(ref _textQueued, -t.Value.Length);
+        // 排得深了（这边跟不上）：连着的移动只留最后一个
+        while (item.Frame is ControlFrame.MouseMove && Volatile.Read(ref _count) > CoalesceDepth
+               && _queue.TryPeek(out var next) && Volatile.Read(ref next.Item).Frame is ControlFrame.MouseMove
+               && _queue.TryDequeue(out var taken))
+        {
+            Interlocked.Decrement(ref _count);
+            item = Volatile.Read(ref taken.Item);
+        }
+        return true;
+    }
+
+    private void Process(InputItem item, IDesktopAttacher attacher)
+    {
+        switch (item.Frame)
+        {
+            case ControlFrame.ReleaseAll:
+                // 控制端自己要的全部松开（失焦）：排在前面的按下处理完了再松；和以前一样不看控制模式
+                Release(attacher);
+                break;
+            case ControlFrame.Text t:
+                SendText(item, t.Value, attacher);
+                break;
+            default:
+                Apply(item, item.Frame, attacher);
+                break;
+        }
+    }
+
+    /// <summary>拿着锁看一眼还能不能发，能就发。返回 true = 发出去了，系统也全收下了（不让发、挡掉了、没送进去都是 false）。</summary>
+    private bool Apply(InputItem item, ControlFrame frame, IDesktopAttacher attacher)
+    {
+        InputApplied result;
+        lock (_gateLock)
+        {
+            if (!_canApply(item, attacher.Current)) return false;
+            result = _apply(frame);
+        }
+        if (result != InputApplied.Failed) return result == InputApplied.Sent;
+        _recheck();
+        // 松开没送进去：InputController 还记着，过一会儿（挂上允许的桌面时）全部松开再发
+        if (frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false } or ControlFrame.SpecialKey) Owe();
+        return false;
+    }
+
+    /// <summary>
+    /// 文字一段一段发；中途不让发了（换了控制端、进了锁屏）、挡掉了（管理员权限的窗口到了前台）或者没送进去，
+    /// 剩下的都不发（不留中间缺一截的字）。
+    /// </summary>
+    private void SendText(InputItem item, string text, IDesktopAttacher attacher)
+    {
+        for (var i = 0; i < text.Length;)
+        {
+            var n = ChunkLength(text, i);
+            if (i > 0)
+            {
+                if (_releaseNow) Release(attacher);
+                if (_completed) return;
+            }
+            if (!Apply(item, new ControlFrame.Text(text.Substring(i, n)), attacher)) return;
+            i += n;
+        }
+    }
+
+    /// <summary>
+    /// 从 start 起的这一段有多长：最多 <see cref="TextChunk"/> 个码元，一对代理项（表情符号这类）不拆到两段里；
+    /// 回车、Tab 单独一段（先看窗口再发的空子里漏过去的一段，不会自己把打进去的一行提交掉）。
+    /// </summary>
+    internal static int ChunkLength(string text, int start)
+    {
+        if (text[start] is '\n' or '\t') return 1;
+        var max = Math.Min(TextChunk, text.Length - start);
+        var n = 1;
+        while (n < max && text[start + n] is not ('\n' or '\t')) n++;
+        if (n == TextChunk && char.IsHighSurrogate(text[start + n - 1])) n--;
+        return n;
+    }
+
+    private void Release(IDesktopAttacher attacher)
+    {
+        _releaseNow = false;
+        if (!attacher.EnsureAttached(_allowDesktop))
+        {
+            Defer($"全部松开先等一下：{attacher.Problem ?? "这个线程不在输入桌面上"}");
+            return;
+        }
+        bool sent;
+        lock (_gateLock) sent = _apply(ReleaseFrame) != InputApplied.Failed;
+        if (sent)
+        {
+            _releaseOwed = false;
+            if (_releaseDeferred)
+            {
+                _releaseDeferred = false;
+                RaiseNote("全部松开补发出去了");
+            }
+            return;
+        }
+        _recheck();
+        Defer("全部松开没全送进去，过一会儿再发");
+    }
+
+    private void Defer(string note)
+    {
+        Owe();
+        if (_releaseDeferred) return;
+        _releaseDeferred = true;
+        RaiseNote(note);
+    }
+
+    private void Owe()
+    {
+        _releaseOwed = true;
+        _retryAt = Now() + RetryMs;
+    }
+
+    private void RaiseNote(string note)
+    {
+        try
+        {
+            Note?.Invoke(note);
+        }
+        catch (Exception)
+        {
+            // 同 Report
+        }
+    }
+}

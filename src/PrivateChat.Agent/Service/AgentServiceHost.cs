@@ -1,4 +1,5 @@
 using PrivateChat.Agent.Platform;
+using PrivateChat.Agent.Session;
 using PrivateChat.Agent.Telemetry;
 
 namespace PrivateChat.Agent.Service;
@@ -38,9 +39,11 @@ internal static class AgentServiceHost
     /// 开发 / 自动化测试时用的跑法（--service-dev，和 --headless 一样的参数：--server、--data-dir、--name、--consent、--source pattern、--dry-input）：
     /// 不经 SCM、不装服务，同样的服务流程和子进程，只是子进程都以当前用户普通地起（<see cref="SessionLauncher.CurrentUserOnly"/>）、继承标准输出，
     /// 界面进程用无界面的 HeadlessUi（设备码、状态写到数据目录，同意由 --consent 决定）。只在 PRIVATECHAT_AGENT_TEST=1 时能用。
-    /// 另外只有这里有的：--test-elevated right（TestElevated）= 主显示器的右半边当作管理员权限的窗口，测服务模式挡键鼠的规矩。
+    /// 另外只有这里有的：--test-elevated right（TestElevated）= 主显示器的右半边当作管理员权限的窗口，测服务模式挡键鼠的规矩；
+    /// --test-desktop 文件（TestDesktop）= 假的输入桌面（工作进程每次都读这个 JSON 文件，见 FileDesktopProbe），测锁屏、UAC 时的暂停。
     /// </summary>
-    public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath, string? TestElevated = null);
+    public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath, string? TestElevated = null,
+        string? TestDesktop = null);
 
     public static int Run()
     {
@@ -84,8 +87,10 @@ internal static class AgentServiceHost
                 ConsoleLocked,
                 () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
             var hooks = new AgentHooks(
+                // 锁屏、UAC：这一步什么都不给（只有平常的桌面，和 0.8.13 一样；暂停时告诉控制端原因）
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
-                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated),
+                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated,
+                        SecureDesktopGrant.None, dev?.TestDesktop),
                     bridge, logDir),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,

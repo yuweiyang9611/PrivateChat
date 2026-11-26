@@ -13,6 +13,7 @@ export const FrameType = {
   Audio: 0x08,
   Ping: 0x09,
   Transport: 0x0a,
+  Desktop: 0x0b,
   MouseMove: 0x10,
   MouseButton: 0x11,
   Wheel: 0x12,
@@ -30,7 +31,44 @@ export const FrameType = {
   ReceiverReport: 0x1e,
   MaxFps: 0x1f,
   SetVideo: 0x20,
+  ViewerHello: 0x21,
+  DesktopSeen: 0x22,
 } as const
+
+/**
+ * 对方电脑现在在哪种界面上（Desktop 帧，被控端装成系统服务后才发，而且只发给说过 ViewerHello 的页面）。
+ * Normal 平常的桌面；SecurePrompt 管理员确认（UAC）或 Ctrl+Alt+Del；LockScreen 锁屏；SignIn 没人登录的登录界面；Unknown 认不出来。
+ * 以后可能加新的值：不认识的数原样留着，按"认不出来"显示
+ */
+export const DesktopKind = { Normal: 0, SecurePrompt: 1, LockScreen: 2, SignIn: 3, Unknown: 4 } as const
+
+/** 画面或操作为什么停了（Desktop 帧）。不认识的数原样留着，用默认的提示 */
+export const DesktopReason = {
+  None: 0, NotYet: 1, LocalOff: 2, ServerOff: 3, NeedsUacConsent: 4, UnattendedUacOff: 5,
+  LockNeedsPin: 6, LocalUser: 7, SignIn: 8, Unknown: 9, CannotFollow: 10,
+} as const
+
+/** Desktop 帧里的标志：能看、能操作、能按 Ctrl+Alt+Del、这一段已经有新画面了 */
+export const DesktopFlags = { See: 1, Operate: 2, Sas: 4, Fresh: 8 } as const
+
+/**
+ * 这个页面能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方在哪种界面上、为什么停了）。
+ * AcksDesktop：画出了一段的新画面会回 DesktopSeen；被控端只给说过它的页面看、操作 Windows 安全界面。
+ * 这个版本的页面还不回 DesktopSeen，不能说 AcksDesktop（说了以后它在 UAC 之后回到平常桌面时，点击会一直被被控端挡着）
+ */
+export const ViewerFeatures = { FollowsDesktop: 1, AcksDesktop: 2 } as const
+
+/** 界面、原因的名字（e2e 的 data- 属性用）；不认识的数就是数本身 */
+export function desktopKindName(kind: number): string {
+  return Object.entries(DesktopKind).find(([, v]) => v === kind)?.[0] ?? String(kind)
+}
+
+export function desktopReasonName(reason: number): string {
+  return Object.entries(DesktopReason).find(([, v]) => v === reason)?.[0] ?? String(reason)
+}
+
+/** 对方电脑现在的界面（Desktop 帧解出来的）。epoch：第几段（u16，会绕回 0）；fromTimestamp：这一段第一帧新画面的时间戳 */
+export interface DesktopState { epoch: number; kind: number; see: boolean; operate: boolean; sas: boolean; fresh: boolean; reason: number; fromTimestamp: number }
 
 /** 被控端支持的可选功能（VideoConfig 的最后一个字节；老版本没有，按 0 算）。VideoSettings：认识 SetVideo（被控端 0.8.6 起） */
 export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8 } as const
@@ -136,6 +174,7 @@ export type AgentFrame =
   | { type: 'ping'; sequence: number }
   | { type: 'status'; code: number; message: string }
   | { type: 'transport'; state: number; generation: number; detail: string }
+  | ({ type: 'desktop' } & DesktopState)
 
 const utf8 = new TextDecoder()
 const utf8Encoder = new TextEncoder()
@@ -186,6 +225,16 @@ export function parseAgentFrame(buffer: ArrayBuffer): AgentFrame | null {
     case FrameType.Transport:
       if (b.length < 3) return null
       return { type: 'transport', state: b[1]!, generation: b[2]!, detail: utf8.decode(b.subarray(3)) }
+    case FrameType.Desktop: {
+      // epoch(u16)、kind(u8)、flags(u8)、reason(u8)、fromTimestamp(u32)，共 10 字节；不认识的界面、原因原样留着
+      if (b.length < 10) return null
+      const flags = b[4]!
+      return {
+        type: 'desktop', epoch: v.getUint16(1, true), kind: b[3]!, reason: b[5]!, fromTimestamp: v.getUint32(6, true),
+        see: (flags & DesktopFlags.See) !== 0, operate: (flags & DesktopFlags.Operate) !== 0,
+        sas: (flags & DesktopFlags.Sas) !== 0, fresh: (flags & DesktopFlags.Fresh) !== 0,
+      }
+    }
     default:
       return null
   }
@@ -268,6 +317,10 @@ export const encode = {
   }),
   /** 这边解码跟不上：请被控端每秒最多发几帧（0 = 不限）。老版本被控端不认识，直接忽略 */
   maxFps: (fps: number) => frame(FrameType.MaxFps, 1, (_, b) => { b[1] = clampTo(fps, 255) }),
+  /** 这个页面能做什么（ViewerFeatures）：对端每次连上都说一遍。老版本被控端不认识，直接忽略 */
+  viewerHello: (features: number) => frame(FrameType.ViewerHello, 1, (_, b) => { b[1] = clampTo(features, 255) }),
+  /** 第 epoch 段的新画面已经画出来了（以后被控端据此才让那一段的点击过去）。老版本被控端不认识，直接忽略 */
+  desktopSeen: (epoch: number) => frame(FrameType.DesktopSeen, 2, (v) => v.setUint16(1, epoch & 0xffff, true)),
 }
 
 function clampTo(n: number, max: number): number {

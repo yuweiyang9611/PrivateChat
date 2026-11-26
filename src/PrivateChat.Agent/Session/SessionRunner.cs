@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using PrivateChat.Agent.Audio;
 using PrivateChat.Agent.Input;
+using PrivateChat.Agent.Platform;
 using PrivateChat.Agent.Realtime;
 using PrivateChat.Agent.Ui;
 using PrivateChat.Agent.Video;
@@ -17,9 +18,12 @@ namespace PrivateChat.Agent.Session;
 
 /// <summary>
 /// 服务模式（SYSTEM 工作进程里）才有的东西，普通模式是 null（和以前一样）。
-/// Filter：管理员权限的窗口不收远程的按下、滚轮、文字、特殊键（和 InputController 里的是同一个）；OwnSession：工作进程所在的 Windows 会话。
+/// Filter：管理员权限的窗口不收远程的按下、滚轮、文字、特殊键（和 InputController 里的是同一个）；OwnSession：工作进程所在的 Windows 会话；
+/// Attacher：键鼠线程（<see cref="InputPump"/>）挂在哪个桌面上，在那个线程上建（真注入时是 DesktopFollower，键鼠只写日志、测试画面时是假的）；
+/// Probe：desktop-watch 线程怎么看这台电脑现在的样子（真屏幕是 SystemDesktopProbe，测试画面一直是平常的桌面，测试钩子按文件来）；
+/// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；这一步一律只有平常的桌面）。
 /// </summary>
-public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession);
+public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant);
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -121,6 +125,22 @@ public sealed class SessionRunner : ISessionHost
     /// <summary>服务模式："管理员权限的窗口不能操作"最多这么久提醒一次。</summary>
     private const int ElevatedNoticeMs = 10_000;
     private long _elevatedNoticeAt = -ElevatedNoticeMs;
+    /// <summary>服务模式：键鼠在这个线程（remote-input）上注入，Start 时建；普通模式 null（和以前一样在收数据的线程上注入）。</summary>
+    private InputPump? _pump;
+    /// <summary>
+    /// 服务模式：现在在哪种界面上、这次远程能不能看 / 操作，只有这一份（<see cref="DesktopGate"/>）；普通模式 null（还是 <see cref="_desktop"/>）。
+    /// 两种模式都用 _desktop 这把锁：服务模式下 gate 只在这把锁里改、读。
+    /// </summary>
+    private readonly DesktopGate? _gate;
+    /// <summary>服务模式：每 50 ms 看一眼输入桌面、告诉 _gate 的线程（desktop-watch），Start 时建。</summary>
+    private DesktopWatch? _watch;
+    /// <summary>服务模式：桌面复制说被拒（安全桌面），系统却说是平常的桌面：先停下，等采集线程再采成功（采集线程写，desktop-watch 读）。</summary>
+    private volatile bool _sourceDenied;
+    /// <summary>服务模式："键鼠没送进去"最多这么久记一次日志。</summary>
+    private const int InputFailedLogMs = 10_000;
+    private long _inputFailedLogAt = -InputFailedLogMs;
+    private int _inputFailures;
+    private int _inputFailureReported;
     private readonly CancellationTokenSource _cts = new();
     private readonly TaskCompletionSource<string> _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly NetworkEstimator _net = new(MinKbps, VideoSettings.Auto.MaxKbps, StartKbps);
@@ -234,7 +254,12 @@ public sealed class SessionRunner : ISessionHost
         _input = input;
         _ui = ui;
         _service = service;
-        if (service is not null) service.Filter.Blocked += OnElevatedBlocked;
+        if (service is not null)
+        {
+            service.Filter.Blocked += OnElevatedBlocked;
+            _gate = new DesktopGate(request.Mode, kind => (DesktopPolicy.Decide(kind, request.Mode, request.Consent, service.Grant),
+                DesktopPolicy.Reason(kind, request.Mode, request.Consent, service.Grant)));
+        }
     }
 
     public Guid Id => _request.SessionId;
@@ -246,6 +271,11 @@ public sealed class SessionRunner : ISessionHost
     public void Start()
     {
         _clipboardSeq = _ui.ClipboardSequence;
+        if (_service is { } service)
+        {
+            StartDesktopWatch(service);
+            StartInputPump(service);
+        }
         _main = Task.Run(RunAsync);
         _video = new Thread(VideoLoop) { IsBackground = true, Name = "remote-video" };
         _video.Start();
@@ -390,11 +420,19 @@ public sealed class SessionRunner : ISessionHost
                 continue;
             }
             var frame = RemoteFrames.ParseControl(buffer.AsSpan(0, count));
-            var generation = _desktop.Generation;
+            // 收到时桌面状态的样子（服务模式还有段号、围栏）：在等剪贴板写完之前取，之后来的 DesktopSeen 不会放过这之前的点击
+            var stamp = Stamp();
             if (frame is not (null or ControlFrame.FrameAck or ControlFrame.Pong or ControlFrame.Clipboard or ControlFrame.ReleaseAll) && !_clipboardWrite.IsCompleted)
                 await Task.WhenAny(_clipboardWrite, Task.Delay(1000, ct));
-            Handle(frame, generation);
+            Handle(frame, stamp);
         }
+    }
+
+    /// <summary>现在桌面状态的样子（普通模式只有代数，段号 0、围栏开着）。</summary>
+    private GateStamp Stamp()
+    {
+        if (_gate is null) return new GateStamp(_desktop.Generation, 0, true);
+        lock (_desktop) return _gate.Snapshot();
     }
 
     private void SetPeer(bool connected)
@@ -410,9 +448,19 @@ public sealed class SessionRunner : ISessionHost
         lock (_desktop)
         {
             _desktop.ResetPeer();
+            if (_gate is { } gate)
+            {
+                // 服务模式：新来的控制端还没说过 ViewerHello、什么都没看过
+                gate.ResetPeer();
+                // 控制端不在时这台电脑上复制的不发给新来的（可能是密码）：和普通模式换控制端时一样，只同步之后新复制的
+                _clipboardSeq = _ui.ClipboardSequence;
+                _clipboardText = null;
+            }
             _peer = false;
-            _input.ReleaseAll();
+            if (_pump is null) _input.ReleaseAll();
         }
+        // 服务模式：全部松开交给键鼠线程（在锁外说：它注入时也拿这把锁）
+        _pump?.RequestReleaseAll();
         // 快速线路是上一个控制端要的：先回到中继，新来的想用会再说
         StopRealtime(null);
         if (connected)
@@ -445,11 +493,16 @@ public sealed class SessionRunner : ISessionHost
 
     // ---- 控制端发来的帧 ----
 
-    private void Handle(ControlFrame? frame, int generation)
+    private void Handle(ControlFrame? frame, GateStamp stamp)
     {
+        var generation = stamp.Generation;
         switch (frame)
         {
             case null:
+                return;
+            case ControlFrame.ViewerHello or ControlFrame.DesktopSeen:
+                // 服务模式才用得上；普通模式和老版本一样不理（老版本根本不认识这两种帧）
+                if (_gate is { } gate) OnViewerFrame(gate, frame);
                 return;
             case ControlFrame.FrameAck ack:
                 _net.OnAck(ack.TimestampMs, _clock.ElapsedMilliseconds);
@@ -537,11 +590,202 @@ public sealed class SessionRunner : ISessionHost
                 return;
         }
 
+        if (_pump is { } pump)
+        {
+            PostInput(pump, frame, stamp);
+            return;
+        }
         lock (_desktop)
         {
             if (frame is ControlFrame.ReleaseAll) _input.ReleaseAll();
             else if (_peer && !_cts.IsCancellationRequested && _desktop.CanControl(generation)) HandleInput(frame, generation);
         }
+    }
+
+    /// <summary>
+    /// 服务模式：ViewerHello（这个控制端跟不跟着走：之后才给它发 Desktop 帧）、DesktopSeen（它画出了这一段的新画面）。
+    /// 画面确认（FrameAck）不算"画出来了"：它只管码率。
+    /// </summary>
+    private void OnViewerFrame(DesktopGate gate, ControlFrame frame)
+    {
+        GateControl result;
+        lock (_desktop)
+        {
+            result = gate.OnControl(frame);
+            if (_peer) ReportDesktop(gate);
+        }
+        // 能不能看变了（新的一段）：排着的输入都作废了，按着的也松开（锁外说）
+        if (result == GateControl.Changed) _pump?.RequestReleaseAll();
+        if (frame is ControlFrame.ViewerHello h)
+            AgentLog.Info((h.Features & RemoteViewerFeatures.FollowsDesktop) == 0 ? "控制端说它不跟着对方电脑的界面走"
+                : (h.Features & RemoteViewerFeatures.AcksDesktop) != 0 ? "控制端认得对方电脑的界面，画出新画面会说（DesktopSeen）"
+                : "控制端认得对方电脑的界面（锁屏、UAC 时告诉它在哪种界面上、为什么停了；它不回 DesktopSeen，安全界面上不给它看）");
+    }
+
+    /// <summary>服务模式：有变化就报给控制端（拿着 _desktop 锁调；Send 只往发送队列里放）。</summary>
+    private void ReportDesktop(DesktopGate gate) => gate.Report(
+        f => Send(RemoteFrames.Desktop(f)),
+        see => Send(RemoteFrames.Status(see ? RemoteStatusCode.Ok : RemoteStatusCode.SecureDesktop, see ? "" : DesktopGate.PausedText)));
+
+    /// <summary>
+    /// 服务模式：键鼠带着收到时的样子（代数、段号、围栏）交给键鼠线程，按收到的顺序注入（那边拿着锁再看一次能不能发）。
+    /// 剪贴板还在这里写：之后的键鼠在收数据的线程上等它写完才交过去，Ctrl+V 粘出来的是新内容。
+    /// </summary>
+    private void PostInput(InputPump pump, ControlFrame frame, GateStamp stamp)
+    {
+        switch (frame)
+        {
+            case ControlFrame.Clipboard c:
+                lock (_desktop)
+                {
+                    if (_peer && !_cts.IsCancellationRequested && ClipboardAllowed(stamp.Generation)) _clipboardWrite = WriteClipboardAsync(c.Value, stamp.Generation);
+                }
+                break;
+            case ControlFrame.MouseMove or ControlFrame.MouseButton or ControlFrame.Wheel or ControlFrame.Key or ControlFrame.Text
+                or ControlFrame.SpecialKey or ControlFrame.ReleaseAll:
+                pump.Post(new InputItem(frame, stamp.Generation, stamp.Epoch, stamp.FenceOpen));
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 服务模式：起 desktop-watch 线程。生效了（新的一段）：拿着锁记剪贴板的账、报给控制端；锁外请键鼠线程全部松开。
+    /// 控制台换了会话（切换用户、远程桌面接管）连着两次：告诉控制端原因，结束这次远程。
+    /// </summary>
+    private void StartDesktopWatch(ServiceSession service)
+    {
+        var gate = _gate!;
+        var grant = service.Grant;
+        AgentLog.Info($"锁屏、管理员确认（UAC）时：这次远程最多到 {grant.Effective}（服务器 {grant.ServerLevel?.ToString() ?? "没说"}，本机上限 {grant.LocalCeiling}，" +
+            $"这个版本 {grant.Cap}{(grant.CapOperate ? "" : "，只能看")}）；输入桌面每 {DesktopWatch.IntervalMs} ms 看一次（{DesktopWatch.ThreadName}）");
+        var watch = new DesktopWatch(service.Probe, _desktop, gate, service.OwnSession, () => _sourceDenied,
+            (before, after, applied) =>
+            {
+                if (applied)
+                {
+                    _secureDesktop = after != RemoteDesktopKind.Normal;
+                    // 只同步回到平常桌面之后新复制的内容
+                    if (before != RemoteDesktopKind.Normal && after == RemoteDesktopKind.Normal) _clipboardSeq = _ui.ClipboardSequence;
+                    if (before != after) _clipboardText = null;
+                }
+                if (_peer) ReportDesktop(gate);
+            },
+            // 排着的键鼠代数对不上了，都会丢掉；按着的松开（只在允许的桌面上发，不在就等回到那里）
+            () => _pump?.RequestReleaseAll(),
+            detail =>
+            {
+                const string reason = "这台电脑换了用户或被远程桌面接管，远程结束了";
+                AgentLog.Warn($"{detail}：切换了用户或被远程桌面接管，结束远程");
+                _telemetry?.OnError($"{detail}，结束远程");
+                _ = Task.Run(async () =>
+                {
+                    // 服务器只记"被控端结束"，原因要先告诉控制端（新旧网页都把 Unsupported 显示成一条提示）
+                    if (Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason))) await Task.Delay(300); // 让这条状态先发出去
+                    Finish(reason);
+                });
+            });
+        watch.Note += note => AgentLog.Info(note);
+        watch.Error += ex =>
+        {
+            AgentLog.Error("desktop-watch 看输入桌面时出错（先当认不出来、暂停）", ex);
+            _telemetry?.OnError($"desktop-watch 出错：{ex.Message}");
+        };
+        _watch = watch;
+        watch.Start();
+    }
+
+    private void StartInputPump(ServiceSession service)
+    {
+        var pump = new InputPump(
+            () =>
+            {
+                var attacher = service.Attacher();
+                AgentLog.Info($"键鼠在单独的线程（{InputPump.ThreadName}）上注入，这个线程在桌面 {attacher.Current ?? "（读不到名字）"} 上");
+                return attacher;
+            },
+            _desktop,
+            // 拿着锁看：控制模式、现在能操作、代数和段号都没变、收到时围栏开着（安全界面上还要挂在同一个桌面上）
+            (item, attached) => _peer && !_cts.IsCancellationRequested && _gate!.CanApply(item, attached),
+            ApplyInput,
+            InputFailed,
+            // 这一步还只在平常的桌面上注入（和 0.8.13 一样）：全部松开也只在 Default 上发，键鼠线程不切桌面
+            name => string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase));
+        pump.Overflowed += () =>
+        {
+            AgentLog.Warn("键鼠排队满了（这台电脑处理不过来），丢掉了一段文字");
+            Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "对方电脑忙，刚才的字没打完，请再发一次"));
+        };
+        pump.Stuck += () =>
+        {
+            const string reason = "对方电脑上的键鼠处理卡住了";
+            AgentLog.Warn($"键鼠排队一直满着（{InputPump.StuckMs / 1000} 秒），键鼠线程卡住了，结束远程");
+            _telemetry?.OnError($"键鼠排队一直满着 {InputPump.StuckMs / 1000} 秒，结束远程");
+            // 在收数据的线程上触发的：不在这里等
+            _ = Task.Run(async () =>
+            {
+                if (Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason))) await Task.Delay(300); // 让这条状态先发出去
+                Finish(reason);
+            });
+        };
+        pump.Error += ex =>
+        {
+            AgentLog.Error("键鼠线程处理一个输入时出错（跳过它接着处理）", ex);
+            _telemetry?.OnError($"键鼠线程出错：{ex.Message}");
+        };
+        pump.Note += note => AgentLog.Info($"键鼠：{note}");
+        _pump = pump;
+        pump.Start();
+    }
+
+    /// <summary>服务模式：在键鼠线程上、拿着 _desktop 锁调的（只是 SendInput，不等东西）。</summary>
+    private InputApplied ApplyInput(ControlFrame frame)
+    {
+        // 文字被挡掉了要告诉键鼠线程：剩下的段不发了
+        if (frame is ControlFrame.Text t)
+            return !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
+        return Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+    }
+
+    /// <summary>同上，文字以外的。返回 false = 系统没全收下。</summary>
+    private bool Inject(ControlFrame frame)
+    {
+        switch (frame)
+        {
+            case ControlFrame.ReleaseAll:
+                return _input.TryReleaseAll();
+            case ControlFrame.MouseMove m:
+                return _current is not { } screen || _input.MouseMove(screen.Bounds, m.X, m.Y);
+            case ControlFrame.MouseButton b:
+                return _input.MouseButton(b.Button, b.Down);
+            case ControlFrame.Wheel w:
+                return _input.Wheel(w.Dx, w.Dy);
+            case ControlFrame.Key k:
+                return _input.Key(k.ScanCode, k.Down);
+            case ControlFrame.SpecialKey s:
+                if (!_input.Special(s.Id, out var delivered)) Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "Ctrl+Alt+Del 只能在那台电脑上按"));
+                return delivered;
+            default:
+                return true;
+        }
+    }
+
+    /// <summary>
+    /// 服务模式：键鼠没送进系统（在键鼠线程上、锁外调的）。多半是输入桌面刚换了（锁屏、UAC），请 desktop-watch 马上看一次，不等下一个 50 ms；
+    /// 记日志（最多 10 秒一条）。没锁屏、平常的桌面上也送不进去才是要查的问题：遥测里记一笔（每次远程一笔）。
+    /// Windows 11 锁屏的幕布在平常的桌面上（输入桌面还叫 Default，见 HardwareInfo.SessionLocked），锁着屏时不算。
+    /// </summary>
+    private void InputFailed()
+    {
+        _watch?.RequestRecheck();
+        var count = Interlocked.Increment(ref _inputFailures);
+        var now = _clock.ElapsedMilliseconds;
+        var last = Interlocked.Read(ref _inputFailedLogAt);
+        if (now - last < InputFailedLogMs || Interlocked.CompareExchange(ref _inputFailedLogAt, now, last) != last) return;
+        var desktop = InputDesktop.Name();
+        var locked = HardwareInfo.SessionLocked();
+        AgentLog.Warn($"键鼠没送进系统（SendInput 没全收下，这次远程第 {count} 次），现在的输入桌面：{desktop ?? "打不开（安全桌面）"}{(locked ? "，锁着屏" : "")}");
+        if (desktop == InputDesktop.Default && !locked && Interlocked.Exchange(ref _inputFailureReported, 1) == 0)
+            _telemetry?.OnError("平常的桌面上键鼠没送进系统（SendInput 没全收下）");
     }
 
     private void HandleInput(ControlFrame frame, int generation)
@@ -575,7 +819,7 @@ public sealed class SessionRunner : ISessionHost
     /// <summary>
     /// 服务模式：管理员权限的窗口（任务管理器、提权的命令行、PromptOnSecureDesktop=0 时平常桌面上的 UAC 提示）挡掉了一个输入。
     /// 也可能是 consent.exe 在跑（UAC 提示出来了），这时落在哪个窗口上都挡，提醒换一句。
-    /// 告诉控制端（新旧网页都把 Unsupported 显示成一条提示），最多 10 秒一次；同一个窗口 filter 只报一次。在收键鼠的线程上、拿着 _desktop 锁调的。
+    /// 告诉控制端（新旧网页都把 Unsupported 显示成一条提示），最多 10 秒一次；同一个窗口 filter 只报一次。在键鼠线程（remote-input）上、拿着 _desktop 锁调的。
     /// </summary>
     private void OnElevatedBlocked(TargetInfo target)
     {
@@ -593,8 +837,11 @@ public sealed class SessionRunner : ISessionHost
 
     private bool CanUseClipboard(int generation)
     {
-        lock (_desktop) return _peer && !_cts.IsCancellationRequested && _desktop.CanControl(generation);
+        lock (_desktop) return _peer && !_cts.IsCancellationRequested && ClipboardAllowed(generation);
     }
+
+    /// <summary>拿着 _desktop 锁调：普通模式看 NormalDesktopGuard；服务模式只在平常的桌面上（<see cref="DesktopGate.CanUseClipboard"/>）。</summary>
+    private bool ClipboardAllowed(int generation) => _gate?.CanUseClipboard(generation) ?? _desktop.CanControl(generation);
 
     private async Task WriteClipboardAsync(string text, int generation)
     {
@@ -605,7 +852,7 @@ public sealed class SessionRunner : ISessionHost
             await _ui.WriteClipboardAsync(text, () => CanUseClipboard(generation));
             lock (_desktop)
             {
-                if (!_desktop.CanControl(generation)) return;
+                if (!ClipboardAllowed(generation)) return;
                 _clipboardSeq = _ui.ClipboardSequence; // 自己写的不再同步回去
             }
         }
@@ -1015,7 +1262,7 @@ public sealed class SessionRunner : ISessionHost
         int generation;
         lock (_desktop)
         {
-            generation = _desktop.Generation;
+            generation = _gate?.Generation ?? _desktop.Generation;
             if (!CanUseClipboard(generation)) return;
             var seq = _ui.ClipboardSequence;
             if (seq == _clipboardSeq) return;
@@ -1078,6 +1325,11 @@ public sealed class SessionRunner : ISessionHost
         // 最近一次采到的画面和它的屏幕（画面是来源的缓冲区，下一次采集前有效）：进锁屏时留作保活的那一帧；桌面复制被拒时拿来重试
         CapturedFrame? lastFrame = null;
         ScreenInfo? lastScreen = null;
+        // 服务模式：最近一次采的是哪块屏幕、多大，这一帧要没要都记（第一帧就被拒时也有东西可以再试，不然一直停着）
+        (ScreenInfo Screen, int Width, int Height)? lastTarget = null;
+        // 服务模式：最后要了的那一帧之后又采过没要的。桌面复制每次交出的是同一块缓冲区，lastFrame 里已经是没要的那一帧了
+        // （可能就是刚换上来的安全界面）：暂停时快速线路保活不能拿它，发黑的
+        var lastFrameOverwritten = false;
         // 这次远程里硬件编码器出过错：之后只用软件编码器（之后每次重建也是）
         var softwareOnly = false;
         // 下一轮照常重建一遍编码器（锁屏时临时换上了软件编码器：解锁后发配置、记日志、换新的画质规划）
@@ -1088,6 +1340,8 @@ public sealed class SessionRunner : ISessionHost
         // 系统没在锁屏、桌面复制却说是安全桌面：从什么时候起（-1 = 不是这样），记过没有
         long sourceSecureSince = -1;
         var sourceSecureWarned = false;
+        // 服务模式：这一帧开始采之前是第几段（采完还是这一段、还能看，才编、才发）
+        var captureEpoch = -1;
 
         // 建编码器：这次远程里硬件出过错就直接用软件的；否则按探测验证过的挑（同一张显卡上的优先），挑不上是软件的（note 说为什么）
         IVideoEncoder CreateEncoder(int width, int height, VideoSettings settings, ScreenInfo screen)
@@ -1110,6 +1364,72 @@ public sealed class SessionRunner : ISessionHost
                 }
             }
             return created;
+        }
+
+        // 进 / 出锁屏（安全桌面、服务模式下看不了的界面）
+        void SetSecure(bool s)
+        {
+            secure = s;
+            if (s)
+            {
+                // 留下锁屏前的最后一帧给快速线路保活：桌面复制给的 NV12 是来源的缓冲区（下一次采集就变了），拷一份。
+                // BGRA 的来源编每一帧时已经转在 nv12 里了。服务模式下那块缓冲区被没要的帧盖掉了：保活发黑的（Y 16、UV 128）
+                if (lastFrameOverwritten && encoder is not null)
+                {
+                    var luma = encoder.Width * encoder.Height;
+                    if (nv12.Length < luma * 3 / 2) nv12 = new byte[luma * 3 / 2];
+                    nv12.AsSpan(0, luma).Fill(16);
+                    nv12.AsSpan(luma, luma / 2).Fill(128);
+                    nv12Valid = true;
+                }
+                else if (lastFrame is { Format: FrameFormat.Nv12 } kept && encoder is not null && kept.Width == encoder.Width && kept.Height == encoder.Height)
+                {
+                    var keptSize = kept.Width * kept.Height * 3 / 2;
+                    if (nv12.Length < keptSize) nv12 = new byte[keptSize];
+                    kept.Data.AsSpan(0, keptSize).CopyTo(nv12);
+                    nv12Valid = true;
+                }
+            }
+            else
+            {
+                _keyRequested = true;
+                // 锁屏期间可能为了让桌面复制重试采过（那几次的变化提示没用上）：整幅重新比较
+                hasPrevious = false;
+            }
+        }
+
+        // 系统没在锁屏、桌面复制却一直说被拒（安全桌面）超过 10 秒：记一笔（那就不是锁屏，是这台电脑上桌面复制有问题）
+        void WarnIfSourceStaysDenied(bool deniedWhileUnlocked, long now)
+        {
+            if (!deniedWhileUnlocked)
+            {
+                sourceSecureSince = -1;
+                return;
+            }
+            if (sourceSecureSince < 0) sourceSecureSince = now;
+            else if (!sourceSecureWarned && now - sourceSecureSince >= SourceSecureWarnMs)
+            {
+                sourceSecureWarned = true;
+                AgentLog.Warn($"系统没在锁屏，截屏（{source!.Name}）却一直说在安全桌面、被拒：控制端那边一直显示锁屏");
+                _telemetry?.OnError("系统没在锁屏，桌面复制却一直被拒");
+            }
+        }
+
+        // 服务模式：这一帧采完了还能发吗（采之前是第 captureEpoch 段）。桌面复制说被拒了（安全桌面）、段变了、看不了了：不编不发，
+        // 不会把刚换上来的安全界面发出去。被拒时请 desktop-watch 马上看一次（系统要是说还是平常的桌面，就当认不出来、先暂停）
+        bool FrameStillShown(DesktopGate gate, bool denied)
+        {
+            if (denied)
+            {
+                if (!_sourceDenied)
+                {
+                    _sourceDenied = true;
+                    _watch!.RequestRecheck();
+                }
+                return false;
+            }
+            _sourceDenied = false;
+            lock (_desktop) return gate.Access.See && gate.Epoch == captureEpoch;
         }
 
         // 硬件编码器出错（驱动出错、超时）：记下原因，这个编码器本进程里不再选，这次远程之后只用软件编码器；不结束远程，下一帧是关键帧。
@@ -1137,29 +1457,11 @@ public sealed class SessionRunner : ISessionHost
         try
         {
             source = _sourceFactory();
-            // 抓的是真屏幕（GDI、桌面复制）才查锁屏；测试画面不查
+            // 抓的是真屏幕（GDI、桌面复制）才查锁屏；测试画面不查。
+            // 服务模式不在这里查：desktop-watch 线程每 50 ms 看一次（控制台换了会话也在那里看），这里只读 _gate
             var realScreen = source.IsRealScreen;
-            // 服务模式：控制台离开了工作进程所在的会话（切换用户、远程桌面接管）就结束。和锁屏一样只对真屏幕查，控制端在不在都每秒查
-            var console = _service is { } service && realScreen ? new ConsoleOwnership(service.OwnSession) : null;
-            long lastConsoleCheck = -10_000;
             while (!_cts.IsCancellationRequested)
             {
-                if (console is not null && _clock.ElapsedMilliseconds - lastConsoleCheck >= 1000)
-                {
-                    lastConsoleCheck = _clock.ElapsedMilliseconds;
-                    var active = Platform.ConsoleSession.ActiveId();
-                    var state = Platform.ConsoleSession.ConnectState(console.Session);
-                    if (console.Lost(active, state))
-                    {
-                        const string reason = "这台电脑换了用户或被远程桌面接管，远程结束了";
-                        AgentLog.Warn($"控制台换成了会话 {active}（工作进程在会话 {console.Session}，连接状态 {state}）：切换了用户或被远程桌面接管，结束远程");
-                        _telemetry?.OnError($"控制台换成了会话 {active}（工作进程在会话 {console.Session}，连接状态 {state}），结束远程");
-                        // 服务器只记"被控端结束"，原因要先告诉控制端（新旧网页都把 Unsupported 显示成一条提示）
-                        if (Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason))) Thread.Sleep(300); // 让这条状态先发出去
-                        Finish(reason);
-                        break;
-                    }
-                }
                 if (!_peer || _connection is null)
                 {
                     DisposeQuietly(encoder, "编码器");
@@ -1205,7 +1507,32 @@ public sealed class SessionRunner : ISessionHost
 
                 // 锁屏 / UAC 提示：截不到桌面（GDI 截到黑屏，桌面复制被拒），告诉控制端原因
                 var peer = _desktop.PeerGeneration;
-                if (peer != lastCheckedPeer || now - lastDesktopCheck >= 1000)
+                if (_gate is { } gate)
+                {
+                    // 服务模式：能不能看由 desktop-watch 定（DesktopGate），这里只读。暂停着时等"能看了"那条状态先发出去再出画面
+                    // （控制端收到它会清掉画布，画面先到的话会被清掉）
+                    bool see, reporting;
+                    lock (_desktop) (see, reporting, captureEpoch) = (gate.Access.See, gate.ReportPending, gate.Epoch);
+                    var s = !see || (secure && reporting);
+                    // 系统说是平常的桌面、桌面复制还说被拒（被拒时先暂停，见 FrameStillShown）：它得再采一次才知道现在能不能用了
+                    // （每秒一次；采到的不要，恢复后从整幅比较重新开始）
+                    var deniedOnly = s && _sourceDenied && _watch!.ProbeSaysNormal;
+                    if (deniedOnly && now - lastDesktopCheck >= 1000 && lastTarget is { } retry)
+                    {
+                        lastDesktopCheck = now;
+                        // 按最近一次采的那样再采（被拒的那一帧也算：第一帧就被拒时还没有要了的帧）；来源的缓冲区换成了这一次的
+                        lastFrameOverwritten = true;
+                        source.Capture(retry.Screen, retry.Width, retry.Height);
+                        if (!source.SecureDesktop)
+                        {
+                            _sourceDenied = false;
+                            _watch!.RequestRecheck();
+                        }
+                    }
+                    WarnIfSourceStaysDenied(deniedOnly, now);
+                    if (s != secure) SetSecure(s);
+                }
+                else if (peer != lastCheckedPeer || now - lastDesktopCheck >= 1000)
                 {
                     lastDesktopCheck = now;
                     lastCheckedPeer = peer;
@@ -1230,39 +1557,8 @@ public sealed class SessionRunner : ISessionHost
                         _desktop.Report(blocked => Send(RemoteFrames.Status(
                             blocked ? RemoteStatusCode.SecureDesktop : RemoteStatusCode.Ok, blocked ? "对方电脑在锁屏或系统安全提示界面" : "")));
                     }
-                    if (s && !locked)
-                    {
-                        if (sourceSecureSince < 0) sourceSecureSince = now;
-                        else if (!sourceSecureWarned && now - sourceSecureSince >= SourceSecureWarnMs)
-                        {
-                            sourceSecureWarned = true;
-                            AgentLog.Warn($"系统没在锁屏，截屏（{source.Name}）却一直说在安全桌面、被拒：控制端那边一直显示锁屏");
-                            _telemetry?.OnError("系统没在锁屏，桌面复制却一直被拒");
-                        }
-                    }
-                    else sourceSecureSince = -1;
-                    if (s != secure)
-                    {
-                        secure = s;
-                        if (s)
-                        {
-                            // 留下锁屏前的最后一帧给快速线路保活：桌面复制给的 NV12 是来源的缓冲区（下一次采集就变了），拷一份。
-                            // BGRA 的来源编每一帧时已经转在 nv12 里了
-                            if (lastFrame is { Format: FrameFormat.Nv12 } kept && encoder is not null && kept.Width == encoder.Width && kept.Height == encoder.Height)
-                            {
-                                var keptSize = kept.Width * kept.Height * 3 / 2;
-                                if (nv12.Length < keptSize) nv12 = new byte[keptSize];
-                                kept.Data.AsSpan(0, keptSize).CopyTo(nv12);
-                                nv12Valid = true;
-                            }
-                        }
-                        else
-                        {
-                            _keyRequested = true;
-                            // 锁屏期间可能为了让桌面复制重试采过（那几次的变化提示没用上）：整幅重新比较
-                            hasPrevious = false;
-                        }
-                    }
+                    WarnIfSourceStaysDenied(s && !locked, now);
+                    if (s != secure) SetSecure(s);
                 }
                 if (secure)
                 {
@@ -1367,7 +1663,16 @@ public sealed class SessionRunner : ISessionHost
                 // 测试钩子：截屏慢，截多大都一样慢
                 if (captureDelayMs > 0) Thread.Sleep(captureDelayMs);
                 var captureTicks = Stopwatch.GetTimestamp() - captureStart;
+                lastTarget = (screen, width, height);
+                if (_gate is { } shown && !FrameStillShown(shown, realScreen && source.SecureDesktop))
+                {
+                    // 这一帧不要：它的变化区域没比过，下一帧整幅重新比较；它盖掉了 lastFrame 的内容（见 lastFrameOverwritten）
+                    hasPrevious = false;
+                    lastFrameOverwritten = true;
+                    continue;
+                }
                 (lastFrame, lastScreen) = (frame, screen);
+                lastFrameOverwritten = false;
                 var captureName = source.Name;
                 if (pipelineCapture.Length > 0 && captureName != pipelineCapture && screen == _current)
                 {
@@ -1846,7 +2151,20 @@ public sealed class SessionRunner : ISessionHost
         // 遥测的最后一份：换个线程报（这里可能是界面线程），和下面关连接、等线程同时进行，自己最多 3 秒
         var telemetry = _telemetry is not null && Interlocked.Exchange(ref _telemetryFinalStarted, 1) == 0
             ? Task.Run(ReportFinalAsync) : Task.CompletedTask;
-        _input.ReleaseAll();
+        if (_pump is { } pump)
+        {
+            // 服务模式：键鼠线程先把按着的都松开再退出；最多等 1 秒（SendInput 卡住了就不等它了）。在线程池上等，不占调用的线程
+            pump.RequestReleaseAll();
+            if (!await Task.Run(() => pump.Complete(TimeSpan.FromSeconds(1))))
+                AgentLog.Warn($"键鼠线程（{InputPump.ThreadName}）1 秒内没退出，不等它了");
+        }
+        else _input.ReleaseAll();
+        if (_watch is { } watch)
+        {
+            if (!await Task.Run(() => watch.Stop(TimeSpan.FromSeconds(1))))
+                AgentLog.Warn($"{DesktopWatch.ThreadName} 线程 1 秒内没退出，不等它了");
+            AgentLog.Info($"这次远程在各种界面上的时间：{watch.Summary()}");
+        }
         if (_connection?.Socket is { State: WebSocketState.Open } socket)
         {
             try

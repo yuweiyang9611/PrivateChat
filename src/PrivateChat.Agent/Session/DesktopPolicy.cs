@@ -4,49 +4,46 @@ namespace PrivateChat.Agent.Session;
 
 // 这个文件不碰 Windows（测试项目把它直接编进去）。
 
-/// <summary>屏幕上现在是哪一种界面（<see cref="DesktopPolicy.Classify"/> 认出来的）。</summary>
-public enum DesktopKind
+/// <summary>
+/// 看一眼这台电脑现在的样子（desktop-watch 线程每 50 ms 一次，见 <see cref="DesktopWatch"/>）。
+/// Name：输入桌面的名字（打不开时 null）；Locked：自己会话的锁屏标志（问不到 null）；OwnSessionIsConsole：控制台就是工作进程所在的会话；
+/// ConnectActive：自己会话的连接状态是 Active（问不到 null）；LoggedOn：自己会话里有人登录；ConsentForeground：平常桌面上前台的是 consent.exe
+/// （PromptOnSecureDesktop=0 时 UAC 提示在平常桌面上）。
+/// ActiveConsole、ConnectState 是原始值，"控制台换了会话"那条规则用（<see cref="ConsoleOwnership"/>）。
+/// </summary>
+public sealed record DesktopSnapshot(string? Name, bool? Locked, bool OwnSessionIsConsole, bool? ConnectActive, bool LoggedOn, bool ConsentForeground)
 {
-    /// <summary>平常的桌面。</summary>
-    Normal,
-    /// <summary>没锁屏，但在安全桌面上：管理员确认（UAC）或 Ctrl+Alt+Del 界面。</summary>
-    SecurePrompt,
-    /// <summary>锁着屏（含带密码的屏保）。</summary>
-    LockScreen,
-    /// <summary>没人登录（开机后的登录界面、注销后）。</summary>
-    SignIn,
-    /// <summary>认不出来（打不开输入桌面、名字没见过）：一律不跟。</summary>
-    Unknown,
-}
+    /// <summary>现在的控制台会话号（0xFFFFFFFF = 正在切换）。</summary>
+    public uint ActiveConsole { get; init; }
 
-/// <summary>这次远程能跟到哪些界面上（截屏 / 注入线程切过去），以及到了那儿能不能操作。</summary>
-public readonly record struct DesktopAccess(bool See, bool Operate)
-{
-    public static readonly DesktopAccess None = new(false, false);
+    /// <summary>自己会话的连接状态（WTS_CONNECTSTATE_CLASS：0 Active、1 Connected……；问不到 -1）。</summary>
+    public int ConnectState { get; init; }
+
+    /// <summary>平常的桌面、没锁屏、有人登录、控制台就是自己的会话。</summary>
+    public static DesktopSnapshot Normal(uint ownSession)
+        => new(DesktopPolicy.DefaultDesktop, false, true, true, true, false) { ActiveConsole = ownSession, ConnectState = 0 };
 }
 
 /// <summary>
-/// 每台电脑、每次远程允许到哪一层：服务器上主人设的、本机管理员设的上限（服务器只能在上限以内收紧，不能放开），取两者都允许的。
+/// 服务开始一次远程时定下的：这次远程在锁屏、UAC 上最多能到哪一步（经管道交给工作进程，<see cref="DesktopPolicy.Decide"/> 用）。
+/// ServerLevel：服务器上这台电脑的设置（会话开始时的快照，整数；老服务器不给 = null）；LocalCeiling：本机的上限；
+/// AllowUac：电脑前的人同意时勾了"也允许处理管理员确认"；CanSendSas：服务能替远程按 Ctrl+Alt+Del；
+/// Cap：这个版本做到了哪一步；CapOperate：这个版本在安全桌面上能不能操作（不能的话只能看）。
 /// </summary>
-public enum SecureDesktopLevel
+public sealed record SecureDesktopGrant(int? ServerLevel, SecureDesktopLevel LocalCeiling, bool AllowUac, bool CanSendSas, SecureDesktopLevel Cap, bool CapOperate)
 {
-    /// <summary>只有平常桌面（和以前一样）。</summary>
-    None = 0,
-    /// <summary>加上管理员确认（UAC）和 Ctrl+Alt+Del 界面。</summary>
-    Uac = 1,
-    /// <summary>再加上锁屏（以后还有登录界面）。</summary>
-    LockScreen = 2,
+    /// <summary>什么都不给：只有平常的桌面（和 0.8.13 一样）。</summary>
+    public static readonly SecureDesktopGrant None = new((int)SecureDesktopLevel.None, SecureDesktopLevel.None, false, false, SecureDesktopLevel.None, false);
+
+    /// <summary>实际用的级别（三样里最低的）。不经管道传。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SecureDesktopLevel Effective => SecureDesktopRules.Effective(ServerLevel, LocalCeiling, Cap);
 }
 
 /// <summary>
 /// 远程时截屏、注入线程能不能跟着输入桌面切过去（docs/DESIGN.md"远程协助：UAC、锁屏"）。纯函数，单元测试覆盖。
 /// 原则：拿不准就不跟——线程留在平常桌面上，Windows 自己就不让它截、不让它点安全桌面，这里的规则写错了也漏不出去（"关着失效"）。
-/// - 平常桌面：照旧（看、操作都行；只看模式不能操作）。
-/// - UAC / Ctrl+Alt+Del：本机上限和服务器设置都到了 Uac；电脑前的人点"同意"的那种（Prompt）还得在同意窗口里勾了"也允许处理管理员确认"；
-///   PIN、免同意名单进来的不用勾（同意那一步本来就跳过了）。只看模式能看、不能操作。
-/// - 锁屏：本机上限和服务器设置都到了 LockScreen，而且只给 PIN、免同意名单进来的（锁着屏时电脑前多半没人，"同意"不算数）。只看模式能看、不能操作。
-/// - 登录界面（没人登录）：还没做（第二期），不跟。
-/// - 认不出来的：不跟。
+/// 能不能看、能不能操作的规矩在 <see cref="SecureDesktopRules"/>（服务器也用）；这里多认出现在是哪种界面，再加上这个版本的限制。
 /// </summary>
 public static class DesktopPolicy
 {
@@ -55,41 +52,49 @@ public static class DesktopPolicy
     public const string ScreenSaverDesktop = "Screen-saver";
 
     /// <summary>
-    /// 认出现在是哪一种界面。锁屏标志优先于桌面的名字（Windows 11 锁屏时输入桌面有时还叫 Default）。
-    /// 问不到锁屏标志时哪个桌面都不敢认（Default 可能是锁屏幕布，Winlogon 可能是 LogonUI 的密码框）：一律 Unknown。
-    /// desktopName：OpenInputDesktop 的名字（打不开时 null）；locked：WTS 会话标志（null = 问不到）；userLoggedOn：控制台会话里有没有人登录。
+    /// 认出现在是哪一种界面，拿不准的一律 Unknown：
+    /// - 没人登录：SignIn；控制台不是自己的会话、自己的会话不是 Active（断开了、问不到）：Unknown。
+    /// - 锁屏标志说锁着：LockScreen（Windows 11 锁屏时输入桌面有时还叫 Default）。
+    /// - Default：问不到锁屏标志时 Unknown（可能是锁屏的幕布）；前台是 consent.exe 时 SecurePrompt；否则 Normal。
+    /// - Winlogon：确定没锁时 SecurePrompt，否则 Unknown（可能是锁屏的密码框）。Screen-saver：确定没锁时 LockScreen，否则 Unknown。
+    /// - 打不开输入桌面、名字没见过：Unknown。
     /// </summary>
-    public static DesktopKind Classify(string? desktopName, bool? locked, bool userLoggedOn)
+    public static RemoteDesktopKind Classify(DesktopSnapshot s)
     {
-        if (!userLoggedOn) return DesktopKind.SignIn;
-        if (locked == true) return DesktopKind.LockScreen;
-        return desktopName switch
-        {
-            null => DesktopKind.Unknown,
-            _ when string.Equals(desktopName, DefaultDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.Normal,
-            _ when string.Equals(desktopName, WinlogonDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.SecurePrompt,
-            _ when string.Equals(desktopName, ScreenSaverDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.LockScreen,
-            _ => DesktopKind.Unknown,
-        };
+        if (!s.LoggedOn) return RemoteDesktopKind.SignIn;
+        if (!s.OwnSessionIsConsole || s.ConnectActive != true) return RemoteDesktopKind.Unknown;
+        if (s.Locked == true) return RemoteDesktopKind.LockScreen;
+        var name = s.Name;
+        if (name is null) return RemoteDesktopKind.Unknown;
+        if (Is(name, DefaultDesktop))
+            return s.Locked is null ? RemoteDesktopKind.Unknown : s.ConsentForeground ? RemoteDesktopKind.SecurePrompt : RemoteDesktopKind.Normal;
+        if (Is(name, WinlogonDesktop)) return s.Locked == false ? RemoteDesktopKind.SecurePrompt : RemoteDesktopKind.Unknown;
+        if (Is(name, ScreenSaverDesktop)) return s.Locked == false ? RemoteDesktopKind.LockScreen : RemoteDesktopKind.Unknown;
+        return RemoteDesktopKind.Unknown;
     }
 
-    /// <summary>
-    /// 这次远程在这种界面上能不能看、能不能操作。serverLevel：服务器上这台电脑的设置（会话开始时定下的快照）；
-    /// localCeiling：本机管理员设的上限；allowUac：Prompt 的那种，电脑前的人在同意窗口里勾了"也允许处理管理员确认"。
-    /// </summary>
-    public static DesktopAccess Decide(DesktopKind kind, RemoteSessionMode mode, RemoteConsentType consent,
-        SecureDesktopLevel serverLevel, SecureDesktopLevel localCeiling, bool allowUac)
+    /// <summary>认不出来（<see cref="Classify"/> 给 Unknown）是因为什么（写日志用，同一个原因只写一次）；不是 Unknown 时 null。</summary>
+    public static string? UnknownCause(DesktopSnapshot s)
     {
-        var level = (SecureDesktopLevel)Math.Min((int)serverLevel, (int)localCeiling);
-        var control = mode == RemoteSessionMode.Control;
-        var unattended = consent is RemoteConsentType.Unattended or RemoteConsentType.Trusted;
-        var allowed = kind switch
-        {
-            DesktopKind.Normal => true,
-            DesktopKind.SecurePrompt => level >= SecureDesktopLevel.Uac && (unattended || allowUac),
-            DesktopKind.LockScreen => level >= SecureDesktopLevel.LockScreen && unattended,
-            _ => false,
-        };
-        return allowed ? new DesktopAccess(true, control) : DesktopAccess.None;
+        if (Classify(s) != RemoteDesktopKind.Unknown) return null;
+        if (!s.OwnSessionIsConsole) return "控制台不是工作进程所在的会话";
+        if (s.ConnectActive is null) return "问不到会话的连接状态";
+        if (s.ConnectActive == false) return "会话不是 Active（断开了）";
+        if (s.Name is null) return "打不开输入桌面";
+        if (s.Locked is null) return $"问不到锁屏标志（输入桌面 {s.Name}）";
+        return $"没见过的输入桌面 {s.Name}";
     }
+
+    /// <summary>这次远程在这种界面上能不能看、能不能操作：按 <see cref="SecureDesktopRules.Decide"/>，再加上这个版本在安全桌面上能不能操作。</summary>
+    public static DesktopAccess Decide(RemoteDesktopKind kind, RemoteSessionMode mode, RemoteConsentType consent, SecureDesktopGrant grant)
+    {
+        var access = SecureDesktopRules.Decide(kind, mode, consent, grant.Effective, grant.AllowUac);
+        return kind != RemoteDesktopKind.Normal && !grant.CapOperate ? access with { Operate = false } : access;
+    }
+
+    /// <summary>看不了的时候为什么（见 <see cref="SecureDesktopRules.Reason"/>）。</summary>
+    public static RemoteDesktopReason Reason(RemoteDesktopKind kind, RemoteSessionMode mode, RemoteConsentType consent, SecureDesktopGrant grant)
+        => SecureDesktopRules.Reason(kind, mode, consent, grant.ServerLevel, grant.LocalCeiling, grant.Cap, grant.AllowUac);
+
+    private static bool Is(string name, string desktop) => string.Equals(name, desktop, StringComparison.OrdinalIgnoreCase);
 }

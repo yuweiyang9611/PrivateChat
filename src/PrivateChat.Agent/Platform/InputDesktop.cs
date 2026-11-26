@@ -61,7 +61,7 @@ internal static class InputDesktop
 /// allow：只切到允许的桌面（不允许的就留在原来的桌面上——留在 Default 上时 Windows 自己就不让截、不让点安全桌面，策略写错了也漏不出去）。
 /// 切换时先切过去再关旧的句柄（线程还挂着的桌面句柄关不掉）。
 /// </summary>
-internal sealed class DesktopFollower : IDisposable
+internal sealed class DesktopFollower : IDesktopAttacher
 {
     private readonly int _threadId = Environment.CurrentManagedThreadId;
     private readonly IntPtr _original = InputDesktop.Native.GetThreadDesktop(InputDesktop.Native.GetCurrentThreadId());
@@ -122,6 +122,21 @@ internal sealed class DesktopFollower : IDisposable
         Current = name;
         Problem = null;
         return true;
+    }
+
+    /// <summary>回到线程原来的桌面、关掉切过去时打开的句柄（还在原来的桌面上时什么都不做）。只能在建它的线程上调。</summary>
+    public void ReturnToOriginal()
+    {
+        if (Environment.CurrentManagedThreadId != _threadId) throw new InvalidOperationException("DesktopFollower 只能在建它的线程上用");
+        if (_attached == IntPtr.Zero) return;
+        if (!InputDesktop.Native.SetThreadDesktop(_original))
+        {
+            Problem = $"SetThreadDesktop（回到原来的桌面）：{Describe(Marshal.GetLastWin32Error())}";
+            return;
+        }
+        InputDesktop.Native.CloseDesktop(_attached);
+        _attached = IntPtr.Zero;
+        Current = InputDesktop.NameOf(_original);
     }
 
     /// <summary>回到线程原来的桌面、关掉打开的句柄。要在同一个线程上调。</summary>

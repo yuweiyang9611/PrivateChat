@@ -34,7 +34,8 @@ public sealed class SendInputSink : IInputSink
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, INPUT[] inputs, int size);
 
-    private static void Send(params INPUT[] inputs) => SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    /// <summary>true = 系统把这几个事件都收下了（个数不够多半是这个线程不在输入桌面上）。管理员权限的窗口挡掉的（UIPI）照样返回 true。</summary>
+    private static bool Send(params INPUT[] inputs) => SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) == inputs.Length;
 
     private static INPUT Mouse(uint flags, int dx = 0, int dy = 0, uint data = 0)
         => new() { type = INPUT_MOUSE, mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } };
@@ -42,16 +43,16 @@ public sealed class SendInputSink : IInputSink
     private static INPUT Keyboard(ushort vk, ushort scan, uint flags)
         => new() { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags } };
 
-    public void MouseMove(int x, int y)
+    public bool MouseMove(int x, int y)
     {
         // 绝对坐标按虚拟桌面 0..65535 归一化（多显示器、负坐标都覆盖）
         var v = SystemInformation.VirtualScreen;
         var nx = (int)Math.Round((x - v.X) * 65535.0 / Math.Max(1, v.Width - 1));
         var ny = (int)Math.Round((y - v.Y) * 65535.0 / Math.Max(1, v.Height - 1));
-        Send(Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny));
+        return Send(Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny));
     }
 
-    public void MouseButton(RemoteMouseButton button, bool down)
+    public bool MouseButton(RemoteMouseButton button, bool down)
     {
         var input = button switch
         {
@@ -61,24 +62,24 @@ public sealed class SendInputSink : IInputSink
             RemoteMouseButton.Back => Mouse(down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, data: 1),
             _ => Mouse(down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, data: 2),
         };
-        Send(input);
+        return Send(input);
     }
 
-    public void Wheel(int dx, int dy)
+    public bool Wheel(int dx, int dy)
     {
-        if (dy != 0) Send(Mouse(MOUSEEVENTF_WHEEL, data: unchecked((uint)dy)));
-        if (dx != 0) Send(Mouse(MOUSEEVENTF_HWHEEL, data: unchecked((uint)dx)));
+        var ok = dy == 0 || Send(Mouse(MOUSEEVENTF_WHEEL, data: unchecked((uint)dy)));
+        return (dx == 0 || Send(Mouse(MOUSEEVENTF_HWHEEL, data: unchecked((uint)dx)))) && ok;
     }
 
-    public void Key(ushort scanCode, bool down)
+    public bool Key(ushort scanCode, bool down)
     {
         var flags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP);
         if ((scanCode & 0xFF00) == 0xE000) flags |= KEYEVENTF_EXTENDEDKEY;
-        Send(Keyboard(0, (ushort)(scanCode & 0xFF), flags));
+        return Send(Keyboard(0, (ushort)(scanCode & 0xFF), flags));
     }
 
     /// <summary>文字（输入法打好的中文、手机键盘）：按 UTF-16 码元逐个发 Unicode 键；换行、制表用真实按键。</summary>
-    public void Text(string text)
+    public bool Text(string text)
     {
         var inputs = new List<INPUT>(text.Length * 2);
         foreach (var c in text)
@@ -94,6 +95,6 @@ public sealed class SendInputSink : IInputSink
             inputs.Add(Keyboard(0, c, KEYEVENTF_UNICODE));
             inputs.Add(Keyboard(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
         }
-        if (inputs.Count > 0) Send([.. inputs]);
+        return inputs.Count == 0 || Send([.. inputs]);
     }
 }

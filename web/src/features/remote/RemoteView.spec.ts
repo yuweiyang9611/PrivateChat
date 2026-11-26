@@ -2,7 +2,7 @@ import { createApp, nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
-import { Features, FrameType, StatusCode } from './protocol'
+import { DesktopKind, DesktopReason, Features, FrameType, StatusCode, type DesktopState } from './protocol'
 import type { RemoteClientEvents } from './RemoteClient'
 import RemoteView from './RemoteView.vue'
 
@@ -76,5 +76,59 @@ it('安全桌面上暂停正在排队和新来的输入，仍可静音、结束�
     app.unmount()
     root.remove()
     localStorage.removeItem('remote.sound')
+  }
+})
+
+it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端）就是默认的提示、没有 data-desktop-kind；不认识的原因也用默认的', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const cover = () => root.querySelector<HTMLElement>('[data-testid="remote-blocked"]')
+  const hint = () => root.querySelector<HTMLElement>('[data-testid="remote-blocked-hint"]')?.textContent ?? ''
+  const paused = (d: Partial<DesktopState>): DesktopState =>
+    ({ epoch: 1, kind: DesktopKind.SecurePrompt, see: false, operate: false, sas: false, fresh: false, reason: DesktopReason.NotYet, fromTimestamp: 0, ...d })
+  try {
+    app.mount(root)
+    await nextTick()
+    const canvas = root.querySelector<HTMLElement>('[data-testid="remote-canvas"]')!
+    Object.defineProperty(canvas, 'getContext', { value: () => ({ clearRect: vi.fn() }) })
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: 0 })
+    events.status(StatusCode.SecureDesktop, '对方电脑在锁屏或系统安全提示界面')
+    await nextTick()
+    // 老被控端（不发 Desktop 帧）：和以前一样
+    expect(cover()?.hasAttribute('data-desktop-kind')).toBe(false)
+    expect(cover()?.hasAttribute('data-desktop-reason')).toBe(false)
+    expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')
+
+    events.desktop(paused({ reason: DesktopReason.LocalOff }))
+    await nextTick()
+    expect(cover()?.dataset.desktopKind).toBe('SecurePrompt')
+    expect(cover()?.dataset.desktopReason).toBe('LocalOff')
+    expect(hint()).toContain('这台电脑没打开「锁屏和管理员确认时也能远程」')
+
+    events.desktop(paused({ kind: DesktopKind.LockScreen, reason: DesktopReason.LockNeedsPin }))
+    await nextTick()
+    expect(cover()?.dataset.desktopKind).toBe('LockScreen')
+    expect(hint()).toContain('锁屏时只有输了 PIN')
+
+    // 这一步只会出现的几种（还不支持、认不出来、没人登录）和以后加的原因：默认的提示
+    for (const reason of [DesktopReason.NotYet, DesktopReason.Unknown, DesktopReason.SignIn, DesktopReason.CannotFollow, 99]) {
+      events.desktop(paused({ reason }))
+      await nextTick()
+      expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')
+    }
+    expect(cover()?.dataset.desktopReason).toBe('99')
+    events.desktop(paused({ kind: 42, reason: DesktopReason.Unknown }))
+    await nextTick()
+    expect(cover()?.dataset.desktopKind).toBe('42')
+    expect(cover()?.dataset.desktopReason).toBe('Unknown')
+
+    // 状态说能看了：遮罩收起
+    events.desktop(paused({ kind: DesktopKind.Normal, see: true, operate: true, reason: DesktopReason.None }))
+    events.status(StatusCode.Ok, '')
+    await nextTick()
+    expect(cover()).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
   }
 })

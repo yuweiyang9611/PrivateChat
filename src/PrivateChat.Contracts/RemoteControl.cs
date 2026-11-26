@@ -21,6 +21,7 @@ public enum RemoteFrameType : byte
     Audio = 0x08,       // 对方电脑正在播放的声音
     Ping = 0x09,        // 量线路往返时间的探测包，控制端原样回 Pong
     Transport = 0x0A,   // 画面和声音现在走哪条线路（见 RemoteTransportState）
+    Desktop = 0x0B,     // 对方电脑现在在哪种界面上、能不能看 / 操作、为什么停了（只发给说过 ViewerHello 的控制端；老网页不认识，直接忽略）
 
     // 控制端 → Agent
     MouseMove = 0x10,
@@ -40,7 +41,42 @@ public enum RemoteFrameType : byte
     ReceiverReport = 0x1E,  // 快速线路下，控制端每秒报一次自己收得怎么样
     MaxFps = 0x1F,          // 控制端解码 / 画画跟不上：请被控端每秒最多发几帧（0 = 不限）。老版本被控端不认识，直接忽略
     SetVideo = 0x20,        // 画质菜单：档位 + 分辨率 / 帧率 / 码率上限（被控端 0.8.6 起；收到过它之后不再理 SetQuality）
+    ViewerHello = 0x21,     // 控制端能做什么（RemoteViewerFeatures），每次对端连上都说一遍。老版本被控端不认识，直接忽略
+    DesktopSeen = 0x22,     // 控制端已经画出了这一段（epoch）的新画面。老版本被控端不认识，直接忽略
 }
+
+/// <summary>
+/// 对方电脑现在在哪种界面上（Desktop 帧）。只在这里加值、不改已有的：网页不认识的值按"认不出来"显示。
+/// Normal 平常的桌面；SecurePrompt 管理员确认（UAC）或 Ctrl+Alt+Del 界面；LockScreen 锁屏；SignIn 没人登录的登录界面；Unknown 认不出来。
+/// </summary>
+public enum RemoteDesktopKind : byte { Normal = 0, SecurePrompt = 1, LockScreen = 2, SignIn = 3, Unknown = 4 }
+
+/// <summary>
+/// 画面或操作为什么停了（Desktop 帧）。网页按这个给对方的提示；不认识的值用默认的提示。
+/// NotYet：这个版本还不支持（只有版本这一条挡着）；LocalOff：那台电脑本机没打开；ServerOff：电脑的主人在网页上关了；
+/// NeedsUacConsent：电脑前的人同意时没勾"也允许处理管理员确认"；UnattendedUacOff：那台电脑只在电脑前的人同意并勾选时才允许 UAC；
+/// LockNeedsPin：锁屏只给 PIN、免同意名单；LocalUser：电脑前有人在用；SignIn：没人登录；Unknown：认不出来；CannotFollow：跟不过去（切桌面失败）。
+/// </summary>
+public enum RemoteDesktopReason : byte
+{
+    None = 0, NotYet = 1, LocalOff = 2, ServerOff = 3, NeedsUacConsent = 4, UnattendedUacOff = 5,
+    LockNeedsPin = 6, LocalUser = 7, SignIn = 8, Unknown = 9, CannotFollow = 10,
+}
+
+/// <summary>Desktop 帧里的标志：See 能看；Operate 能操作；Sas 能按 Ctrl+Alt+Del；Fresh 这一段已经有新画面了（时间戳在 FromTimestamp）。</summary>
+[Flags]
+public enum RemoteDesktopFlags : byte { None = 0, See = 1, Operate = 2, Sas = 4, Fresh = 8 }
+
+/// <summary>
+/// 控制端说自己能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方电脑在哪种界面上、为什么停了）。
+/// AcksDesktop：画出了一段的新画面会回 DesktopSeen。被控端只给说过它的控制端看、操作 Windows 安全界面（围栏要它来开）；
+/// 只说了 FollowsDesktop 的在平常桌面以外一律看不了，以后被控端放开了 UAC，它也不会因为不回 DesktopSeen 被围栏挡住。真回 DesktopSeen 的网页才设这一位。
+/// </summary>
+[Flags]
+public enum RemoteViewerFeatures : byte { None = 0, FollowsDesktop = 1, AcksDesktop = 2 }
+
+/// <summary>Desktop 帧：第几段（u16，换一次界面加一，会绕回 0）、哪种界面、标志、停了的原因、这一段第一帧新画面的时间戳（和视频帧同一个时钟）。</summary>
+public sealed record DesktopFrame(int Epoch, RemoteDesktopKind Kind, RemoteDesktopFlags Flags, RemoteDesktopReason Reason, uint FromTimestamp = 0);
 
 /// <summary>
 /// 画面和声音走哪条线路。Relay：经我们自己的服务器中继（WebSocket，一直有）；
@@ -154,6 +190,10 @@ public abstract record ControlFrame
     /// 数是网页定的，被控端只夹到能接受的范围（见 Agent 的 VideoSettings.From）。
     /// </summary>
     public sealed record SetVideo(RemoteVideoMode Mode, int MaxWidth, int MaxHeight, int Fps, int MaxKbps) : ControlFrame;
+    /// <summary>控制端能做什么（不认识的位原样留着，被控端只看认识的）。</summary>
+    public sealed record ViewerHello(RemoteViewerFeatures Features) : ControlFrame;
+    /// <summary>控制端已经画出了第 Epoch 段的新画面（被控端据此才让这一段的点击过去，见 DesktopGate）。</summary>
+    public sealed record DesktopSeen(int Epoch) : ControlFrame;
 }
 
 public static class RemoteFrames
@@ -260,6 +300,27 @@ public static class RemoteFrames
 
     public static byte[] Clipboard(string text) => WithText(RemoteFrameType.Clipboard, text);
 
+    /// <summary>对方电脑现在在哪种界面上：epoch(u16)、kind(u8)、flags(u8)、reason(u8)、fromTimestamp(u32)，共 10 字节。</summary>
+    public static byte[] Desktop(DesktopFrame f)
+    {
+        var b = new byte[10];
+        b[0] = (byte)RemoteFrameType.Desktop;
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(1), (ushort)f.Epoch);
+        b[3] = (byte)f.Kind;
+        b[4] = (byte)f.Flags;
+        b[5] = (byte)f.Reason;
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(6), f.FromTimestamp);
+        return b;
+    }
+
+    /// <summary>解析 Desktop 帧（测试用；网页那份在 protocol.ts）。不认识的界面、原因原样留着（转成枚举但不一定有名字）。</summary>
+    public static DesktopFrame? ParseDesktop(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 10 || b[0] != (byte)RemoteFrameType.Desktop) return null;
+        return new DesktopFrame(BinaryPrimitives.ReadUInt16LittleEndian(b[1..]), (RemoteDesktopKind)b[3], (RemoteDesktopFlags)b[4],
+            (RemoteDesktopReason)b[5], BinaryPrimitives.ReadUInt32LittleEndian(b[6..]));
+    }
+
     /// <summary>类型字节 + 可选前缀字节 + UTF-8 文本（超过上限时截断在字符边界上）。</summary>
     private static byte[] WithText(RemoteFrameType type, string text, byte? prefix = null)
     {
@@ -309,6 +370,8 @@ public static class RemoteFrames
             RemoteFrameType.ReceiverReport when p.Length >= 9 => new ControlFrame.ReceiverReport(
                 BinaryPrimitives.ReadUInt16LittleEndian(p), BinaryPrimitives.ReadUInt16LittleEndian(p[2..]),
                 BinaryPrimitives.ReadUInt16LittleEndian(p[4..]), p[6], BinaryPrimitives.ReadUInt16LittleEndian(p[7..])),
+            RemoteFrameType.ViewerHello when p.Length >= 1 => new ControlFrame.ViewerHello((RemoteViewerFeatures)p[0]),
+            RemoteFrameType.DesktopSeen when p.Length >= 2 => new ControlFrame.DesktopSeen(BinaryPrimitives.ReadUInt16LittleEndian(p)),
             _ => null,
         };
     }
@@ -371,6 +434,10 @@ public static class RemoteFrames
         BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(1), timestampMs);
         return b;
     }
+
+    public static byte[] ViewerHello(RemoteViewerFeatures features) => [(byte)RemoteFrameType.ViewerHello, (byte)features];
+
+    public static byte[] DesktopSeen(int epoch) => [(byte)RemoteFrameType.DesktopSeen, (byte)epoch, (byte)(epoch >> 8)];
 }
 
 /// <summary>Agent 的 SignalR 通道（/hubs/agent）上的方法名与载荷。</summary>

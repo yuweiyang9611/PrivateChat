@@ -10,8 +10,9 @@ import { RemoteClient, webCodecsSupported, type AudioState, type LineProblem, ty
 import { realtimeSupported } from './RemoteRealtime'
 import { audioSupported } from './RemoteAudio'
 import {
-  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, encode, Features, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint, normalizeVideoSettings, Quality, scanCodeOf, SpecialKey,
-  StatsFlags, StatusCode, utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, WheelAccumulator, type MonitorInfo, type QualityPreset, type VideoSettings,
+  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopReason, desktopKindName, desktopReasonName, encode, Features, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint,
+  normalizeVideoSettings, Quality, scanCodeOf, SpecialKey, StatsFlags, StatusCode, utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, WheelAccumulator,
+  type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
 import { formatKbps } from './format'
 import { ViewerTelemetry, viewerEnvironment } from './viewerTelemetry'
@@ -34,6 +35,8 @@ const video = ref<{ width: number; height: number; fps: number; monitor: number 
 const monitors = ref<MonitorInfo[]>([])
 const stats = ref<RemoteStats | null>(null)
 const blocked = ref<{ code: number; message: string } | null>(null)
+/** 对方电脑现在在哪种界面上、为什么停了（对方装成系统服务后才有；老版本被控端一直是 null） */
+const desktop = ref<DesktopState | null>(null)
 const unsupported = ref(!webCodecsSupported())
 /** 这个窗口的控制连接被别的窗口 / 设备顶掉了（会话还在，在那边用着） */
 const replaced = ref(false)
@@ -135,6 +138,17 @@ function onPageHide(): void {
 const session = computed(() => remote.sessions[props.id])
 const state = computed(() => session.value?.state)
 const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
+/** 暂停的遮罩上的提示：对方说了为什么停的用它的说法；没说、说的是"还不支持 / 认不出来 / 没人登录"或者不认识的，用默认的 */
+const DESKTOP_HINTS: Partial<Record<number, string>> = {
+  [DesktopReason.LocalOff]: 'remote.viewer.desktopHints.localOff',
+  [DesktopReason.ServerOff]: 'remote.viewer.desktopHints.serverOff',
+  [DesktopReason.NeedsUacConsent]: 'remote.viewer.desktopHints.needsUacConsent',
+  [DesktopReason.UnattendedUacOff]: 'remote.viewer.desktopHints.unattendedUacOff',
+  [DesktopReason.LockNeedsPin]: 'remote.viewer.desktopHints.lockNeedsPin',
+  [DesktopReason.LocalUser]: 'remote.viewer.desktopHints.localUser',
+}
+const pausedDesktop = computed(() => (desktop.value && !desktop.value.see ? desktop.value : null))
+const pausedHint = computed(() => t(DESKTOP_HINTS[pausedDesktop.value?.reason ?? -1] ?? 'remote.viewer.secureDesktopHint'))
 const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value)
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
@@ -306,6 +320,7 @@ watch(() => props.id, (id, old) => {
   monitors.value = []
   stats.value = null
   blocked.value = null
+  desktop.value = null
   textOpen.value = false
   customOpen.value = false
   void remote.get(id).catch(() => (notFound.value = true))
@@ -329,6 +344,7 @@ function startClient(): void {
   audioInfo.value = { scheduled: 0, peak: 0 }
   line.value = 'relay'
   lineProblem.value = null
+  desktop.value = null
   const c = new RemoteClient(props.id, canvas.value, {
     state: (s) => (link.value = s),
     config: (v) => {
@@ -359,6 +375,10 @@ function startClient(): void {
         surface?.getContext('2d')?.clearRect(0, 0, surface.width, surface.height)
       }
       blocked.value = code === StatusCode.Ok ? null : { code, message }
+    },
+    // 对方说在哪种界面上、为什么停了：暂停的遮罩照旧跟着状态（Status）走，这里只换上它说的原因
+    desktop: (d) => {
+      if (client === c) desktop.value = d
     },
     clipboard: (text) => {
       if (!control.value || client !== c) return
@@ -900,9 +920,16 @@ watch(textOpen, (open) => {
       </div>
       <template v-else-if="state === 'Active'">
         <div v-if="unsupported" class="absolute inset-0 flex items-center justify-center p-6 text-center">{{ t('remote.viewer.unsupported') }}</div>
-        <div v-else-if="secureDesktop" class="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center" role="status" data-testid="remote-blocked">
+        <div
+          v-else-if="secureDesktop"
+          class="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center"
+          role="status"
+          data-testid="remote-blocked"
+          :data-desktop-kind="pausedDesktop ? desktopKindName(pausedDesktop.kind) : undefined"
+          :data-desktop-reason="pausedDesktop ? desktopReasonName(pausedDesktop.reason) : undefined"
+        >
           <div class="text-lg">{{ t('remote.viewer.secureDesktop') }}</div>
-          <div class="max-w-md text-sm text-gray-300">{{ t('remote.viewer.secureDesktopHint') }}</div>
+          <div class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-hint">{{ pausedHint }}</div>
         </div>
         <div v-else-if="blocked" class="absolute inset-x-0 top-0 p-3 text-center text-sm" style="background: rgba(217, 48, 37, 0.85)" data-testid="remote-blocked">
           {{ t('remote.viewer.captureFailed', { msg: blocked.message }) }}
