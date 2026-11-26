@@ -68,6 +68,10 @@ public class Device
     /// <summary>Agent 上报：版本、系统（显示器信息只在内存里，见 AgentRegistry）。</summary>
     public string? AgentVersion { get; set; }
     public string? Os { get; set; }
+    public string? AgentMode { get; set; }
+    public int? AgentSecureCeiling { get; set; }
+    /// <summary>为空时跟那台电脑的设置。</summary>
+    public string? SecureDesktopLevel { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? RevokedAt { get; set; }
 }

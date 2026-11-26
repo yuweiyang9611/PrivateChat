@@ -149,6 +149,8 @@ const DESKTOP_HINTS: Partial<Record<number, string>> = {
 }
 const pausedDesktop = computed(() => (desktop.value && !desktop.value.see ? desktop.value : null))
 const pausedHint = computed(() => t(DESKTOP_HINTS[pausedDesktop.value?.reason ?? -1] ?? 'remote.viewer.secureDesktopHint'))
+const targetDevice = computed(() => remote.devices.find((device) => device.id === session.value?.targetDeviceId))
+const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevice.value.agentMode === 'user')
 const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value)
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
@@ -268,6 +270,7 @@ function toast(type: 'success' | 'warning' | 'error', message: string): void {
 
 onMounted(async () => {
   void family.load()
+  if (!remote.devices.length) void remote.load().catch(() => undefined)
   tick = window.setInterval(() => (now.value = Date.now()), 1000)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   document.addEventListener('paste', onPaste)
@@ -930,6 +933,12 @@ watch(textOpen, (open) => {
         >
           <div class="text-lg">{{ t('remote.viewer.secureDesktop') }}</div>
           <div class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-hint">{{ pausedHint }}</div>
+          <div v-if="pausedInUserMode" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-user-mode">
+            {{ t('remote.viewer.userModePaused') }}
+            <div v-if="targetDevice?.agentFeatures?.includes('serviceSwitch')" data-testid="remote-blocked-service-switch">
+              {{ t('remote.viewer.serviceSwitchHint') }}
+            </div>
+          </div>
         </div>
         <div v-else-if="blocked" class="absolute inset-x-0 top-0 p-3 text-center text-sm" style="background: rgba(217, 48, 37, 0.85)" data-testid="remote-blocked">
           {{ t('remote.viewer.captureFailed', { msg: blocked.message }) }}

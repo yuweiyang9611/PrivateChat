@@ -87,7 +87,12 @@ public sealed record AgentSessionTelemetry(
     int MaxFpsCaps, int MinMaxFps,
     int LineConnects, int LineFailures, IReadOnlyList<string> LineProblems,
     TelemetryStat? LossPermille, TelemetryStat? ReceivedKbps, TelemetryStat? JitterBufferMs, TelemetryStat? ViewerFps,
-    IReadOnlyList<string> Errors, IReadOnlyList<PublisherAttemptTelemetry>? PublisherAttempts = null);
+    IReadOnlyList<string> Errors, IReadOnlyList<PublisherAttemptTelemetry>? PublisherAttempts = null,
+    SecureDesktopSummary? Secure = null);
+
+/// <summary>被控端上报的安全桌面使用情况，供会话记录参考。</summary>
+public sealed record SecureDesktopSummary(int UacSeeSeconds, int UacOperateSeconds, int LockSeconds, int SasPresses,
+    bool UnlockedByRemote, bool Relocked);
 
 public sealed record PublisherAttemptTelemetry(
     int Attempt, string Outcome, string Strategy, int TotalMs, int? IceConfigMs, int? GatherMs,

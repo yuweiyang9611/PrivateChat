@@ -58,7 +58,9 @@ public static class TelemetrySanitizer
             .TakeLast(8).Select(a => new PublisherAttemptTelemetry(
                 a.Attempt, a.Outcome, a.Strategy is "all" or "relay" ? a.Strategy : "unknown", Duration(a.TotalMs),
                 DurationOrNull(a.IceConfigMs), DurationOrNull(a.GatherMs), DurationOrNull(a.PublishMs), DurationOrNull(a.HandshakeMs),
-                Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType))).ToArray());
+                Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType))).ToArray(),
+        t.Secure is { } secure ? new SecureDesktopSummary(Count(secure.UacSeeSeconds), Count(secure.UacOperateSeconds),
+            Count(secure.LockSeconds), Count(secure.SasPresses), secure.UnlockedByRemote, secure.Relocked) : null);
 
     public static ViewerSessionTelemetry Viewer(ViewerSessionTelemetry v) => new(
         v.Final, Text(v.Browser, MaxBrowser), Text(v.Platform, MaxBrowser),

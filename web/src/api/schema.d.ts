@@ -540,6 +540,183 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/remote/agent/update-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description No Content */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/remote/agent/telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description No Content */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/remote/sessions/{id}/telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description No Content */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/remote/sessions/{id}/viewer-telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description No Content */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/telemetry/devices/{deviceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    limit?: number;
+                };
+                header?: never;
+                path: {
+                    deviceId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/plain": components["schemas"]["DeviceTelemetryDto"];
+                        "application/json": components["schemas"]["DeviceTelemetryDto"];
+                        "text/json": components["schemas"]["DeviceTelemetryDto"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/push/vapid-public-key": {
         parameters: {
             query?: never;
@@ -3499,11 +3676,81 @@ export interface components {
             added: number;
             album: components["schemas"]["AlbumDto"];
         };
+        AgentSessionTelemetry: {
+            agentVersion: string;
+            final: boolean;
+            /** Format: int32 */
+            videoSeconds: number;
+            /** Format: int32 */
+            relaySeconds: number;
+            /** Format: int32 */
+            realtimeSeconds: number;
+            encoder: string;
+            qualityMode: boolean;
+            capture: string;
+            settings: components["schemas"]["TelemetrySettingsUse"][];
+            sizes: components["schemas"]["TelemetrySizeUse"][];
+            sentFps: components["schemas"]["TelemetryStat"];
+            sentKbps: components["schemas"]["TelemetryStat"];
+            targetKbps: components["schemas"]["TelemetryStat"];
+            captureMs: components["schemas"]["TelemetryStat"];
+            encodeMs: components["schemas"]["TelemetryStat"];
+            cpuPercent: components["schemas"]["TelemetryStat"];
+            rttMs: components["schemas"]["TelemetryStat"];
+            /** Format: int32 */
+            cpuBoundSeconds: number;
+            /** Format: int32 */
+            secureDesktopSeconds: number;
+            /** Format: int32 */
+            autoNetworkSteps: number;
+            /** Format: int32 */
+            autoCpuSteps: number;
+            /** Format: int32 */
+            autoCpuUndos: number;
+            /** Format: int32 */
+            keyFramesRequested: number;
+            /** Format: int32 */
+            stalls: number;
+            /** Format: int32 */
+            relaySendDrops: number;
+            /** Format: int32 */
+            maxFpsCaps: number;
+            /** Format: int32 */
+            minMaxFps: number;
+            /** Format: int32 */
+            lineConnects: number;
+            /** Format: int32 */
+            lineFailures: number;
+            lineProblems: string[];
+            lossPermille: null | components["schemas"]["TelemetryStat"];
+            receivedKbps: null | components["schemas"]["TelemetryStat"];
+            jitterBufferMs: null | components["schemas"]["TelemetryStat"];
+            viewerFps: null | components["schemas"]["TelemetryStat"];
+            errors: string[];
+            publisherAttempts?: null | components["schemas"]["PublisherAttemptTelemetry"][];
+            secure?: null | components["schemas"]["SecureDesktopSummary"];
+        };
         AgentSetupDto: {
             serverUrl: string;
             downloadUrl: null | string;
             setupCode: string;
             accessTokenConfigured: boolean;
+        };
+        AgentTelemetrySnapshot: {
+            agentVersion: string;
+            /** Format: date-time */
+            collectedAt: string;
+            fingerprint: string;
+            os: components["schemas"]["TelemetryOs"];
+            cpu: components["schemas"]["TelemetryCpu"];
+            /** Format: int64 */
+            memoryBytes: number;
+            gpus: components["schemas"]["TelemetryGpu"][];
+            displays: components["schemas"]["TelemetryDisplay"][];
+            encoders: components["schemas"]["TelemetryEncoder"][];
+            capture: components["schemas"]["TelemetryCapture"];
+            remoteDesktopSession: boolean;
+            problems: string[];
         };
         AlbumDto: {
             /** Format: uuid */
@@ -3762,6 +4009,11 @@ export interface components {
             session: null | components["schemas"]["RemoteSessionDto"];
             trusted: boolean;
             trustedControllers: null | string[];
+            agentMode?: null | string;
+            agentFeatures?: null | string[];
+            secureCeiling?: null | components["schemas"]["RemoteSecureDesktopLevel"];
+            secureDesktopLevel?: components["schemas"]["RemoteSecureDesktopLevel"];
+            serviceMode?: null | boolean;
         };
         DeviceLookupResponse: {
             name: string;
@@ -3772,6 +4024,16 @@ export interface components {
             deviceToken: null | string;
             /** Format: uuid */
             deviceId: null | string;
+        };
+        DeviceTelemetryDto: {
+            /** Format: uuid */
+            deviceId: string;
+            deviceName: string;
+            /** Format: date-time */
+            reportedAt: null | string;
+            snapshot: null | components["schemas"]["AgentTelemetrySnapshot"];
+            sessions: components["schemas"]["SessionTelemetryDto"][];
+            recentUpdate?: null | components["schemas"]["RecentUpdateDto"];
         };
         DriveOverviewDto: {
             spaces: components["schemas"]["SpaceDto"][];
@@ -4103,6 +4365,24 @@ export interface components {
             trackName: string;
             kind: components["schemas"]["TrackKind"];
         };
+        PublisherAttemptTelemetry: {
+            /** Format: int32 */
+            attempt: number;
+            outcome: string;
+            strategy: string;
+            /** Format: int32 */
+            totalMs: number;
+            /** Format: int32 */
+            iceConfigMs: null | number;
+            /** Format: int32 */
+            gatherMs: null | number;
+            /** Format: int32 */
+            publishMs: null | number;
+            /** Format: int32 */
+            handshakeMs: null | number;
+            localCandidateType: null | string;
+            remoteCandidateType: null | string;
+        };
         PublishRequest: {
             offer: components["schemas"]["SessionDescription"];
             tracks: components["schemas"]["PublishTrackInput"][];
@@ -4175,8 +4455,26 @@ export interface components {
         ReactRequest: {
             emoji: string;
         };
+        RecentUpdateDto: {
+            /** Format: date-time */
+            checkedAt: string;
+            /** Format: date-time */
+            receivedAt: string;
+            source: string;
+            currentVersion: string;
+            targetVersion: null | string;
+            state: string;
+            /** Format: int32 */
+            elapsedMs: number;
+            failureStage: null | string;
+            errorCode: null | string;
+            /** Format: date-time */
+            confirmedAt: null | string;
+        };
         RemoteConsentRequest: {
             accept: boolean;
+            /** @default false */
+            allowUac: boolean;
         };
         /** @enum {unknown} */
         RemoteConsentType: "Prompt" | "Unattended" | "Trusted";
@@ -4207,6 +4505,8 @@ export interface components {
             mid: string;
             kind: string;
         };
+        /** @enum {unknown} */
+        RemoteSecureDesktopLevel: "None" | "UacWhenAsked" | "UacAlways" | "LockScreen" | "Follow" | null;
         RemoteSessionDto: {
             /** Format: uuid */
             id: string;
@@ -4231,6 +4531,10 @@ export interface components {
             endReason: null | string;
             /** Format: int64 */
             bytesRelayed: number;
+            /** Format: int32 */
+            secureDesktopLevel?: null | number;
+            allowUac?: null | boolean;
+            secureSummary?: null | components["schemas"]["SecureDesktopSummary"];
         };
         /** @enum {unknown} */
         RemoteSessionMode: "View" | "Control";
@@ -4241,6 +4545,8 @@ export interface components {
         };
         /** @enum {unknown} */
         RemoteSessionState: "Pending" | "Active" | "Ended";
+        /** @enum {unknown} */
+        RemoteVideoMode: "Auto" | "Smooth" | "Clear" | "Original" | "Custom";
         RenegotiateApiRequest: {
             answer: components["schemas"]["SessionDescription"];
         };
@@ -4265,6 +4571,18 @@ export interface components {
         };
         /** @enum {unknown} */
         SearchType: "All" | "Messages" | "Files" | "Moments";
+        SecureDesktopSummary: {
+            /** Format: int32 */
+            uacSeeSeconds: number;
+            /** Format: int32 */
+            uacOperateSeconds: number;
+            /** Format: int32 */
+            lockSeconds: number;
+            /** Format: int32 */
+            sasPresses: number;
+            unlockedByRemote: boolean;
+            relocked: boolean;
+        };
         SendMessageRequest: {
             /** Format: uuid */
             conversationId: string;
@@ -4286,6 +4604,21 @@ export interface components {
         SessionDescription: {
             type: string;
             sdp: string;
+        };
+        SessionTelemetryDto: {
+            /** Format: uuid */
+            sessionId: string;
+            /** Format: date-time */
+            startedAt: string;
+            /** Format: date-time */
+            endedAt: null | string;
+            endReason: null | string;
+            mode: components["schemas"]["RemoteSessionMode"];
+            controllerName: string;
+            /** Format: date-time */
+            updatedAt: string;
+            agent: null | components["schemas"]["AgentSessionTelemetry"];
+            viewer: null | components["schemas"]["ViewerSessionTelemetry"];
         };
         SharedNodeDto: {
             node: components["schemas"]["NodeDto"];
@@ -4336,6 +4669,143 @@ export interface components {
             conversationId: string;
             type: components["schemas"]["CallType"];
         };
+        TelemetryCapture: {
+            duplication: components["schemas"]["TelemetryDuplication"][];
+            /** Format: double */
+            gdiNativeMs: null | number;
+            /** Format: double */
+            gdiScaledMs: null | number;
+            error: null | string;
+        };
+        TelemetryCpu: {
+            name: string;
+            /** Format: int32 */
+            cores: number;
+            /** Format: int32 */
+            threads: number;
+            /** Format: int32 */
+            baseMhz: number;
+        };
+        TelemetryDisplay: {
+            deviceName: string;
+            /** Format: int32 */
+            width: number;
+            /** Format: int32 */
+            height: number;
+            /** Format: int32 */
+            refreshHz: number;
+            /** Format: int32 */
+            dpiScalePercent: number;
+            primary: boolean;
+            adapter: null | string;
+        };
+        TelemetryDuplication: {
+            output: string;
+            adapter: null | string;
+            ok: boolean;
+            /** Format: double */
+            firstFrameMs: null | number;
+            error: null | string;
+            /** Format: double */
+            frameMs?: null | number;
+            /** Format: double */
+            frameP90Ms?: null | number;
+            frameSize?: null | string;
+        };
+        TelemetryEncoder: {
+            name: string;
+            hardware: boolean;
+            /** Format: int32 */
+            vendorId: number;
+            activated: boolean;
+            async: boolean;
+            rateControlModes: string[];
+            qualityMode: boolean;
+            perFrameQp: boolean;
+            lowLatency: boolean;
+            accepts1080p: boolean;
+            accepts4k: boolean;
+            test: null | components["schemas"]["TelemetryEncodeTest"];
+            error: null | string;
+        };
+        TelemetryEncodeTest: {
+            /** Format: int32 */
+            width: number;
+            /** Format: int32 */
+            height: number;
+            /** Format: int32 */
+            frames: number;
+            /** Format: int32 */
+            framesOut: number;
+            /** Format: double */
+            firstFrameMs: number;
+            /** Format: double */
+            avgMs: number;
+            /** Format: double */
+            p90Ms: number;
+            /** Format: int32 */
+            bytes: number;
+            error: null | string;
+        };
+        TelemetryGpu: {
+            name: string;
+            /** Format: int32 */
+            vendorId: number;
+            /** Format: int32 */
+            deviceId: number;
+            driverVersion: string;
+            /** Format: int64 */
+            dedicatedMemoryBytes: number;
+            software: boolean;
+            outputs: string[];
+        };
+        TelemetryOs: {
+            productName: string;
+            displayVersion: string;
+            /** Format: int32 */
+            build: number;
+            /** Format: int32 */
+            revision: number;
+            edition: string;
+            is64Bit: boolean;
+        };
+        TelemetrySettingsUse: {
+            mode: components["schemas"]["RemoteVideoMode"];
+            /** Format: int32 */
+            maxWidth: number;
+            /** Format: int32 */
+            maxHeight: number;
+            /** Format: int32 */
+            fps: number;
+            /** Format: int32 */
+            maxKbps: number;
+            /** Format: int32 */
+            seconds: number;
+        };
+        TelemetrySizeUse: {
+            /** Format: int32 */
+            width: number;
+            /** Format: int32 */
+            height: number;
+            /** Format: int32 */
+            seconds: number;
+        };
+        TelemetryStat: {
+            /** Format: int32 */
+            samples: number;
+            /** Format: double */
+            mean: number;
+            /** Format: double */
+            min: number;
+            /** Format: double */
+            p10: number;
+            /** Format: double */
+            p50: number;
+            /** Format: double */
+            p90: number;
+            /** Format: double */
+            max: number;
+        };
         ToggleReactionRequest: {
             emoji: string;
         };
@@ -4370,6 +4840,7 @@ export interface components {
             pin: null | string;
             clearPin: null | boolean;
             trustedControllers?: null | string[];
+            secureDesktopLevel?: null | components["schemas"]["RemoteSecureDesktopLevel"];
         };
         UserDto: {
             /** Format: uuid */
@@ -4387,6 +4858,79 @@ export interface components {
         UserRole: "Admin" | "Member" | "Child";
         VapidPublicKeyResponse: {
             publicKey: string;
+        };
+        ViewerFastAttemptTelemetry: {
+            /** Format: int32 */
+            attempt: number;
+            outcome: string;
+            /** Format: int32 */
+            totalMs: number;
+            /** Format: int32 */
+            publisherWaitMs: null | number;
+            /** Format: int32 */
+            pullToFirstFrameMs: null | number;
+        };
+        ViewerPlaybackTelemetry: {
+            /** Format: int32 */
+            fastFramesDecoded: null | number;
+            /** Format: int32 */
+            fastFramesDropped: null | number;
+            /** Format: int32 */
+            fastNackRequests: null | number;
+            /** Format: int32 */
+            fastRetransmittedPackets: null | number;
+            fastDecodeMs: null | components["schemas"]["TelemetryStat"];
+            relayDecodeQueue: null | components["schemas"]["TelemetryStat"];
+            /** Format: int32 */
+            relaySkippedUntilKey: null | number;
+        };
+        ViewerSessionTelemetry: {
+            final: boolean;
+            browser: string;
+            platform: string;
+            /** Format: int32 */
+            screenWidth: number;
+            /** Format: int32 */
+            screenHeight: number;
+            /** Format: double */
+            devicePixelRatio: number;
+            /** Format: int32 */
+            hardwareConcurrency: number;
+            /** Format: int32 */
+            seconds: number;
+            /** Format: int32 */
+            relaySeconds: number;
+            /** Format: int32 */
+            realtimeSeconds: number;
+            decodedFps: components["schemas"]["TelemetryStat"];
+            /** Format: int32 */
+            freezes: number;
+            /** Format: int32 */
+            longestFreezeMs: number;
+            /** Format: int32 */
+            freezeMsTotal: number;
+            /** Format: int32 */
+            keyFrameRequests: number;
+            /** Format: int32 */
+            maxFpsCaps: number;
+            /** Format: int32 */
+            minMaxFps: number;
+            /** Format: int32 */
+            realtimeReconnects: number;
+            lineProblems: string[];
+            jitterBufferMs: null | components["schemas"]["TelemetryStat"];
+            lossPermille: null | components["schemas"]["TelemetryStat"];
+            errors: string[];
+            startup?: null | components["schemas"]["ViewerStartupTelemetry"];
+            playback?: null | components["schemas"]["ViewerPlaybackTelemetry"];
+        };
+        ViewerStartupTelemetry: {
+            /** Format: int32 */
+            requestToFirstFrameMs: null | number;
+            /** Format: int32 */
+            connectToFirstFrameMs: null | number;
+            firstFrameLine: null | string;
+            attempts: components["schemas"]["ViewerFastAttemptTelemetry"][];
         };
     };
     responses: never;

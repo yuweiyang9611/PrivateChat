@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { useFamilyStore } from '@/stores/family'
-import { useRemoteStore, type DeviceDto } from '@/stores/remote'
+import { useRemoteStore, type DeviceDto, type RemoteSecureDesktopLevel } from '@/stores/remote'
 import { formatWhen } from './format'
 
 const open = defineModel<boolean>({ required: true })
@@ -19,8 +19,16 @@ const trusted = ref<string[]>([])
 const pin = ref('')
 const clearPin = ref(false)
 const busy = ref(false)
+const secureDesktopLevel = ref<RemoteSecureDesktopLevel>('Follow')
+let initialSecureLevel: RemoteSecureDesktopLevel = 'Follow'
 let initialAllowed: string[] = []
 let initialTrusted: string[] = []
+
+const secureLevels = ['None', 'UacWhenAsked', 'UacAlways', 'LockScreen'] as const
+const ceilingIndex = computed(() => secureLevels.findIndex((level) => level === props.device?.secureCeiling))
+const runMode = computed(() => props.device?.agentMode === 'service' ? 'serviceMode'
+  : props.device?.agentMode === 'user' ? 'userMode' : 'unknownMode')
+const showSecureSettings = computed(() => props.device?.serviceMode === true && ceilingIndex.value >= 0)
 
 /** 能被加进名单的人：成年成员（孩子不能远程），不含主人自己 */
 const candidates = computed(() => family.members.filter((m) => !m.disabled && m.role !== 'Child' && m.id !== props.device?.ownerId))
@@ -45,6 +53,8 @@ watch(open, (v) => {
   trusted.value = [...initialTrusted]
   pin.value = ''
   clearPin.value = false
+  initialSecureLevel = props.device.secureDesktopLevel ?? 'Follow'
+  secureDesktopLevel.value = initialSecureLevel
 }, { immediate: true })
 
 // 从远程名单里去掉一个人：免同意也跟着去掉（服务器也是这个规矩）
@@ -69,6 +79,8 @@ async function save(): Promise<void> {
       trustedControllers: sameSet(trusted.value, initialTrusted) ? null : trusted.value.filter((id) => trustable.has(id)),
       pin: pin.value || null,
       clearPin: clearPin.value && !pin.value ? true : null,
+      ...(showSecureSettings.value && secureDesktopLevel.value !== initialSecureLevel
+        ? { secureDesktopLevel: secureDesktopLevel.value } : {}),
     })
     ElMessage.success(t('remote.saved'))
     open.value = false
@@ -85,6 +97,20 @@ async function save(): Promise<void> {
     <el-form v-if="device" label-position="top" @submit.prevent="save">
       <el-form-item :label="t('remote.name')">
         <el-input v-model="name" maxlength="64" data-testid="device-name" />
+      </el-form-item>
+      <el-form-item :label="t('remote.runMode')">
+        <span data-testid="device-run-mode">{{ t(`remote.${runMode}`) }}</span>
+      </el-form-item>
+      <el-form-item v-if="showSecureSettings" :label="t('remote.secureSettings')" data-testid="device-secure-settings">
+        <el-radio-group v-model="secureDesktopLevel" class="flex w-full flex-col !items-start">
+          <el-radio value="Follow">{{ t('remote.secureFollow', { level: t(`remote.secureLevel.${device.secureCeiling}`) }) }}</el-radio>
+          <el-radio v-for="(level, index) in secureLevels" :key="level" :value="level" :disabled="index > ceilingIndex">
+            {{ t(`remote.secureLevel.${level}`) }}
+          </el-radio>
+        </el-radio-group>
+        <div v-if="ceilingIndex < secureLevels.length - 1" class="text-xs" style="color: var(--pc-text-muted)">
+          {{ t('remote.secureCeilingHint') }}
+        </div>
       </el-form-item>
       <el-form-item :label="t('remote.allowed')">
         <div class="w-full">

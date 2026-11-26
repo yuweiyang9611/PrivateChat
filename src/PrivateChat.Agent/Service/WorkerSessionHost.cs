@@ -32,7 +32,9 @@ internal sealed class WorkerSessionHost(
     private volatile uint _session = ConsoleSession.None;
     private int _clipboardRefusedLogged;
 
-    public Guid Id => request.SessionId;
+    private volatile AgentSessionRequest _request = request;
+    public AgentSessionRequest Request { get => _request; set => _request = value; }
+    public Guid Id => Request.SessionId;
 
     public Task<string> Finished => _finished.Task;
 
@@ -56,7 +58,7 @@ internal sealed class WorkerSessionHost(
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
                 environment: new Dictionary<string, string?> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") });
-            AgentLog.Info($"远程 {request.SessionId}：工作进程 {process.Id}（会话 {session}）");
+            AgentLog.Info($"远程 {Id}：工作进程 {process.Id}（会话 {session}）");
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connect.CancelAfter(ConnectTimeout);
             PipeChannel channel;
@@ -72,7 +74,7 @@ internal sealed class WorkerSessionHost(
             }
             var peer = _peer = new PipePeer(channel, HandleAsync);
             var receive = peer.RunAsync(ct);
-            await peer.CallAsync("start", PipePeer.With(startInfo()), CallTimeout, ct);
+            await peer.CallAsync("start", PipePeer.With(startInfo() with { Request = Request }), CallTimeout, ct);
             var exited = process.WaitForExitAsync(ct);
             await Task.WhenAny(receive, exited);
             // 正常结束时工作进程先报 finished（通知）再退出；没报就没了 = 意外
@@ -81,7 +83,7 @@ internal sealed class WorkerSessionHost(
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            AgentLog.Error($"远程 {request.SessionId}：工作进程出错", ex);
+            AgentLog.Error($"远程 {Id}：工作进程出错", ex);
             Finish($"起不来工作进程：{ex.Message}");
         }
     }
@@ -111,7 +113,7 @@ internal sealed class WorkerSessionHost(
         var console = ConsoleSession.ActiveId();
         if (ConsoleOwnership.OwnsClipboard(helper, session, console)) return true;
         if (Interlocked.Exchange(ref _clipboardRefusedLogged, 1) == 0)
-            AgentLog.Warn($"远程 {request.SessionId}：剪贴板不转了——工作进程在会话 {session}，控制台是 {console}，界面进程在 {helper}（这次远程里不再记）");
+            AgentLog.Warn($"远程 {Id}：剪贴板不转了——工作进程在会话 {session}，控制台是 {console}，界面进程在 {helper}（这次远程里不再记）");
         return false;
     }
 
@@ -120,14 +122,14 @@ internal sealed class WorkerSessionHost(
         if (_peer is { } peer)
         {
             try { await peer.CallAsync("stop", null, TimeSpan.FromSeconds(8), CancellationToken.None); }
-            catch (Exception ex) { AgentLog.Warn($"远程 {request.SessionId}：叫工作进程停下没回音：{ex.Message}"); }
+            catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程停下没回音：{ex.Message}"); }
         }
         await _cts.CancelAsync();
         if (_process is { } process)
         {
             if (!process.WaitForExit(5000))
             {
-                AgentLog.Warn($"远程 {request.SessionId}：工作进程 {process.Id} 5 秒没退出，结束它");
+                AgentLog.Warn($"远程 {Id}：工作进程 {process.Id} 5 秒没退出，结束它");
                 process.Kill();
             }
             process.Dispose();

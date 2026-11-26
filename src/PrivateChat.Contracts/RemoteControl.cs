@@ -455,10 +455,26 @@ public static class AgentHubEvents
 }
 
 /// <summary>ExpiresInSeconds：等同意还剩几秒（相对时间，被控电脑的时钟不准也不影响）。</summary>
-public sealed record AgentSessionRequest(Guid SessionId, string ControllerName, RemoteSessionMode Mode, RemoteConsentType Consent, DateTimeOffset ExpiresAt, bool Active, int ExpiresInSeconds);
+public sealed record AgentSessionRequest(Guid SessionId, string ControllerName, RemoteSessionMode Mode, RemoteConsentType Consent, DateTimeOffset ExpiresAt, bool Active, int ExpiresInSeconds,
+    int? SecureDesktopLevel = 0, bool AllowUac = false);
+
+/// <summary>网页设置用的档位。Follow 是跟那台电脑的设置；发给被控端的只有 0 到 3。</summary>
+public enum RemoteSecureDesktopLevel
+{
+    Follow = -1,
+    None = (int)SecureDesktopLevel.None,
+    UacWhenAsked = (int)SecureDesktopLevel.UacWhenAsked,
+    UacAlways = (int)SecureDesktopLevel.UacAlways,
+    LockScreen = (int)SecureDesktopLevel.LockScreen,
+}
 public sealed record AgentSessionEnded(Guid SessionId, string Reason);
 public sealed record AgentScreen(int Width, int Height, bool Primary);
-public sealed record AgentReport(string Version, string Os, IReadOnlyList<AgentScreen> Screens);
+/// <summary>
+/// Mode 是 user 或 service。Features 是功能名，如 serviceSwitch、secureDesktop、sas，以后可以加新的名字。
+/// SecureCeiling 是本机允许的最高档（0 到 3），还没上报时为空。
+/// </summary>
+public sealed record AgentReport(string Version, string Os, IReadOnlyList<AgentScreen> Screens, string? Mode = null,
+    IReadOnlyList<string>? Features = null, int? SecureCeiling = null);
 
 /// <summary>ICE 服务器，和浏览器的 RTCIceServer 一个形状。</summary>
 public sealed record RemoteIceServer(IReadOnlyList<string> Urls, string? Username = null, string? Credential = null);

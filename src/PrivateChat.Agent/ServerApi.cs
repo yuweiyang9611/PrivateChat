@@ -10,7 +10,8 @@ namespace PrivateChat.Agent;
 
 public sealed record DeviceCode(string Code, string PollToken, int ExpiresInSeconds);
 public sealed record DevicePoll(string Status, string? DeviceToken, Guid? DeviceId);
-public sealed record SessionInfo(Guid Id, RemoteSessionState State, RemoteSessionMode Mode, string? EndReason);
+public sealed record SessionInfo(Guid Id, RemoteSessionState State, RemoteSessionMode Mode, string? EndReason,
+    int SecureDesktopLevel = 0, bool AllowUac = false);
 
 /// <summary>服务器连接参数：每个请求都带 Access 服务令牌头（过 Cloudflare Access 门禁），有设备令牌时再带 Bearer。</summary>
 public sealed record ServerInfo(string Url, string AccessClientId, string AccessClientSecret, string DeviceToken)
@@ -82,9 +83,9 @@ public sealed class ServerApi(ServerInfo server) : IDisposable
     }
 
     /// <summary>回复同意 / 拒绝；返回会话现在的状态，请求已经结束（超时、对方取消）时返回 null。</summary>
-    public async Task<SessionInfo?> ConsentAsync(Guid sessionId, bool accept, CancellationToken ct)
+    public async Task<SessionInfo?> ConsentAsync(Guid sessionId, bool accept, CancellationToken ct, bool allowUac = false)
     {
-        using var res = await _http.SendAsync(Request(HttpMethod.Post, $"api/remote/sessions/{sessionId}/consent", new { accept }), ct);
+        using var res = await _http.SendAsync(Request(HttpMethod.Post, $"api/remote/sessions/{sessionId}/consent", new { accept, allowUac }), ct);
         if (res.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.NotFound) return null;
         await EnsureAsync(res);
         return await res.Content.ReadFromJsonAsync<SessionInfo>(Json, ct);

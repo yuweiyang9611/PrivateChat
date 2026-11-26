@@ -18,6 +18,11 @@ public class RemoteSession
     /// <summary>declined / timeout / controller / agent / stopped / revoked / disconnected / replaced。</summary>
     public string? EndReason { get; set; }
     public long BytesRelayed { get; set; }
+    /// <summary>服务器给这次远程的最高档，发起后只能调低。</summary>
+    public int SecureDesktopLevel { get; set; }
+    public bool AllowUac { get; set; }
+    /// <summary>被控端报的安全桌面使用情况（JSON）。</summary>
+    public string? SecureSummary { get; set; }
 }
 
 public class Notification

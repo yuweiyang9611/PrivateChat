@@ -1369,6 +1369,19 @@ async function moveOnCanvas(page, fx, fy) {
   await admin.goto(BASE + '/devices')
   await card.locator('[data-testid=device-online]', { hasText: '在线' }).waitFor({ timeout: 10000 })
   await openSettings(admin, card)
+  const expectedMode = SERVICE_DEV ? 'service' : 'user'
+  const devicesResponse = await adminCtx.request.get(`${BASE}/api/devices`)
+  const reportedDevice = devicesResponse.ok() ? (await devicesResponse.json()).find((d) => d.id === deviceId) : null
+  await devicesResponse.dispose()
+  const serviceTag = await card.locator('[data-testid=device-service-mode]').allTextContents()
+  check('设备列表显示被控端上报的运行方式',
+    reportedDevice?.agentMode === expectedMode && (SERVICE_DEV ? serviceTag[0]?.trim() === '系统服务' : serviceTag.length === 0))
+  const runMode = (await admin.locator('[data-testid=device-run-mode]').textContent())?.trim()
+  check('电脑设置显示运行方式，没报上限或切换功能时不显示档位和托盘提示',
+    runMode === (SERVICE_DEV ? '系统服务' : '只在一个 Windows 账户里运行')
+    && reportedDevice?.secureCeiling == null && reportedDevice?.agentFeatures?.length === 0
+    && await admin.locator('[data-testid=device-secure-settings]').count() === 0
+    && await card.locator('[data-testid=device-service-switch-hint]').count() === 0)
   const trustOptions = (await admin.locator('[data-testid=device-trusted] .el-checkbox').allTextContents()).map((s) => s.trim())
   check('电脑设置里能勾免同意的人：主人和远程名单里的人，默认都没勾',
     trustOptions.includes('爸爸（电脑的主人）') && trustOptions.includes('admin') && (await admin.locator('[data-testid=device-trusted] .el-checkbox.is-checked').count()) === 0, trustOptions)

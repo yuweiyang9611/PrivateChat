@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using PrivateChat.Api.Domain;
 using PrivateChat.Contracts.Remote;
 
@@ -28,7 +30,14 @@ public sealed record DeviceDto(
     DateTimeOffset? PinLockedUntil,
     RemoteSessionDto? Session,
     bool Trusted,
-    List<Guid>? TrustedControllers);
+    List<Guid>? TrustedControllers,
+    string? AgentMode = null,
+    List<string>? AgentFeatures = null,
+    RemoteSecureDesktopLevel? SecureCeiling = null,
+    RemoteSecureDesktopLevel SecureDesktopLevel = RemoteSecureDesktopLevel.Follow)
+{
+    public bool? ServiceMode => AgentMode is null ? null : AgentMode == "service";
+}
 
 public sealed record RemoteSessionDto(
     Guid Id,
@@ -44,11 +53,24 @@ public sealed record RemoteSessionDto(
     DateTimeOffset? AcceptedAt,
     DateTimeOffset? EndedAt,
     string? EndReason,
-    long BytesRelayed)
+    long BytesRelayed,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? SecureDesktopLevel = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowUac = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    SecureDesktopSummary? SecureSummary = null)
 {
-    public static RemoteSessionDto From(RemoteSession s, Device d) => new(
+    public static RemoteSessionDto From(RemoteSession s, Device d, bool includeSecure = true) => new(
         s.Id, s.ControllerUserId, s.TargetDeviceId, d.Name, d.UserId, s.Mode, s.Consent, s.State,
-        s.StartedAt, s.ExpiresAt, s.AcceptedAt, s.EndedAt, s.EndReason, s.BytesRelayed);
+        s.StartedAt, s.ExpiresAt, s.AcceptedAt, s.EndedAt, s.EndReason, s.BytesRelayed,
+        includeSecure ? s.SecureDesktopLevel : null, includeSecure ? s.AllowUac : null,
+        includeSecure ? ReadSummary(s.SecureSummary) : null);
+
+    private static SecureDesktopSummary? ReadSummary(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<SecureDesktopSummary>(json, RemoteTelemetryService.Json); }
+        catch (JsonException) { return null; }
+    }
 }
 
 public sealed record RemoteSessionPageDto(List<RemoteSessionDto> Items, DateTimeOffset? NextBefore);
@@ -56,13 +78,14 @@ public sealed record RemoteSessionPageDto(List<RemoteSessionDto> Items, DateTime
 /// <summary>pin：无人值守时直接输入设备 PIN，不用等对方点同意。在免同意名单里的人不用带 PIN 也直接开始。</summary>
 public sealed record CreateRemoteSessionRequest(Guid TargetDeviceId, RemoteSessionMode Mode, string? Pin);
 
-public sealed record RemoteConsentRequest(bool Accept);
+public sealed record RemoteConsentRequest(bool Accept, bool AllowUac = false);
 
 /// <summary>
 /// 只改给了的字段。pin 设新 PIN（至少 6 位数字），clearPin 清掉。
 /// trustedControllers：免同意名单，只能是电脑的主人或（这次改完之后的）远程名单里的人。
 /// </summary>
-public sealed record UpdateDeviceRequest(string? Name, List<Guid>? AllowedControllers, string? Pin, bool? ClearPin, List<Guid>? TrustedControllers = null);
+public sealed record UpdateDeviceRequest(string? Name, List<Guid>? AllowedControllers, string? Pin, bool? ClearPin,
+    List<Guid>? TrustedControllers = null, RemoteSecureDesktopLevel? SecureDesktopLevel = null);
 
 /// <summary>"添加电脑"向导：Agent 下载地址和配置串（服务器地址 + Cloudflare Access 服务令牌）。</summary>
 public sealed record AgentSetupDto(string ServerUrl, string? DownloadUrl, string SetupCode, bool AccessTokenConfigured);

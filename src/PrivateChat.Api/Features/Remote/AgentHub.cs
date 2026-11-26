@@ -56,7 +56,11 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
         var os = Clip(report.Os, 128);
         var screens = (report.Screens ?? []).Take(16)
             .Select(s => new AgentScreen(Math.Clamp(s.Width, 0, 16384), Math.Clamp(s.Height, 0, 16384), s.Primary)).ToList();
-        agents.Reported(deviceId, Context.ConnectionId, new AgentReport(version, os, screens));
+        var mode = report.Mode is "user" or "service" ? report.Mode : null;
+        var features = report.Features?.Select(f => new string((f ?? "").Where(c => char.IsAsciiLetterOrDigit(c) || c == '-')
+            .Take(32).ToArray())).Where(f => f.Length > 0).Take(16).ToList();
+        int? ceiling = report.SecureCeiling is { } level ? Math.Clamp(level, 0, 3) : null;
+        agents.Reported(deviceId, Context.ConnectionId, new AgentReport(version, os, screens, mode, features, ceiling));
         var entry = agents.Get(deviceId);
         if (entry?.ConnectionId != Context.ConnectionId) return;
         var now = DateTimeOffset.UtcNow;
@@ -64,6 +68,8 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
         await db.Devices.Where(d => d.Id == deviceId).ExecuteUpdateAsync(set => set
             .SetProperty(d => d.AgentVersion, version)
             .SetProperty(d => d.Os, os)
+            .SetProperty(d => d.AgentMode, mode)
+            .SetProperty(d => d.AgentSecureCeiling, ceiling)
             .SetProperty(d => d.LastSeenAt, now));
         await db.DeviceUpdateStatuses.Where(s => s.DeviceId == deviceId && s.State == "restarting" &&
             s.TargetVersion == version && s.FirstReceivedAt <= entry.Since && s.ConfirmedAt == null)

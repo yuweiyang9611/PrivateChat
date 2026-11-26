@@ -22,7 +22,8 @@ internal sealed record AgentHooks(
     Func<AgentSessionRequest, ServerInfo, ISessionHost>? SessionFactory = null,
     TelemetryEnvironment? Telemetry = null,
     Func<IReadOnlyList<ScreenInfo>>? Screens = null,
-    Action<string, string, string>? ApplyUpdate = null);
+    Action<string, string, string>? ApplyUpdate = null,
+    Func<IReadOnlyList<string>>? Features = null);
 
 /// <summary>启动参数（Program 解析命令行）。</summary>
 public sealed record AgentOptions(string DataDir, string DeviceName, bool UsePattern, string? DryInputPath, bool Headless, bool BusyPattern = false);
@@ -669,7 +670,9 @@ public sealed class AgentService
                 list = source.Screens();
             }
             var screens = list.Select(s => new AgentScreen(s.Bounds.Width, s.Bounds.Height, s.IsPrimary)).ToList();
-            await hub.InvokeAsync(AgentHubEvents.Report, new AgentReport(Version, RuntimeInformation.OSDescription, screens));
+            var mode = _hooks.SessionFactory is null ? "user" : "service";
+            await hub.InvokeAsync(AgentHubEvents.Report, new AgentReport(Version, RuntimeInformation.OSDescription, screens,
+                mode, _hooks.Features?.Invoke() ?? []));
         }
         catch (Exception ex)
         {
@@ -681,18 +684,30 @@ public sealed class AgentService
 
     private async Task OnRequestedAsync(AgentSessionRequest request)
     {
+        request = request with { SecureDesktopLevel = (int)SecureDesktopRules.FromServer(request.SecureDesktopLevel) };
         CancellationTokenSource consent;
         await _gate.WaitAsync();
         try
         {
             if (_server is null || _updating || _ended.Contains(request.SessionId)) return;
+            if (_runner is { } running && running.Id == request.SessionId)
+            {
+                // 重连补发和收紧通知可能交错。同一次远程只接受更低的上限。
+                if (request.Active)
+                    running.Request = running.Request with
+                    {
+                        SecureDesktopLevel = Math.Min(running.Request.SecureDesktopLevel ?? 0, request.SecureDesktopLevel ?? 0),
+                        AllowUac = running.Request.AllowUac && request.AllowUac,
+                    };
+                return;
+            }
             if (_runner is { } old && old.Id != request.SessionId) await StopRunnerCoreAsync(); // 服务端保证旧的已经结束
             if (request.Active)
             {
                 // 不用同意就开始的（PIN、免同意名单）：之前还挂着的同意窗口是同一个人更早发的请求，
                 // 服务器已经把它顶掉了，窗口跟着收起来，别让电脑前的人对着一个没用的窗口点
                 _consent?.Cancel();
-                if (_runner?.Id != request.SessionId) StartRunner(request);
+                StartRunner(request);
                 return;
             }
             _consent?.Cancel();
@@ -729,7 +744,7 @@ public sealed class AgentService
                 {
                     // 同意之后、开始之前对方已经挂断（SessionEnded 先到了）：不再开红条
                     if (_runner?.Id != request.SessionId && !_ended.Contains(request.SessionId) && !consent.IsCancellationRequested)
-                        StartRunner(request with { Active = true });
+                        StartRunner(request with { Active = true, SecureDesktopLevel = info.SecureDesktopLevel, AllowUac = info.AllowUac });
                 }
                 finally
                 {

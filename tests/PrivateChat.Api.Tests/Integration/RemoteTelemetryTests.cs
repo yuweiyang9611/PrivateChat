@@ -165,6 +165,26 @@ public partial class RemoteTelemetryTests
     // ---- 测试 ----
 
     [PgFact]
+    public async Task Only_final_agent_telemetry_copies_the_secure_summary_to_session_history()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var active = await ActiveSessionAsync(agent, x.BobClient);
+        var summary = new SecureDesktopSummary(120, 60, 300, 1, true, true);
+        async Task<RemoteSessionDto> HistoryAsync()
+            => Assert.Single((await (await x.BobClient.GetAsync("/api/remote/sessions")).ReadAsync<RemoteSessionPageDto>()).Items);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await PutAgentAsync(agent.Http, active.Id, TelemetrySamples.Agent() with { Secure = summary })).StatusCode);
+        Assert.Null((await HistoryAsync()).SecureSummary);
+        await EndAsync(x.BobClient, active.Id);
+        Assert.Equal(HttpStatusCode.NoContent, (await PutAgentAsync(agent.Http, active.Id, TelemetrySamples.Agent(final: true) with { Secure = summary })).StatusCode);
+        Assert.Equal(summary, (await HistoryAsync()).SecureSummary);
+        Assert.Equal(HttpStatusCode.NoContent, (await PutAgentAsync(agent.Http, active.Id, TelemetrySamples.Agent(seconds: 90))).StatusCode);
+        Assert.Equal(summary, (await HistoryAsync()).SecureSummary);
+    }
+
+    [PgFact]
     public async Task Agent_reports_its_hardware_and_a_newer_report_replaces_the_old_one()
     {
         await using var x = await SetupAsync();

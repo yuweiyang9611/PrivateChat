@@ -22,7 +22,8 @@ const family = useFamilyStore()
 const session = useSessionStore()
 
 const adding = ref(false)
-const editing = ref<DeviceDto | null>(null)
+const editingId = ref<string | null>(null)
+const editing = computed(() => remote.devices.find((device) => device.id === editingId.value) ?? null)
 const editOpen = ref(false)
 /** 管理员看一台电脑的诊断（遥测）：主人和别的成员都没有这一项（服务器也只给管理员） */
 const diagnosing = ref<DeviceDto | null>(null)
@@ -141,7 +142,7 @@ async function revoke(d: DeviceDto): Promise<void> {
 function onCommand(d: DeviceDto, command: string): void {
   if (command === 'pin') void startWithPin(d)
   else if (command === 'settings') {
-    editing.value = d
+    editingId.value = d.id
     editOpen.value = true
   } else if (command === 'diagnostics') {
     diagnosing.value = d
@@ -164,6 +165,21 @@ function historyDetail(s: RemoteSessionDto): string {
   if (s.bytesRelayed > 0) parts.push(formatBytes(s.bytesRelayed))
   if (s.endReason && s.endReason in reasonKeys) parts.push(t(`remote.reasons.${s.endReason}`))
   return parts.join(' · ')
+}
+
+function secureHistory(s: RemoteSessionDto): string {
+  const summary = s.secureSummary
+  if (!summary) return ''
+  const parts: string[] = []
+  const duration = (seconds: number) => seconds < 60
+    ? t('remote.seconds', { n: seconds }) : t('remote.minutes', { n: Math.floor(seconds / 60) })
+  if (summary.uacSeeSeconds > 0) parts.push(t('remote.secureHistory.uac', { duration: duration(summary.uacSeeSeconds) }))
+  if (summary.uacOperateSeconds > 0) parts.push(t('remote.secureHistory.operated', { duration: duration(summary.uacOperateSeconds) }))
+  if (summary.lockSeconds > 0) parts.push(t('remote.secureHistory.lock', { duration: duration(summary.lockSeconds) }))
+  if (summary.sasPresses > 0) parts.push(t('remote.secureHistory.sas', { n: summary.sasPresses }))
+  if (summary.unlockedByRemote) parts.push(t('remote.secureHistory.unlocked'))
+  if (summary.relocked) parts.push(t('remote.secureHistory.relocked'))
+  return parts.join('、')
 }
 
 const reasonKeys = { declined: 1, timeout: 1, controller: 1, agent: 1, stopped: 1, revoked: 1, disconnected: 1, replaced: 1 }
@@ -190,6 +206,7 @@ const reasonKeys = { declined: 1, timeout: 1, controller: 1, agent: 1, stopped: 
               <div class="flex items-center gap-2">
                 <span class="truncate font-semibold" data-testid="device-title">{{ d.name }}</span>
                 <el-tag :type="d.online ? 'success' : 'info'" size="small" round data-testid="device-online">{{ d.online ? t('remote.online') : t('remote.offline') }}</el-tag>
+                <el-tag v-if="d.agentMode === 'service'" type="info" size="small" round data-testid="device-service-mode">{{ t('remote.serviceMode') }}</el-tag>
               </div>
               <div class="truncate text-sm" style="color: var(--pc-text-muted)">
                 {{ ownerText(d) }}
@@ -214,6 +231,11 @@ const reasonKeys = { declined: 1, timeout: 1, controller: 1, agent: 1, stopped: 
             </el-dropdown>
           </div>
 
+          <div v-if="d.online && d.canManage && d.agentMode === 'user' && d.agentFeatures?.includes('serviceSwitch')"
+            class="mt-2 text-xs" style="color: var(--pc-text-muted)" data-testid="device-service-switch-hint">
+            {{ t('remote.serviceSwitchHint') }}
+          </div>
+
           <div v-if="d.session" class="mt-3 flex items-center gap-2 rounded-xl px-3 py-2 text-sm" style="background: var(--pc-primary-soft)" data-testid="device-session">
             <span class="min-w-0 flex-1 truncate">{{ sessionText(d.session) }}</span>
             <el-button v-if="d.session.controllerUserId === me" size="small" round type="primary" @click="router.push(`/remote/${d.session.id}`)">{{ t('remote.backToSession') }}</el-button>
@@ -236,6 +258,7 @@ const reasonKeys = { declined: 1, timeout: 1, controller: 1, agent: 1, stopped: 
           <li v-for="s in history" :key="s.id" class="px-4 py-2.5" data-testid="remote-history-item">
             <div class="truncate">{{ historyText(s) }}</div>
             <div class="truncate text-xs" style="color: var(--pc-text-muted)">{{ historyDetail(s) }}</div>
+            <div v-if="secureHistory(s)" class="text-xs" style="color: var(--pc-text-muted)">{{ secureHistory(s) }}</div>
           </li>
         </ul>
         <div v-if="historyNext" class="mt-2 text-center">

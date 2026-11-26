@@ -80,13 +80,26 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             [.. (entry?.Report?.Screens ?? []).Select(s => new ScreenDto(s.Width, s.Height, s.Primary))],
             CanControl(d, me, role), manage, manage ? AllowedOf(d) : null,
             d.UnattendedPinHash is not null, manage && d.PinLockedUntil > DateTimeOffset.UtcNow ? d.PinLockedUntil : null,
-            open is null ? null : RemoteSessionDto.From(open, d),
-            IsTrusted(d, me, role), manage ? TrustedOf(d) : null);
+            open is null ? null : RemoteSessionDto.From(open, d, includeSecure: manage || open.ControllerUserId == me),
+            IsTrusted(d, me, role), manage ? TrustedOf(d) : null,
+            d.AgentMode, entry?.Report?.Features?.ToList(), manage ? (RemoteSecureDesktopLevel?)d.AgentSecureCeiling : null,
+            manage ? DeviceLevel(d.SecureDesktopLevel) : RemoteSecureDesktopLevel.Follow);
     }
+
+    private static RemoteSecureDesktopLevel DeviceLevel(string? level) => level is null
+        ? RemoteSecureDesktopLevel.Follow
+        : Enum.TryParse<RemoteSecureDesktopLevel>(level, out var value) && Enum.IsDefined(value)
+            ? value : RemoteSecureDesktopLevel.None;
+
+    private static int ServerLevel(RemoteSecureDesktopLevel level)
+        => level == RemoteSecureDesktopLevel.Follow ? (int)SecureDesktopLevel.LockScreen : (int)level;
 
     public async Task<DeviceDto> UpdateDeviceAsync(Guid me, UserRole role, Guid id, UpdateDeviceRequest req, CancellationToken ct)
     {
-        var device = await VisibleDeviceAsync(id, me, role, ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var device = await db.Devices.FromSqlInterpolated($"SELECT * FROM devices WHERE id = {id} FOR UPDATE")
+            .SingleOrDefaultAsync(d => d.Kind == DeviceKind.Agent && d.RevokedAt == null, ct);
+        if (device is null || !(CanControl(device, me, role) || CanManage(device, me, role))) throw ApiException.NotFound("设备");
         if (!CanManage(device, me, role)) throw ApiException.Forbidden("只有电脑的主人或管理员可以修改");
 
         if (req.Name is { } name)
@@ -136,34 +149,62 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             device.PinFailures = 0;
             device.PinLockedUntil = null;
         }
+        if (req.SecureDesktopLevel is { } level)
+        {
+            if (!Enum.IsDefined(level)) throw ApiException.BadRequest("锁屏和管理员确认的设置无效");
+            device.SecureDesktopLevel = level == RemoteSecureDesktopLevel.Follow ? null : level.ToString();
+        }
+        // 一台电脑最多一次远程。锁住仍在用的会话，挂断或维护超时先发生时不再改它。
+        var open = await db.RemoteSessions.FromSqlInterpolated(
+            $"SELECT * FROM remote_sessions WHERE target_device_id = {id} AND ended_at IS NULL FOR UPDATE").SingleOrDefaultAsync(ct);
+        AgentSessionRequest? refresh = null;
+        if (open is not null)
+        {
+            var controller = await db.Users.AsNoTracking().SingleAsync(u => u.Id == open.ControllerUserId, ct);
+            var before = open.SecureDesktopLevel;
+            if (req.SecureDesktopLevel is { } setting)
+                open.SecureDesktopLevel = Math.Min(before, ServerLevel(setting));
+            if (Disallowed(open, device, controller.Role, controller.DisabledAt)
+                || (pinChanged && open.Consent == RemoteConsentType.Unattended)
+                || (open.SecureDesktopLevel < before && SecureDesktopRules.EndsOnLowering(open.Mode, open.Consent,
+                    open.AllowUac, SecureDesktopRules.FromServer(before), SecureDesktopRules.FromServer(open.SecureDesktopLevel))))
+            {
+                open.State = RemoteSessionState.Ended;
+                open.EndedAt = DateTimeOffset.UtcNow;
+                open.EndReason = "stopped";
+            }
+            else if (open.SecureDesktopLevel < before && open.State == RemoteSessionState.Active)
+                refresh = ToAgentRequest(open, controller.DisplayName);
+        }
         await db.SaveChangesAsync(ct);
-        // 移出名单的人、凭旧 PIN 进来的无人值守会话、被移出免同意名单的人凭名单进来的会话：立即结束
-        // （不然对方还能一直控制、断了还能重连回来）
-        await EndDisallowedAsync(deviceId: device.Id, endUnattended: pinChanged);
+        await tx.CommitAsync(ct);
+        if (open?.EndedAt is not null) await AfterEndedAsync(open.Id, "stopped");
+        if (refresh is not null) await notifier.SessionRequestedAsync(id, refresh);
         await notifier.DeviceChangedAsync(device.Id);
-        var open = await db.RemoteSessions.AsNoTracking().FirstOrDefaultAsync(s => s.TargetDeviceId == id && s.EndedAt == null, ct);
-        return ToDto(device, me, role, open);
+        return ToDto(device, me, role, open?.EndedAt is null ? open : null);
     }
 
     /// <summary>
-    /// 权限变了（移出名单、移出免同意名单、改 / 清 PIN、成员被降为孩子或停用、设备被吊销）：结束不再被允许的未结束会话。
-    /// endUnattended：凭 PIN 进来的会话也结束（PIN 改了 / 清了）。凭免同意名单进来的会话不受 PIN 影响，只看人还在不在名单里。
+    /// 成员角色或停用状态变了，结束他不再有权使用的会话。
     /// </summary>
-    public async Task EndDisallowedAsync(Guid? deviceId = null, Guid? controllerId = null, bool endUnattended = false)
+    public async Task EndDisallowedAsync(Guid controllerId)
     {
         var rows = await (from s in db.RemoteSessions.AsNoTracking()
                           join d in db.Devices.AsNoTracking() on s.TargetDeviceId equals d.Id
                           join u in db.Users.AsNoTracking() on s.ControllerUserId equals u.Id
-                          where s.EndedAt == null
-                                && (deviceId == null || s.TargetDeviceId == deviceId)
-                                && (controllerId == null || s.ControllerUserId == controllerId)
-                          select new { s.Id, s.Consent, s.ControllerUserId, Device = d, u.Role, u.DisabledAt }).ToListAsync();
+                          where s.EndedAt == null && s.ControllerUserId == controllerId
+                          select new { Session = s, Device = d, u.Role, u.DisabledAt }).ToListAsync();
         foreach (var r in rows)
-            if (r.DisabledAt is not null || r.Device.RevokedAt is not null || !CanControl(r.Device, r.ControllerUserId, r.Role)
-                || (endUnattended && r.Consent == RemoteConsentType.Unattended)
-                || (r.Consent == RemoteConsentType.Trusted && !TrustedOf(r.Device).Contains(r.ControllerUserId)))
-                await EndCoreAsync(r.Id, "stopped");
+        {
+            var s = r.Session;
+            if (Disallowed(s, r.Device, r.Role, r.DisabledAt))
+                await EndCoreAsync(s.Id, "stopped");
+        }
     }
+
+    private static bool Disallowed(RemoteSession s, Device d, UserRole role, DateTimeOffset? disabledAt)
+        => disabledAt is not null || d.RevokedAt is not null || !CanControl(d, s.ControllerUserId, role)
+            || (s.Consent == RemoteConsentType.Trusted && !TrustedOf(d).Contains(s.ControllerUserId));
 
     /// <summary>吊销：令牌作废、正在进行的会话结束、断开 Agent。</summary>
     public async Task RevokeDeviceAsync(Guid me, UserRole role, Guid id, CancellationToken ct)
@@ -201,12 +242,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         if (!CanControl(device, me, role)) throw ApiException.Forbidden("你不在这台电脑的远程控制名单里，请让电脑的主人把你加进去");
         if (!agents.IsOnline(device.Id)) throw ApiException.Conflict("这台电脑现在不在线（没开机，或者远程协助程序没有运行）");
 
-        var pinVerified = false;
-        if (!string.IsNullOrEmpty(req.Pin))
-        {
-            await VerifyPinAsync(device.Id, req.Pin, ct);
-            pinVerified = true;
-        }
+        var verifiedHash = string.IsNullOrEmpty(req.Pin) ? null : await VerifyPinAsync(device.Id, req.Pin, ct);
 
         var now = DateTimeOffset.UtcNow;
         RemoteSession session;
@@ -219,7 +255,9 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
                 .AsNoTracking().FirstOrDefaultAsync(ct) ?? throw ApiException.NotFound("设备");
             if (!CanControl(fresh, me, role)) throw ApiException.Forbidden("你不在这台电脑的远程控制名单里，请让电脑的主人把你加进去");
             // 不用等同意的两种情况：输对了 PIN，或者（按锁里读到的）我在免同意名单里。刚被移出名单的，这次就回到等同意
-            var consent = pinVerified ? RemoteConsentType.Unattended
+            if (verifiedHash is not null && fresh.UnattendedPinHash != verifiedHash)
+                throw ApiException.Forbidden("无人值守 PIN 已更改，请重新发起远程");
+            var consent = verifiedHash is not null ? RemoteConsentType.Unattended
                 : IsTrusted(fresh, me, role) ? RemoteConsentType.Trusted
                 : RemoteConsentType.Prompt;
             var immediate = consent != RemoteConsentType.Prompt;
@@ -229,6 +267,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
                 TargetDeviceId = device.Id,
                 Mode = req.Mode,
                 Consent = consent,
+                SecureDesktopLevel = ServerLevel(DeviceLevel(fresh.SecureDesktopLevel)),
                 State = immediate ? RemoteSessionState.Active : RemoteSessionState.Pending,
                 StartedAt = now,
                 ExpiresAt = now + ConsentTimeout,
@@ -277,13 +316,14 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         => new(s.Id, controllerName, s.Mode,
             s.Consent == RemoteConsentType.Trusted ? RemoteConsentType.Unattended : s.Consent,
             s.ExpiresAt, s.State == RemoteSessionState.Active,
-            Math.Max(0, (int)Math.Floor((s.ExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)));
+            Math.Max(0, (int)Math.Floor((s.ExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)),
+            s.SecureDesktopLevel, s.AllowUac);
 
     /// <summary>在设备行锁里校验 PIN：并发猜 PIN 也只能一个个来，错满 5 次立刻锁上。</summary>
-    private async Task VerifyPinAsync(Guid deviceId, string pin, CancellationToken ct)
+    private async Task<string> VerifyPinAsync(Guid deviceId, string pin, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        bool ok;
+        string? verifiedHash = null;
         int left;
         await using (var tx = await db.Database.BeginTransactionAsync(ct))
         {
@@ -292,9 +332,9 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             if (d.PinLockedUntil is { } expired && expired <= now) d.PinLockedUntil = null;
             if (d.PinLockedUntil is { } until && until > now)
                 throw new ApiException(429, "PIN 错误次数太多", $"请 {Math.Ceiling((until - now).TotalMinutes)} 分钟后再试");
-            ok = PinHasher.VerifyHashedPassword(d, d.UnattendedPinHash, pin) != PasswordVerificationResult.Failed;
-            if (ok)
+            if (PinHasher.VerifyHashedPassword(d, d.UnattendedPinHash, pin) != PasswordVerificationResult.Failed)
             {
+                verifiedHash = d.UnattendedPinHash;
                 d.PinFailures = 0;
                 d.PinLockedUntil = null;
             }
@@ -308,24 +348,31 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             await tx.CommitAsync(ct);
         }
         db.ChangeTracker.Clear();
-        if (!ok)
+        if (verifiedHash is null)
             throw left > 0
                 ? ApiException.Forbidden($"PIN 不正确，还可以再试 {left} 次")
                 : new ApiException(429, "PIN 错误次数太多", $"已锁定 {PinLockout.TotalMinutes:0} 分钟");
+        return verifiedHash;
     }
 
     /// <summary>被控端 Agent 回复同意 / 拒绝。</summary>
-    public async Task<RemoteSessionDto> ConsentAsync(Guid deviceId, Guid sessionId, bool accept, CancellationToken ct)
+    public async Task<RemoteSessionDto> ConsentAsync(Guid deviceId, Guid sessionId, bool accept, bool allowUac, CancellationToken ct)
     {
         _ = await db.RemoteSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == sessionId && s.TargetDeviceId == deviceId, ct)
             ?? throw ApiException.NotFound("会话");
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM devices WHERE id = {deviceId} FOR UPDATE", ct);
         var now = DateTimeOffset.UtcNow;
         var pending = db.RemoteSessions.Where(s => s.Id == sessionId && s.State == RemoteSessionState.Pending && s.EndedAt == null && s.ExpiresAt > now);
         var changed = accept
-            ? await pending.ExecuteUpdateAsync(set => set.SetProperty(s => s.State, RemoteSessionState.Active).SetProperty(s => s.AcceptedAt, now), ct)
+            ? await pending.ExecuteUpdateAsync(set => set
+                .SetProperty(s => s.State, RemoteSessionState.Active).SetProperty(s => s.AcceptedAt, now)
+                .SetProperty(s => s.AllowUac, s => allowUac && s.Mode == RemoteSessionMode.Control
+                    && s.SecureDesktopLevel >= (int)SecureDesktopLevel.UacWhenAsked), ct)
             : await pending.ExecuteUpdateAsync(set => set
                 .SetProperty(s => s.State, RemoteSessionState.Ended).SetProperty(s => s.EndedAt, now).SetProperty(s => s.EndReason, "declined"), ct);
         if (changed == 0) throw ApiException.Conflict("这次请求已经结束了");
+        await tx.CommitAsync(ct);
         if (!accept)
         {
             await AfterEndedAsync(sessionId, "declined");

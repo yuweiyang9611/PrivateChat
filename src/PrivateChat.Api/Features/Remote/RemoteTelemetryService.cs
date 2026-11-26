@@ -62,12 +62,21 @@ public sealed class RemoteTelemetryService(AppDbContext db, ILogger<RemoteTeleme
         var clean = TelemetrySanitizer.AgentSession(telemetry);
         var json = JsonSerializer.Serialize(clean, Json);
         var now = DateTimeOffset.UtcNow;
+        var summary = clean.Final ? clean.Secure : null;
+        await using var tx = summary is not null ? await db.Database.BeginTransactionAsync(ct) : null;
         // 判断和写在同一条语句里（ON CONFLICT … WHERE 看的是锁住的那一行），两份同时到也不会先读后写地互相盖掉
         var stored = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO remote_session_telemetry AS t (session_id, device_id, updated_at, agent) VALUES ({session.Id}, {session.TargetDeviceId}, {now}, {json}::jsonb)
             ON CONFLICT (session_id) DO UPDATE SET agent = excluded.agent, updated_at = excluded.updated_at
             WHERE {clean.Final} OR NOT COALESCE((t.agent ->> 'final')::boolean, false) OR {clean.VideoSeconds} > COALESCE((t.agent ->> 'videoSeconds')::int, 0)
             """, ct);
+        if (summary is not null && tx is not null)
+        {
+            var summaryJson = JsonSerializer.Serialize(summary, Json);
+            await db.RemoteSessions.Where(s => s.Id == session.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(s => s.SecureSummary, summaryJson), ct);
+            await tx.CommitAsync(ct);
+        }
         if (stored == 0)
             logger.LogDebug("远程会话 {Session}：被控端的中途遥测（画面 {Seconds} 秒）比已有的结束汇总晚到，没有覆盖", session.Id, clean.VideoSeconds);
         else

@@ -513,6 +513,15 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<string>("AgentMode")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("agent_mode");
+
+                    b.Property<int?>("AgentSecureCeiling")
+                        .HasColumnType("integer")
+                        .HasColumnName("agent_secure_ceiling");
+
                     b.Property<string>("AgentVersion")
                         .HasColumnType("text")
                         .HasColumnName("agent_version");
@@ -568,6 +577,10 @@ namespace PrivateChat.Api.Migrations
                     b.Property<DateTimeOffset?>("RevokedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("revoked_at");
+
+                    b.Property<string>("SecureDesktopLevel")
+                        .HasColumnType("text")
+                        .HasColumnName("secure_desktop_level");
 
                     b.Property<string>("TokenHash")
                         .HasColumnType("text")
@@ -1269,6 +1282,12 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("accepted_at");
 
+                    b.Property<bool>("AllowUac")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("allow_uac");
+
                     b.Property<long>("BytesRelayed")
                         .HasColumnType("bigint")
                         .HasColumnName("bytes_relayed");
@@ -1298,6 +1317,16 @@ namespace PrivateChat.Api.Migrations
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("mode");
+
+                    b.Property<int>("SecureDesktopLevel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("secure_desktop_level");
+
+                    b.Property<string>("SecureSummary")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("secure_summary");
 
                     b.Property<DateTimeOffset>("StartedAt")
                         .HasColumnType("timestamp with time zone")

@@ -87,7 +87,7 @@ public sealed class RemoteSessionsController(RemoteService remote, RemoteRealtim
     public Task<RemoteSessionDto> Consent(Guid id, RemoteConsentRequest req, CancellationToken ct)
     {
         var deviceId = User.DeviceId() ?? throw ApiException.Forbidden("只有被控电脑上的远程协助程序可以回复");
-        return remote.ConsentAsync(deviceId, id, req.Accept, ct);
+        return remote.ConsentAsync(deviceId, id, req.Accept, req.AllowUac, ct);
     }
 
     /// <summary>挂断：控制的人、被控端、设备主人、管理员。</summary>

@@ -20,7 +20,7 @@ public readonly record struct DesktopAccess(bool See, bool Operate)
 ///   PIN、免同意名单（Unattended / Trusted）要级别 ≥ UacAlways（只看模式能看，控制模式还能操作）。
 /// - 锁屏：只给 PIN、免同意名单，级别 ≥ LockScreen。
 /// - 没人登录的登录界面、认不出来的：都不给。
-/// 用的级别是三样里最低的（<see cref="Effective"/>）：服务器上这台电脑的设置（会话开始时的快照）、本机的上限、这个版本做到了哪一步。
+/// 用的级别是三样里最低的（<see cref="Effective"/>）：服务器给这次远程的上限、本机的上限、这个版本做到了哪一步。
 /// </summary>
 public static class SecureDesktopRules
 {

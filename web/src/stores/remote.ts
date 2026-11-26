@@ -9,6 +9,7 @@ import { useFamilyStore } from './family'
 export type DeviceDto = components['schemas']['DeviceDto']
 export type RemoteSessionDto = components['schemas']['RemoteSessionDto']
 export type RemoteSessionMode = components['schemas']['RemoteSessionMode']
+export type RemoteSecureDesktopLevel = NonNullable<components['schemas']['RemoteSecureDesktopLevel']>
 export type AgentSetupDto = components['schemas']['AgentSetupDto']
 
 export interface DeviceChangedEvent { deviceId: string }

@@ -61,6 +61,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.Property(x => x.PushSubscription).HasColumnType("jsonb");
             e.Property(x => x.AllowedControllers).HasColumnType("jsonb");
             e.Property(x => x.TrustedControllers).HasColumnType("jsonb").HasDefaultValueSql("'[]'::jsonb");
+            e.Property(x => x.AgentMode).HasMaxLength(16);
         });
         b.Entity<RefreshToken>(e => e.HasIndex(x => x.Hash).IsUnique());
 
@@ -161,6 +162,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => x.TargetDeviceId, "open_per_device").IsUnique().HasFilter("ended_at IS NULL").HasDatabaseName("ix_remote_sessions_open_per_device");
             e.HasIndex(x => x.StartedAt);
             e.HasIndex(x => x.State).HasFilter("ended_at IS NULL");
+            e.Property(x => x.SecureDesktopLevel).HasDefaultValue(0);
+            e.Property(x => x.AllowUac).HasDefaultValue(false);
+            e.Property(x => x.SecureSummary).HasColumnType("jsonb");
         });
         // 远程协助遥测：硬件快照每台设备一行、每次远程一行，都跟着主表的行删
         b.Entity<DeviceTelemetry>(e =>

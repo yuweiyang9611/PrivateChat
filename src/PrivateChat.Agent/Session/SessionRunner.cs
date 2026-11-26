@@ -110,7 +110,7 @@ public sealed class SessionRunner : ISessionHost
     /// </summary>
     private const string DdaFallbackPrefix = "GDI（桌面复制不能用";
 
-    private readonly AgentSessionRequest _request;
+    private volatile AgentSessionRequest _request;
     private readonly NormalDesktopGuard _desktop;
     private readonly ServerInfo _server;
     private readonly HttpMessageInvoker? _invoker;
@@ -273,7 +273,7 @@ public sealed class SessionRunner : ISessionHost
     }
 
     public Guid Id => _request.SessionId;
-    public AgentSessionRequest Request => _request;
+    public AgentSessionRequest Request { get => _request; set => _request = value; }
 
     /// <summary>会话自己结束了（服务端关闭、连不上），值是原因。</summary>
     public Task<string> Finished => _finished.Task;

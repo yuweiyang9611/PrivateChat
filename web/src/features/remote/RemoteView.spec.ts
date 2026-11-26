@@ -1,4 +1,4 @@
-import { createApp, nextTick } from 'vue'
+import { createApp, nextTick, ref } from 'vue'
 import ElementPlus from 'element-plus'
 import { expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
@@ -10,8 +10,12 @@ let events: RemoteClientEvents
 const send = vi.fn()
 const setAudio = vi.fn((on: boolean) => events.audio(on ? 'playing' : 'off'))
 const end = vi.fn()
+const devices = ref<{ id: string; online: boolean; agentMode: string; agentFeatures: string[] | null }[]>([])
+const load = vi.fn(async () => {})
 vi.mock('@/stores/remote', () => ({ useRemoteStore: () => ({
-  sessions: { demo: { mode: 'Control', state: 'Active' } }, get: vi.fn(), end,
+  sessions: { demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' } },
+  get: vi.fn(), end, load,
+  get devices() { return devices.value },
 }) }))
 vi.mock('@/stores/family', () => ({ useFamilyStore: () => ({ load: vi.fn() }) }))
 vi.mock('vue-router', () => ({ useRouter: () => ({}), onBeforeRouteLeave: vi.fn() }))
@@ -130,5 +134,48 @@ it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端�
   } finally {
     app.unmount()
     root.remove()
+  }
+})
+
+it('从空设备列表加载运行方式，暂停时只给在线的按用户运行电脑提示', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const userLine = () => root.querySelector('[data-testid="remote-blocked-user-mode"]')
+  const switchLine = () => root.querySelector('[data-testid="remote-blocked-service-switch"]')
+  const userDevice = { id: 'target', online: true, agentMode: 'user', agentFeatures: [] }
+  load.mockClear()
+  try {
+    app.mount(root)
+    await nextTick()
+    expect(load).toHaveBeenCalledOnce()
+    const canvas = root.querySelector<HTMLCanvasElement>('[data-testid="remote-canvas"]')!
+    Object.defineProperty(canvas, 'getContext', { value: () => ({ clearRect: vi.fn() }) })
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: 0 })
+    events.status(StatusCode.SecureDesktop, '')
+    await nextTick()
+    expect(userLine()).toBeNull()
+
+    devices.value = [{ ...userDevice, id: 'other', agentFeatures: ['serviceSwitch'] }, userDevice]
+    await nextTick()
+    expect(userLine()?.textContent).toContain('这边看不到，也点不了')
+    expect(switchLine()).toBeNull()
+
+    devices.value = [{ ...userDevice, agentFeatures: ['serviceSwitch'] }]
+    await nextTick()
+    expect(switchLine()?.textContent).toContain('装成系统服务')
+
+    devices.value = [{ ...userDevice, online: false, agentFeatures: null }]
+    await nextTick()
+    expect(userLine()).toBeNull()
+    expect(switchLine()).toBeNull()
+
+    devices.value = [{ ...userDevice, agentMode: 'service', agentFeatures: ['serviceSwitch'] }]
+    await nextTick()
+    expect(userLine()).toBeNull()
+    expect(switchLine()).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
+    devices.value = []
   }
 })

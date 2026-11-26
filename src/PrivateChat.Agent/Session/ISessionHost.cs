@@ -1,3 +1,5 @@
+using PrivateChat.Contracts.Remote;
+
 namespace PrivateChat.Agent.Session;
 
 /// <summary>
@@ -7,6 +9,7 @@ namespace PrivateChat.Agent.Session;
 public interface ISessionHost : IAsyncDisposable
 {
     Guid Id { get; }
+    AgentSessionRequest Request { get; set; }
 
     /// <summary>会话自己结束了（服务端关闭、连不上、工作进程没了），值是原因。</summary>
     Task<string> Finished { get; }

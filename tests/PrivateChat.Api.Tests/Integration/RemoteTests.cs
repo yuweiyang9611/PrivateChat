@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -9,10 +10,12 @@ using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Auth;
 using PrivateChat.Api.Features.Remote;
+using PrivateChat.Api.Infrastructure;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Tests.Integration;
@@ -100,7 +103,10 @@ public class RemoteTests
         var hub = new AgentHubClient(x.App, agent.Token);
         await hub.Connection.StartAsync();
         await EventuallyAsync(() => x.App.Services.GetRequiredService<AgentRegistry>().IsOnline(agent.DeviceId), "Agent 在线");
-        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("0.5.0", "Windows 11", [new AgentScreen(1920, 1080, true)]));
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new
+        {
+            version = "0.5.0", os = "Windows 11", screens = new[] { new AgentScreen(1920, 1080, true) },
+        });
         return hub;
     }
 
@@ -121,6 +127,298 @@ public class RemoteTests
         => await (await agent.Http.PostJsonAsync($"/api/remote/sessions/{sessionId}/consent", new { accept })).ReadAsync<RemoteSessionDto>();
 
     private static async Task<List<DeviceDto>> DevicesAsync(HttpClient c) => await (await c.GetAsync("/api/devices")).ReadAsync<List<DeviceDto>>();
+
+    [PgFact]
+    public async Task Agent_report_sanitizes_capabilities_and_keeps_only_persisted_fields_offline()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        async Task<DeviceDto> ReadDeviceAsync() => Assert.Single(await DevicesAsync(x.BobClient));
+
+        var old = await ReadDeviceAsync();
+        Assert.Null(old.AgentMode);
+        Assert.Null(old.ServiceMode);
+        Assert.Null(old.AgentFeatures);
+        Assert.Null(old.SecureCeiling);
+        Assert.Equal(RemoteSecureDesktopLevel.Follow, old.SecureDesktopLevel);
+
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("0.5.0", "Windows", [],
+            "unexpected", [null!, "!", "A!b- 中9", new string('x', 40), .. Enumerable.Repeat("Other", 20)], -1));
+        var sanitized = await ReadDeviceAsync();
+        Assert.Null(sanitized.AgentMode);
+        Assert.Equal(RemoteSecureDesktopLevel.None, sanitized.SecureCeiling);
+        Assert.NotNull(sanitized.AgentFeatures);
+        Assert.Equal(16, sanitized.AgentFeatures.Count);
+        Assert.Equal("Ab-9", sanitized.AgentFeatures[0]);
+        Assert.Equal(new string('x', 32), sanitized.AgentFeatures[1]);
+
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("0.5.0", "Windows", [],
+            "service", ["sas", "secureDesktop"], 99));
+        var current = await ReadDeviceAsync();
+        Assert.Equal("service", current.AgentMode);
+        Assert.True(current.ServiceMode);
+        Assert.Equal(["sas", "secureDesktop"], current.AgentFeatures);
+        Assert.Equal(RemoteSecureDesktopLevel.LockScreen, current.SecureCeiling);
+
+        await hub.Connection.StopAsync();
+        await EventuallyAsync(() => !x.App.Services.GetRequiredService<AgentRegistry>().IsOnline(agent.DeviceId), "Agent 下线");
+        var offline = await ReadDeviceAsync();
+        Assert.False(offline.Online);
+        Assert.Equal("service", offline.AgentMode);
+        Assert.Equal(RemoteSecureDesktopLevel.LockScreen, offline.SecureCeiling);
+        Assert.Null(offline.AgentFeatures);
+    }
+
+    [PgFact]
+    public async Task Only_owner_and_admin_set_the_level_and_agent_receives_the_session_snapshot_as_a_number()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var url = $"/api/devices/{agent.DeviceId}";
+        var allowed = await x.BobClient.PatchAsJsonAsync(url, new { allowedControllers = new[] { x.Carol.Id } });
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        var declined = await x.CarolClient.PatchAsJsonAsync(url, new { secureDesktopLevel = "None" });
+        Assert.Equal(HttpStatusCode.Forbidden, declined.StatusCode);
+
+        var session = await StartAsync(x.BobClient, agent.DeviceId);
+        var request = await hub.WaitAsync<JsonElement>(AgentHubEvents.SessionRequested);
+        Assert.Equal(3, request.GetProperty("secureDesktopLevel").GetInt32());
+        Assert.Equal(3, session.SecureDesktopLevel);
+
+        var tightened = await (await x.Admin.PatchAsJsonAsync(url, new { secureDesktopLevel = "UacWhenAsked" })).ReadAsync<DeviceDto>();
+        Assert.Equal(RemoteSecureDesktopLevel.UacWhenAsked, tightened.SecureDesktopLevel);
+        await using var reconnected = await OnlineAsync(x, agent);
+        var resent = await reconnected.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested);
+        Assert.Equal(session.Id, resent.SessionId);
+        Assert.False(resent.Active);
+        Assert.Equal(1, resent.SecureDesktopLevel);
+        Assert.False(resent.AllowUac);
+
+        var next = await StartAsync(x.BobClient, agent.DeviceId);
+        var nextRequest = await reconnected.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested, 2);
+        Assert.Equal(next.Id, nextRequest.SessionId);
+        Assert.Equal(1, nextRequest.SecureDesktopLevel);
+        var reset = await (await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = "Follow" })).ReadAsync<DeviceDto>();
+        Assert.Equal(RemoteSecureDesktopLevel.Follow, reset.SecureDesktopLevel);
+    }
+
+    [PgFact]
+    public async Task Consent_records_uac_only_for_accepted_control_sessions()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+
+        var old = await StartAsync(x.BobClient, agent.DeviceId);
+        Assert.False((await ConsentAsync(agent, old.Id, accept: true)).AllowUac);
+
+        foreach (var (mode, accept, expected) in new[] { ("Control", true, true), ("Control", false, false), ("View", true, false) })
+        {
+            var session = await StartAsync(x.BobClient, agent.DeviceId, mode);
+            var url = $"/api/remote/sessions/{session.Id}";
+            var reply = await (await agent.Http.PostJsonAsync(url + "/consent", new { accept, allowUac = true })).ReadAsync<RemoteSessionDto>();
+            Assert.Equal(expected, reply.AllowUac);
+            Assert.Equal(expected, (await (await x.BobClient.GetAsync(url)).ReadAsync<RemoteSessionDto>()).AllowUac);
+        }
+
+        var pending = await StartAsync(x.BobClient, agent.DeviceId);
+        var restricted = await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new { secureDesktopLevel = "None" });
+        Assert.Equal(HttpStatusCode.OK, restricted.StatusCode);
+        var afterTightening = await (await agent.Http.PostJsonAsync($"/api/remote/sessions/{pending.Id}/consent",
+            new { accept = true, allowUac = true })).ReadAsync<RemoteSessionDto>();
+        Assert.Equal(RemoteSessionState.Active, afterTightening.State);
+        Assert.Equal(0, afterTightening.SecureDesktopLevel);
+        Assert.False(afterTightening.AllowUac);
+        await using var reconnected = await OnlineAsync(x, agent);
+        var replay = await reconnected.WaitAsync<JsonElement>(AgentHubEvents.SessionRequested);
+        Assert.Equal(pending.Id, replay.GetProperty("sessionId").GetGuid());
+        Assert.True(replay.GetProperty("active").GetBoolean());
+        Assert.Equal(0, replay.GetProperty("secureDesktopLevel").GetInt32());
+        Assert.False(replay.GetProperty("allowUac").GetBoolean());
+
+        // 一开始就不允许的会话，即使后来放宽，勾选也不能突破原来的上限。
+        foreach (var raiseBeforeConsent in new[] { false, true })
+        {
+            var none = await StartAsync(x.BobClient, agent.DeviceId);
+            Assert.Equal(0, none.SecureDesktopLevel);
+            if (raiseBeforeConsent)
+                (await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new { secureDesktopLevel = "Follow" })).EnsureSuccessStatusCode();
+            var reply = await (await agent.Http.PostJsonAsync($"/api/remote/sessions/{none.Id}/consent",
+                new { accept = true, allowUac = true })).ReadAsync<RemoteSessionDto>();
+            Assert.Equal(RemoteSessionState.Active, reply.State);
+            Assert.Equal(0, reply.SecureDesktopLevel);
+            Assert.False(reply.AllowUac);
+        }
+    }
+
+    [PgFact]
+    public async Task Lowering_the_device_level_ends_only_sessions_that_lose_a_secure_desktop()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var url = $"/api/devices/{agent.DeviceId}";
+        var pin = await x.BobClient.PatchAsJsonAsync(url, new { pin = "135790" });
+        Assert.Equal(HttpStatusCode.OK, pin.StatusCode);
+
+        foreach (var (mode, consent, allowUac, ceiling, to, ends) in new[]
+        {
+            ("View", "Prompt", true, 3, "None", false),
+            ("View", "Unattended", false, 3, "None", true),
+            ("Control", "Prompt", false, 3, "None", false),
+            ("Control", "Prompt", true, 3, "UacWhenAsked", false),
+            ("Control", "Prompt", true, 3, "None", true),
+            ("Control", "Unattended", false, 3, "UacAlways", true),
+            ("Control", "Unattended", false, 2, "UacAlways", true),
+            ("Control", "Unattended", false, 2, "UacWhenAsked", true),
+            ("Control", "Unattended", false, 1, "None", true),
+        })
+        {
+            await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("0.5.0", "Windows", [], "service", [], ceiling));
+            var reset = await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = "Follow" });
+            Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
+            var session = await StartAsync(x.BobClient, agent.DeviceId, mode, consent == "Unattended" ? "135790" : null);
+            var sessionUrl = $"/api/remote/sessions/{session.Id}";
+            if (session.State == RemoteSessionState.Pending)
+            {
+                var accepted = await agent.Http.PostJsonAsync(sessionUrl + "/consent", new { accept = true, allowUac });
+                Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+            }
+            var patch = await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = to });
+            Assert.Equal(HttpStatusCode.OK, patch.StatusCode);
+            var current = await (await x.BobClient.GetAsync(sessionUrl)).ReadAsync<RemoteSessionDto>();
+            Assert.Equal(ends ? RemoteSessionState.Ended : RemoteSessionState.Active, current.State);
+            Assert.Equal((int)Enum.Parse<SecureDesktopLevel>(to), current.SecureDesktopLevel);
+        }
+    }
+
+    [PgFact]
+    public async Task Active_cap_is_pushed_and_replayed_after_the_pc_and_owner_raise_their_limits()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("1", "Windows", [], "service", [], 1));
+        var session = await StartAsync(x.BobClient, agent.DeviceId);
+        (await agent.Http.PostJsonAsync($"/api/remote/sessions/{session.Id}/consent",
+            new { accept = true, allowUac = true })).EnsureSuccessStatusCode();
+        var url = $"/api/devices/{agent.DeviceId}";
+        (await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = "UacWhenAsked" })).EnsureSuccessStatusCode();
+        var live = await hub.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested, 2);
+        Assert.Equal(session.Id, live.SessionId);
+        Assert.True(live.Active);
+        Assert.Equal(1, live.SecureDesktopLevel);
+        Assert.True(live.AllowUac);
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("1", "Windows", [], "service", [], 3));
+        (await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = "Follow" })).EnsureSuccessStatusCode();
+        await using var reconnected = await OnlineAsync(x, agent);
+        var replay = await reconnected.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested);
+        Assert.Equal((live.SessionId, live.Active, live.SecureDesktopLevel, live.AllowUac),
+            (replay.SessionId, replay.Active, replay.SecureDesktopLevel, replay.AllowUac));
+    }
+
+    [PgFact]
+    public async Task Failed_session_update_rolls_back_the_device_patch_and_sends_no_end()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var session = await StartAsync(x.BobClient, agent.DeviceId);
+        (await agent.Http.PostJsonAsync($"/api/remote/sessions/{session.Id}/consent",
+            new { accept = true, allowUac = true })).EnsureSuccessStatusCode();
+        // 只在这次测试的库里让写会话失败，检查整个 PATCH 回滚。
+        await x.App.WithDbAsync(db => db.Database.ExecuteSqlRawAsync(
+            "ALTER TABLE remote_sessions ADD CONSTRAINT test_keep_open CHECK (ended_at IS NULL)"));
+        var failed = await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new { secureDesktopLevel = "None" });
+        Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+        var device = Assert.Single(await DevicesAsync(x.BobClient));
+        Assert.Equal(RemoteSecureDesktopLevel.Follow, device.SecureDesktopLevel);
+        Assert.Equal(RemoteSessionState.Active, device.Session!.State);
+        Assert.Equal(3, device.Session.SecureDesktopLevel);
+        Assert.False(hub.Got(AgentHubEvents.SessionEnded));
+    }
+
+    private sealed class AfterPinCommit(Func<Task> changePin) : DbTransactionInterceptor
+    {
+        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default) => changePin();
+    }
+
+    [PgFact]
+    public async Task Creation_rechecks_the_verified_hash_after_the_owner_clears_or_rotates_the_pin()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var url = $"/api/devices/{agent.DeviceId}";
+        foreach (var clear in new[] { true, false })
+        {
+            (await x.BobClient.PatchAsJsonAsync(url, new { pin = "135790" })).EnsureSuccessStatusCode();
+            using var scope = x.App.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var interceptor = new AfterPinCommit(async () =>
+            {
+                (await x.BobClient.PatchAsJsonAsync(url, new { clearPin = clear, pin = clear ? null : "246810" })).EnsureSuccessStatusCode();
+            });
+            var options = new DbContextOptionsBuilder<AppDbContext>(services.GetRequiredService<DbContextOptions<AppDbContext>>())
+                .AddInterceptors(interceptor).Options;
+            await using var db = new AppDbContext(options);
+            var remote = ActivatorUtilities.CreateInstance<RemoteService>(services, db);
+            var denied = await Assert.ThrowsAsync<ApiException>(() => remote.CreateSessionAsync(x.Bob.Id, UserRole.Member,
+                new CreateRemoteSessionRequest(agent.DeviceId, RemoteSessionMode.Control, "135790"), default));
+            Assert.Equal(403, denied.Status);
+            Assert.Empty(await db.RemoteSessions.ToListAsync());
+        }
+    }
+
+    [PgFact]
+    public async Task Device_list_limits_secure_settings_to_managers_and_session_details_to_participants_and_managers()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("1", "Windows", [], "service", ["sas"], 3));
+        (await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new
+        {
+            allowedControllers = new[] { x.Carol.Id }, secureDesktopLevel = "UacAlways",
+        })).EnsureSuccessStatusCode();
+        var session = await StartAsync(x.BobClient, agent.DeviceId);
+        (await agent.Http.PostJsonAsync($"/api/remote/sessions/{session.Id}/consent",
+            new { accept = true, allowUac = true })).EnsureSuccessStatusCode();
+        await x.App.WithDbAsync(db => db.RemoteSessions.Where(s => s.Id == session.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(s => s.SecureSummary, "{\"sasPresses\":2}")));
+        foreach (var manager in new[] { x.BobClient, x.Admin })
+        {
+            var full = Assert.Single(await DevicesAsync(manager));
+            Assert.Equal(RemoteSecureDesktopLevel.UacAlways, full.SecureDesktopLevel);
+            Assert.Equal(RemoteSecureDesktopLevel.LockScreen, full.SecureCeiling);
+            Assert.Equal(2, full.Session!.SecureDesktopLevel);
+            Assert.True(full.Session.AllowUac);
+            Assert.Equal(2, full.Session.SecureSummary!.SasPresses);
+        }
+        var shared = Assert.Single(await DevicesAsync(x.CarolClient));
+        Assert.Equal(RemoteSecureDesktopLevel.Follow, shared.SecureDesktopLevel);
+        Assert.Null(shared.SecureCeiling);
+        Assert.True(shared.ServiceMode);
+        Assert.Equal(["sas"], shared.AgentFeatures);
+        var wire = Assert.Single(await x.CarolClient.GetFromJsonAsync<JsonElement[]>("/api/devices") ?? []).GetProperty("session");
+        Assert.Equal(x.Bob.Id, wire.GetProperty("controllerUserId").GetGuid());
+        Assert.Equal("Active", wire.GetProperty("state").GetString());
+        foreach (var key in new[] { "secureDesktopLevel", "allowUac", "secureSummary" })
+            Assert.False(wire.TryGetProperty(key, out _));
+        // jsonb 可以保存合法 JSON，但它的形状可能已经读不懂了。
+        await x.App.WithDbAsync(db => db.RemoteSessions.Where(s => s.Id == session.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(s => s.SecureSummary, "[]")));
+        Assert.Null(Assert.Single(await DevicesAsync(x.BobClient)).Session!.SecureSummary);
+        (await x.BobClient.PostJsonAsync($"/api/remote/sessions/{session.Id}/end", new { })).EnsureSuccessStatusCode();
+        var own = await StartAsync(x.CarolClient, agent.DeviceId);
+        var participant = Assert.Single(await DevicesAsync(x.CarolClient));
+        Assert.Equal(own.Id, participant.Session!.Id);
+        Assert.Equal(2, participant.Session.SecureDesktopLevel);
+        Assert.Null(participant.SecureCeiling);
+    }
 
     private static async Task SweepAsync(ApiFactory app, TimeSpan later)
     {
@@ -241,7 +539,8 @@ public class RemoteTests
 
         var request = await hub.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested);
         Assert.Equal((session.Id, "admin", RemoteSessionMode.Control, false), (request.SessionId, request.ControllerName, request.Mode, request.Active));
-        await bobEvents.WaitAsync("RemoteSessionChanged"); // 主人也知道有人在请求
+        var notice = await bobEvents.WaitAsync<JsonElement>("RemoteSessionChanged"); // 主人也知道有人在请求
+        Assert.Equal(3, notice.GetProperty("secureDesktopLevel").GetInt32());
 
         // 还没同意：数据面连不上
         var early = await Assert.ThrowsAnyAsync<Exception>(() => ConnectControllerWsAsync(x.App, "admin@example.com", session.Id));
