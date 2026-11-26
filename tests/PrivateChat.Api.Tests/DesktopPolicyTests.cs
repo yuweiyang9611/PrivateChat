@@ -54,6 +54,29 @@ public class DesktopPolicyTests
     private static DesktopSnapshot Snap(string? name = "Default", bool? locked = false, bool console = true, bool? active = true, bool loggedOn = true, bool consent = false)
         => new(name, locked, console, active, loggedOn, consent);
 
+    [Fact]
+    public void A_request_from_an_old_server_keeps_its_reason_through_replay_and_restriction()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            SessionId = Guid.NewGuid(), ControllerName = "家人", Mode = RemoteSessionMode.Control, Consent = RemoteConsentType.Trusted,
+            ExpiresAt = DateTimeOffset.UtcNow, Active = true, ExpiresInSeconds = 0,
+        });
+        var request = System.Text.Json.JsonSerializer.Deserialize<AgentSessionRequest>(json)!;
+        var old = SecureDesktopGrant.ForSession(request, SecureDesktopLevel.LockScreen);
+        var off = old with { ServerLevel = 0 };
+        var higher = old with { ServerLevel = 3 };
+        foreach (var grant in new[] { old, old.Restrict(higher), higher.Restrict(old), off.Restrict(old) })
+        {
+            Assert.Null(grant.ServerLevel);
+            Assert.Equal(SecureDesktopLevel.None, grant.Effective);
+            Assert.Equal(RemoteDesktopReason.NotYet, DesktopPolicy.Reason(RemoteDesktopKind.SecurePrompt,
+                RemoteSessionMode.Control, RemoteConsentType.Trusted, grant));
+        }
+        Assert.Equal(RemoteDesktopReason.ServerOff, DesktopPolicy.Reason(RemoteDesktopKind.SecurePrompt,
+            RemoteSessionMode.Control, RemoteConsentType.Trusted, off.Restrict(higher)));
+    }
+
     [Theory]
     [InlineData("Default", false, RemoteDesktopKind.Normal)]
     [InlineData("default", false, RemoteDesktopKind.Normal)]

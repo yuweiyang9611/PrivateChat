@@ -308,15 +308,18 @@ public sealed class DesktopGate
     /// <summary>收到一个输入时取（拿着锁）：交给键鼠线程的那一份就是它。</summary>
     public GateStamp Snapshot() => new(Generation, Epoch, FenceOpen);
 
+    // 在拆成小段之前检查整条文字，超长时连第一段也不发。
+    public bool TextTooLong(string text) => Kind != RemoteDesktopKind.Normal && text.Length > 256;
+
     /// <summary>
-    /// 键鼠线程拿着锁问：这个输入现在还能不能发。attachedName：键鼠线程挂着的桌面（平常桌面上不看，那里一直是 Default）。
+    /// 键鼠线程拿着锁问：这个输入现在还能不能发。attachedName：键鼠线程挂着的桌面，要和当前允许的桌面一致。
     /// 太久没看时不发；本来能发、只因为这个没发的（移动除外）当时就说（<see cref="StaleDropped"/>）。
     /// </summary>
     public bool CanApply(InputItem item, string? attachedName)
     {
         if (!(_known && _mode == RemoteSessionMode.Control && Access.Operate && !_followFailed
-                && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen
-                && (Kind == RemoteDesktopKind.Normal || SameName(attachedName, Name))))
+                && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen && FenceOpen
+                && attachedName is not null && SameName(attachedName, Name)))
             return false;
         if (Fresh()) return true;
         // 只因为太久没看才没发的。移动不用管；松开没送到的话那个键在对方电脑上还按着，按下、滚轮、文字、特殊键没留下什么

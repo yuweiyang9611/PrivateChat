@@ -18,8 +18,11 @@ public sealed partial class SessionRunner
             lock (_desktop)
             {
                 _grant = _grant.Restrict(limit);
-                _gate!.Restrict();
-                if (_peer) ReportDesktop(_gate);
+                var gate = _gate!;
+                var generation = gate.Generation;
+                gate.Restrict();
+                if (generation != gate.Generation) _pump?.RequestReleaseAll();
+                if (_peer) ReportDesktop(gate);
             }
         }
         _watch?.RequestRecheck();

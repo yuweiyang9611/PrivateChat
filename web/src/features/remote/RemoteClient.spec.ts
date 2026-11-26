@@ -3,7 +3,7 @@ import { RemoteClient } from './RemoteClient'
 import { ViewerTelemetry } from './viewerTelemetry'
 import { DesktopKind, DesktopReason, Features, FrameType, Transport, TransportState, ViewerFeatures } from './protocol'
 
-let paintFast: (video: HTMLVideoElement, mediaMs: number | null) => void
+let paintFast: (video: HTMLVideoElement, mediaMs: number | null, received?: number, rtt?: number) => void
 vi.mock('./RemoteRealtime', async (load) => ({
   ...await load<typeof import('./RemoteRealtime')>(),
   RemoteRealtime: class {
@@ -41,6 +41,7 @@ let telemetry: ViewerTelemetry
 let agent: AgentSocket
 const line = vi.fn()
 const desktop = vi.fn()
+const desktopSeen = vi.fn()
 beforeEach(() => {
   vi.useFakeTimers()
   Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', { configurable: true, value: vi.fn() })
@@ -49,7 +50,7 @@ beforeEach(() => {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
-  client = new RemoteClient('demo', canvas, { line, desktop }, telemetry)
+  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen }, telemetry)
   client.setTransport(true)
   client.connect()
   agent = AgentSocket.current
@@ -65,6 +66,7 @@ afterEach(() => {
   vi.useRealTimers()
   line.mockClear()
   desktop.mockClear()
+  desktopSeen.mockClear()
 })
 
 it('收到视频配置或排队解码都不算出图，手动切回中继后实际绘制才记录首帧', () => {
@@ -110,6 +112,26 @@ it('快速线路发布就绪开始计拉流时间，画到 canvas 后才完成�
     firstFrameLine: 'realtime', connectToFirstFrameMs: 525,
     attempts: [{ attempt: 1, outcome: 'firstFrame', totalMs: 525, publisherWaitMs: 400, pullToFirstFrameMs: 125 }],
   })
+})
+
+it('快速线路的画面达到等待时间后，只有确实发出这一段的回执才通知页面', () => {
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+  const video = document.createElement('video')
+  Object.defineProperties(video, { videoWidth: { value: 640 }, videoHeight: { value: 480 } })
+  const announce = (epoch: number) => agent.onmessage?.({
+    data: Uint8Array.of(FrameType.Desktop, epoch, 0, DesktopKind.SecurePrompt, 11, DesktopReason.None, 20, 0, 0, 0).buffer,
+  })
+  announce(7)
+  const arrival = performance.now()
+  paintFast(video, null, arrival + 319, 20)
+  expect(desktopSeen).not.toHaveBeenCalled()
+  paintFast(video, null, arrival + 320, 20)
+  expect(agent.frames.at(-1)).toEqual([FrameType.DesktopSeen, 7, 0])
+  expect(desktopSeen).toHaveBeenCalledWith(7)
+  announce(8)
+  agent.readyState = 3
+  paintFast(video, null, arrival + 400, 20)
+  expect(desktopSeen).toHaveBeenCalledTimes(1)
 })
 
 it('首次接通失败后在 300 毫秒重试，连续失败时延长等待，配置通知和切回页面都不会抢跑', () => {

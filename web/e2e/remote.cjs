@@ -705,6 +705,9 @@ async function moveOnCanvas(page, fx, fy) {
   await admin.locator('[data-testid=remote-text]').fill('你好，世界')
   await admin.locator('[data-testid=remote-text]').press('Enter')
   await admin.locator('button', { hasText: '特殊键' }).click()
+  await admin.getByRole('menuitem', { name: 'Win 键', exact: true }).waitFor()
+  check(SERVICE_DEV ? '同意时没勾管理员确认，特殊键里没有 Ctrl+Alt+Del' : '按用户运行时特殊键里没有 Ctrl+Alt+Del',
+    !await admin.getByRole('menuitem', { name: 'Ctrl+Alt+Del', exact: true }).isVisible())
   await admin.locator('.el-dropdown-menu__item', { hasText: 'Win 键' }).click()
   const typed = await until(() => {
     const list = inputs(agent)
@@ -924,6 +927,8 @@ async function moveOnCanvas(page, fx, fy) {
   await sleep(1500)
   check('只看模式：键鼠不会到对方电脑', inputs(agent).length === before3, inputs(agent).slice(before3))
   check('只看模式没有特殊键、输入文字按钮', (await admin.locator('[data-testid=remote-type]').count()) === 0)
+  check('只看模式没有 Ctrl+Alt+Del 入口', !await admin.getByRole('button', { name: '特殊键' }).isVisible()
+    && !await admin.getByRole('button', { name: 'Ctrl+Alt+Del', exact: true }).isVisible())
   // 上一次在自定义里选的（1280×800 / 15 帧 / 2 Mbps）记在这台设备上：这一次一开始就按它来（第一块显示器 1280×720 放得下）
   const remembered = await until(() => /编码 1280x720 15 fps，码率上限 2000 kbps/.test(agent.out.slice(videoMark)), 10000)
   const viewFrom = videoMark
@@ -1340,6 +1345,8 @@ async function moveOnCanvas(page, fx, fy) {
     const switchedAt = Date.now()
     setDesktop({ console: false })
     const switched = await waitCover(admin, (c) => c.kind === 'Unknown')
+    check('控制台换成了别的会话，Ctrl+Alt+Del 入口收起', !!switched.got && !await admin.getByRole('button', { name: '特殊键' }).isVisible()
+      && !await admin.getByRole('button', { name: 'Ctrl+Alt+Del', exact: true }).isVisible())
     const consoleEnded = await admin.locator('[data-testid=remote-ended]').waitFor({ timeout: 10000 }).then(() => true, () => false)
     const endedMs = Date.now() - switchedAt
     check('控制台换成了别的会话：马上暂停（认不出来），约 2 秒内结束远程，控制端看到"这台电脑换了用户或被远程桌面接管"',
@@ -1373,6 +1380,17 @@ async function moveOnCanvas(page, fx, fy) {
     await sendRaw(admin, [0x13, 0x1e, 0, 1, 0])
     await sleep(300)
     check('查看管理员确认时绕过网页发送的按下也到不了对方', inputs(agent).length === dryFrom)
+    const clipboardFrom = agent.out.length
+    await admin.locator('[data-testid=remote-stage]').focus()
+    const pasteBlocked = await admin.evaluate(() => {
+      const data = new DataTransfer()
+      data.setData('text/plain', '安全界面粘贴测试')
+      return !document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, cancelable: true }))
+    })
+    await sendRaw(admin, [0x18, ...Buffer.from('字'.repeat(257))])
+    const tooLong = await until(() => admin.getByText('这个界面上一次最多输入 256 个字', { exact: true }).isVisible(), 3000)
+    check('安全界面拒绝整段超长文字，粘贴不写到对方剪贴板',
+      pasteBlocked && tooLong && inputs(agent).length === dryFrom && !agent.out.slice(clipboardFrom).includes('剪贴板写入'))
     // 回到平常桌面，已准许操作、还没交出新画面这段时间的点击不能落到电脑上。
     await admin.evaluate(() => {
       window.__normalEpoch = -1

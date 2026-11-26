@@ -685,7 +685,8 @@ public sealed partial class AgentService
 
     private async Task OnRequestedAsync(AgentSessionRequest request)
     {
-        request = request with { SecureDesktopLevel = (int)SecureDesktopRules.FromServer(request.SecureDesktopLevel) };
+        if (request.SecureDesktopLevel is int level)
+            request = request with { SecureDesktopLevel = (int)SecureDesktopRules.FromServer(level) };
         CancellationTokenSource consent;
         await _gate.WaitAsync();
         try
@@ -697,7 +698,7 @@ public sealed partial class AgentService
                 if (request.Active)
                     await RestrictRunningAsync(running, running.Request with
                     {
-                        SecureDesktopLevel = Math.Min(running.Request.SecureDesktopLevel ?? 0, request.SecureDesktopLevel ?? 0),
+                        SecureDesktopLevel = SecureDesktopGrant.LowerServerLevel(running.Request.SecureDesktopLevel, request.SecureDesktopLevel),
                         AllowUac = running.Request.AllowUac && request.AllowUac,
                     });
                 return;

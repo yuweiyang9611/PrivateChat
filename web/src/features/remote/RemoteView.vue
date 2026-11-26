@@ -37,6 +37,7 @@ const stats = ref<RemoteStats | null>(null)
 const blocked = ref<{ code: number; message: string } | null>(null)
 /** 对方电脑现在在哪种界面上、为什么停了（对方装成系统服务后才有；老版本被控端一直是 null） */
 const desktop = ref<DesktopState | null>(null)
+const seenEpoch = ref<number | null>(null)
 const unsupported = ref(!webCodecsSupported())
 /** 这个窗口的控制连接被别的窗口 / 设备顶掉了（会话还在，在那边用着） */
 const replaced = ref(false)
@@ -138,8 +139,9 @@ function onPageHide(): void {
 const session = computed(() => remote.sessions[props.id])
 const state = computed(() => session.value?.state)
 const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
-/** 暂停的遮罩上的提示：对方说了为什么停的用它的说法；没说、说的是"还不支持 / 认不出来 / 没人登录"或者不认识的，用默认的 */
+/** 对方能说清暂停原因时显示对应提示。 */
 const DESKTOP_HINTS: Partial<Record<number, string>> = {
+  [DesktopReason.NotYet]: 'remote.viewer.desktopHints.notYet',
   [DesktopReason.CannotFollow]: 'remote.viewer.desktopHints.cannotFollow',
   [DesktopReason.LocalOff]: 'remote.viewer.desktopHints.localOff',
   [DesktopReason.ServerOff]: 'remote.viewer.desktopHints.serverOff',
@@ -154,7 +156,9 @@ const targetDevice = computed(() => remote.devices.find((device) => device.id ==
 const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevice.value.agentMode === 'user')
 const securePrompt = computed(() => desktop.value?.kind === DesktopKind.SecurePrompt && desktop.value.see && !secureDesktop.value)
 const primary = computed(() => monitors.value.find(m => m.primary))
-const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value && (desktop.value?.operate ?? true))
+const onSecureScreen = computed(() => desktop.value !== null && desktop.value.kind !== DesktopKind.Normal)
+const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value
+  && (desktop.value?.operate ?? true) && (!onSecureScreen.value || (desktop.value?.see && desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -354,7 +358,11 @@ function startClient(): void {
   const c = new RemoteClient(props.id, canvas.value, {
     state: (s) => {
       link.value = s
-      if (s === 'streaming' || s === 'waiting-agent') desktop.value = null
+      if (s === 'streaming' || s === 'waiting-agent') {
+        desktop.value = null
+        seenEpoch.value = null
+        clearPendingInput()
+      }
     },
     config: (v) => {
       video.value = v
@@ -388,12 +396,17 @@ function startClient(): void {
     // 对方说在哪种界面上、为什么停了：暂停的遮罩照旧跟着状态（Status）走，这里只换上它说的原因
     desktop: (d) => {
       if (client !== c) return
+      const changed = desktop.value?.epoch !== d.epoch
+      if (changed || !d.see || !d.fresh) seenEpoch.value = null
       desktop.value = d
-      if (!d.operate) {
+      if (changed || !d.operate) {
         clearPendingInput()
         textOpen.value = false
         textValue.value = ''
       }
+    },
+    desktopSeen: (epoch) => {
+      if (client === c && desktop.value?.epoch === epoch) seenEpoch.value = epoch
     },
     clipboard: (text) => {
       if (!control.value || client !== c || (desktop.value && desktop.value.kind !== DesktopKind.Normal)) return
@@ -727,6 +740,11 @@ function onKeyDown(e: KeyboardEvent): void {
   if (!control.value || e.isComposing) return
   const scan = scanOf(e)
   if (scan === undefined) return
+  if (onSecureScreen.value && isPasteShortcut(e)) {
+    e.preventDefault()
+    if (!e.repeat) toast('warning', t('remote.viewer.securePaste'))
+    return
+  }
   // Ctrl+V：先让浏览器触发 paste 事件，把本机剪贴板的文字发过去，再发按键
   if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.repeat) {
     pendingPaste = scan
@@ -748,8 +766,18 @@ function onKeyUp(e: KeyboardEvent): void {
   client?.send(encode.key(scan, false, modifiersOf(e)))
 }
 
+function isPasteShortcut(e: KeyboardEvent): boolean {
+  return ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') || (e.shiftKey && e.code === 'Insert')
+}
+
 function onPaste(e: ClipboardEvent): void {
-  if (!control.value || !client || document.activeElement !== stage.value) return
+  if (!client || document.activeElement !== stage.value) return
+  if (onSecureScreen.value) {
+    e.preventDefault()
+    if (control.value) toast('warning', t('remote.viewer.securePaste'))
+    return
+  }
+  if (!control.value) return
   e.preventDefault()
   const text = e.clipboardData?.getData('text/plain')
   if (text) {
@@ -796,7 +824,7 @@ watch(textOpen, (open) => {
         <span class="font-medium">{{ session?.deviceName }}</span>
         <span v-if="session?.mode === 'View'" class="ml-2 rounded px-1.5 py-0.5 text-xs" style="background: #3a3530">{{ t('remote.viewer.viewOnly') }}</span>
         <span v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt">
-          {{ t('remote.viewer.securePrompt') }} · {{ t('remote.viewer.securePromptHint') }}
+          {{ t('remote.viewer.securePrompt') }}<template v-if="!desktop?.operate"> · {{ t('remote.viewer.securePromptHint') }}</template>
         </span>
         <button v-if="securePrompt && primary && video && primary.index !== video.monitor" type="button" class="ml-2 text-xs underline" data-testid="remote-primary" @click="selectMonitor(primary.index)">
           {{ t('remote.viewer.securePromptPrimary') }}

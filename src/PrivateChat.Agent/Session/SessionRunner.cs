@@ -574,7 +574,8 @@ public sealed partial class SessionRunner : ISessionHost
                 {
                     lock (_desktop)
                     {
-                        if (_monitor != m.Index && monitorGate.Kind != RemoteDesktopKind.Normal) monitorGate.BumpEpoch();
+                        if (_monitor != m.Index && monitorGate.Kind != RemoteDesktopKind.Normal && monitorGate.BumpEpoch())
+                            _pump?.RequestReleaseAll();
                         _monitor = m.Index;
                         if (_peer) ReportDesktop(monitorGate);
                     }
@@ -660,6 +661,18 @@ public sealed partial class SessionRunner : ISessionHost
     /// </summary>
     private void PostInput(InputPump pump, ControlFrame frame, GateStamp stamp)
     {
+        if (frame is ControlFrame.Text text)
+        {
+            lock (_desktop)
+            {
+                if (_gate!.Generation != stamp.Generation) return;
+                if (_gate.TextTooLong(text.Value))
+                {
+                    Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "这个界面上一次最多输入 256 个字"));
+                    return;
+                }
+            }
+        }
         switch (frame)
         {
             case ControlFrame.Clipboard c:
@@ -1661,6 +1674,7 @@ public sealed partial class SessionRunner : ISessionHost
                         lock (_desktop)
                         {
                             if (gate.Epoch != captureEpoch) continue;
+                            var generation = gate.Generation;
                             if (!attached)
                             {
                                 gate.ReportFollowFailure();
@@ -1674,6 +1688,7 @@ public sealed partial class SessionRunner : ISessionHost
                                 if (foreground.HasValue && window != foreground) gate.BumpEpoch();
                                 foreground = window;
                             }
+                            if (gate.Generation != generation) _pump?.RequestReleaseAll();
                             ReportDesktop(gate);
                             if (gate.Epoch != captureEpoch) continue;
                         }

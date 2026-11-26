@@ -79,7 +79,7 @@ public static class SecureDesktopRules
         if (Decide(kind, mode, consent, Effective(serverLevel, localCeiling, cap), allowUac).See) return RemoteDesktopReason.None;
         if (kind == RemoteDesktopKind.SignIn) return RemoteDesktopReason.SignIn;
         if (Required(kind, consent) is not { } need) return RemoteDesktopReason.Unknown;
-        if (cap < need) return RemoteDesktopReason.NotYet;
+        if (cap < need || serverLevel is null) return RemoteDesktopReason.NotYet;
         var unattended = Unattended(consent);
         if (kind == RemoteDesktopKind.LockScreen && !unattended) return RemoteDesktopReason.LockNeedsPin;
         // 只看模式、电脑前的人点同意的：哪一级都不给 UAC（没有可勾的），用默认的提示
@@ -87,8 +87,6 @@ public static class SecureDesktopRules
         if (localCeiling < need)
             return kind == RemoteDesktopKind.SecurePrompt && unattended && localCeiling >= SecureDesktopLevel.UacWhenAsked
                 ? RemoteDesktopReason.UnattendedUacOff : RemoteDesktopReason.LocalOff;
-        // 老版本服务器不给级别：不是主人关的，当作还不支持
-        if (serverLevel is null) return RemoteDesktopReason.NotYet;
         if (FromServer(serverLevel) < need) return RemoteDesktopReason.ServerOff;
         if (kind == RemoteDesktopKind.SecurePrompt && !unattended && !allowUac) return RemoteDesktopReason.NeedsUacConsent;
         return RemoteDesktopReason.Unknown;

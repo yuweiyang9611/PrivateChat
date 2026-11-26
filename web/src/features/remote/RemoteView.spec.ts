@@ -106,6 +106,45 @@ it('管理员确认可看时保留画布，只允许切到主显示器', async (
   }
 })
 
+it('新画面发过回执前不传键鼠，安全界面上的粘贴不读剪贴板也不补发按键', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  try {
+    app.mount(root)
+    await nextTick()
+    const stage = root.querySelector<HTMLElement>('[data-testid=remote-stage]')!
+    stage.focus()
+    const key = (code: string, ctrlKey = false) => stage.dispatchEvent(new KeyboardEvent('keydown', { code, ctrlKey, cancelable: true }))
+    const screen = { epoch: 5, kind: DesktopKind.SecurePrompt, see: true, operate: true, sas: false, fresh: false, reason: 0, fromTimestamp: 0 }
+    send.mockClear()
+    key('KeyV', true)
+    events.desktop(screen)
+    events.desktopSeen(4)
+    key('KeyA')
+    events.desktop({ ...screen, fresh: true, fromTimestamp: 20 })
+    key('KeyA')
+    expect(send).not.toHaveBeenCalled()
+    events.desktopSeen(5)
+    expect(key('KeyV', true)).toBe(false)
+    const paste = new Event('paste', { cancelable: true })
+    const getData = vi.fn()
+    Object.defineProperty(paste, 'clipboardData', { value: { getData } })
+    expect(document.dispatchEvent(paste)).toBe(false)
+    expect(getData).not.toHaveBeenCalled()
+    await new Promise(resolve => setTimeout(resolve, 175))
+    expect(send).not.toHaveBeenCalled()
+    key('KeyA')
+    expect(send).toHaveBeenCalledTimes(1)
+    events.desktop({ ...screen, epoch: 6, fresh: true })
+    events.desktopSeen(5)
+    key('KeyA')
+    expect(send).toHaveBeenCalledTimes(1)
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
 it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端）就是默认的提示、没有 data-desktop-kind；不认识的原因也用默认的', async () => {
   const root = document.body.appendChild(document.createElement('div'))
   const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
@@ -141,8 +180,13 @@ it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端�
     await nextTick()
     expect(hint()).toContain('正在重试')
 
-    // 这一步只会出现的几种（还不支持、认不出来、没人登录）和以后加的原因：默认的提示
-    for (const reason of [DesktopReason.NotYet, DesktopReason.Unknown, DesktopReason.SignIn, 99]) {
+    events.desktop(paused({ reason: DesktopReason.NotYet }))
+    await nextTick()
+    expect(hint()).toContain('这个版本还不支持')
+    events.desktop(paused({ reason: DesktopReason.ServerOff }))
+    await nextTick()
+    expect(hint()).toContain('主人在网页上关掉了')
+    for (const reason of [DesktopReason.Unknown, DesktopReason.SignIn, 99]) {
       events.desktop(paused({ reason }))
       await nextTick()
       expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')

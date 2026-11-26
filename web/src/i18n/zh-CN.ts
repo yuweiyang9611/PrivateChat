@@ -539,6 +539,7 @@ export default {
       serviceSwitchHint: '可以请对方在托盘图标上点右键 →「装成系统服务…」。',
       // 对方电脑说了为什么停的（装成系统服务的远程协助程序才会说）
       desktopHints: {
+        notYet: '这个版本还不支持，请对方在电脑上解锁或处理 Windows 安全提示。',
         cannotFollow: '暂时看不到这个 Windows 界面，正在重试。请对方在电脑上处理。',
         localOff: '这台电脑没打开「锁屏和管理员确认时也能远程」，请对方在电脑上处理。',
         serverOff: '电脑的主人在网页上关掉了这个功能。',
@@ -579,6 +580,7 @@ export default {
       exitFullscreen: '退出全屏',
       viewOnly: '只看模式',
       clipboardIn: '已复制对方电脑上的文字',
+      securePaste: '这个界面上不能粘贴，可以用「输入文字」。',
       replaced: '已经在别的窗口或设备上打开了这次远程',
       takeOver: '在这里继续',
       textTruncated: '内容太长，只发送了前 1 MB',

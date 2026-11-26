@@ -38,9 +38,13 @@ public sealed record SecureDesktopGrant(int? ServerLevel, SecureDesktopLevel Loc
     public static SecureDesktopGrant ForSession(AgentSessionRequest request, SecureDesktopLevel ceiling)
         => new(request.SecureDesktopLevel, ceiling, request.AllowUac, false, SecureDesktopLevel.UacAlways, false);
 
+    // 旧服务器没有发上限。与别的应答合并时保留这个原因，权限仍按最低档算。
+    public static int? LowerServerLevel(int? current, int? incoming) =>
+        current.HasValue && incoming.HasValue ? (int)SecureDesktopRules.FromServer(Math.Min(current.Value, incoming.Value)) : null;
+
     public SecureDesktopGrant Restrict(SecureDesktopGrant limit) => this with
     {
-        ServerLevel = Math.Min(ServerLevel ?? 0, limit.ServerLevel ?? 0),
+        ServerLevel = LowerServerLevel(ServerLevel, limit.ServerLevel),
         LocalCeiling = (SecureDesktopLevel)Math.Min((int)LocalCeiling, (int)limit.LocalCeiling),
         AllowUac = AllowUac && limit.AllowUac,
     };

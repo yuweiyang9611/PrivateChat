@@ -67,6 +67,18 @@ public class DesktopGateTests
     }
 
     [Fact]
+    public void Secure_desktop_text_limit_counts_the_whole_frame_in_utf16_units()
+    {
+        var gate = Started(UacAllowed);
+        var limit = string.Concat(Enumerable.Repeat("🙂", 128));
+        Assert.False(gate.TextTooLong(limit + "x"));
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250);
+        Assert.False(gate.TextTooLong(limit));
+        Assert.True(gate.TextTooLong(limit + "x"));
+    }
+
+    [Fact]
     public void Nothing_is_granted_or_reported_before_the_first_look()
     {
         var gate = Gate();
@@ -689,6 +701,8 @@ public class DesktopGateTests
         gate.MarkFresh(100);
         gate.OnSeen(gate.Epoch);
         Assert.True(gate.CanApply(Item(gate), "Default"));
+        Assert.False(gate.CanApply(Item(gate), "Winlogon"));
+        Assert.False(gate.CanApply(Item(gate), null));
         // 之后平常桌面上的新一段不围
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 2600));
         Assert.False(gate.FenceArmed);
@@ -762,6 +776,44 @@ public class DesktopGateTests
         Assert.False(gate.CanApply(before, "Default"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_reduction_discards_even_an_acknowledged_click_already_in_the_pump(bool local)
+    {
+        var grant = new SecureDesktopGrant(3, SecureDesktopLevel.UacAlways, true, false, SecureDesktopLevel.UacAlways, true);
+        var gate = Started(kind => (DesktopPolicy.Decide(kind, RemoteSessionMode.Control, RemoteConsentType.Prompt, grant),
+            DesktopPolicy.Reason(kind, RemoteSessionMode.Control, RemoteConsentType.Prompt, grant)));
+        gate.Observe(ConsentOnDefault, RemoteDesktopKind.SecurePrompt, 150);
+        gate.Observe(ConsentOnDefault, RemoteDesktopKind.SecurePrompt, 250);
+        gate.MarkFresh(10);
+        Assert.True(gate.OnSeen(gate.Epoch));
+        var click = Item(gate, new ControlFrame.MouseButton(RemoteMouseButton.Left, true));
+        Assert.True(gate.CanApply(click, "Default"));
+
+        using var checkedByPump = new ManualResetEventSlim();
+        var applied = new List<ControlFrame>();
+        var pump = new InputPump(() => new FakeDesktopAttacher(), gate, (item, name) =>
+        {
+            var allowed = gate.CanApply(item, name);
+            checkedByPump.Set();
+            return allowed;
+        }, frame => { applied.Add(frame); return InputApplied.Sent; }, () => { }, _ => false);
+        pump.Start();
+        try
+        {
+            lock (gate)
+            {
+                Assert.True(pump.Post(click));
+                grant = grant.Restrict(local ? grant with { LocalCeiling = SecureDesktopLevel.None } : grant with { ServerLevel = 0 });
+                gate.Restrict();
+            }
+            Assert.True(checkedByPump.Wait(TimeSpan.FromSeconds(5)));
+        }
+        finally { Assert.True(pump.Complete(TimeSpan.FromSeconds(5))); }
+        Assert.DoesNotContain(click.Frame, applied);
+    }
+
     [Fact]
     public void A_follow_failure_changes_the_reason_until_the_next_epoch()
     {
@@ -789,12 +841,16 @@ public class DesktopGateTests
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250);
         var applied = new List<ControlFrame>();
-        FakeDesktopAttacher? attacher = null;
-        var pump = new InputPump(() => attacher = new FakeDesktopAttacher(() => "Winlogon"), gate,
+        using var released = new ManualResetEventSlim();
+        using var processed = new ManualResetEventSlim();
+        var after = new ControlFrame.MouseButton(RemoteMouseButton.Left, false);
+        var pump = new InputPump(() => new FakeDesktopAttacher(() => "Winlogon"), gate,
             (item, attached) => gate.CanApply(item, attached),
             f =>
             {
-                if (f is not ControlFrame.ReleaseAll) applied.Add(f);
+                if (f is ControlFrame.ReleaseAll) released.Set();
+                else applied.Add(f);
+                if (f == after) processed.Set();
                 return InputApplied.Sent;
             },
             () => { }, n => n == "Winlogon");
@@ -803,13 +859,11 @@ public class DesktopGateTests
         {
             // 键鼠线程先挂到 Winlogon 上（这一步只有全部松开会切过去；以后每个输入之前都会）
             pump.RequestReleaseAll();
-            Assert.True(SpinWait.SpinUntil(() => attacher?.Current == "Winlogon", 5000));
+            Assert.True(released.Wait(TimeSpan.FromSeconds(5)));
             var click = new ControlFrame.MouseButton(RemoteMouseButton.Left, true);
             lock (gate)
             {
-                // 键鼠线程卡在这把锁上（先塞一个进去让它取走）
-                Assert.True(pump.Post(Item(gate, new ControlFrame.MouseMove(0.5f, 0.5f))));
-                Assert.True(SpinWait.SpinUntil(() => pump.Pending == 0, 5000));
+                // 持锁排入点击、处理回执，键鼠线程只能在回执之后检查这个点击。
                 Assert.True(pump.Post(Item(gate, click)));
                 gate.MarkFresh(100);
                 // 同一次读到的下一帧就是 DesktopSeen
@@ -817,13 +871,8 @@ public class DesktopGateTests
                 Assert.True(gate.FenceOpen);
             }
             // 围栏开了以后收到的照常发
-            var after = new ControlFrame.MouseButton(RemoteMouseButton.Left, false);
             lock (gate) Assert.True(pump.Post(Item(gate, after)));
-            Assert.True(SpinWait.SpinUntil(() =>
-            {
-                lock (gate) return applied.Count >= 1;
-            }, 5000));
-            Thread.Sleep(100);
+            Assert.True(processed.Wait(TimeSpan.FromSeconds(5)));
             lock (gate) Assert.Equal([after], applied);
         }
         finally

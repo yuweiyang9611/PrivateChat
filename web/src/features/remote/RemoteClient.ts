@@ -57,6 +57,7 @@ export interface RemoteClientEvents {
   line: (s: LineState, problem?: LineProblem) => void
   /** 对方电脑现在在哪种界面上、为什么停了（被控端装成系统服务后才有；这边连上时说过 ViewerHello 才发） */
   desktop: (d: DesktopState) => void
+  desktopSeen: (epoch: number) => void
 }
 
 /**
@@ -89,7 +90,9 @@ export class RemoteClient {
   private decodedLastSecond = 0
   private readonly ctx: CanvasRenderingContext2D | null
   private viewerFeatures = 0
-  private readonly seen = new DesktopSeenTracker(epoch => this.send(encode.desktopSeen(epoch)))
+  private readonly seen = new DesktopSeenTracker(epoch => {
+    if (this.send(encode.desktopSeen(epoch))) this.on.desktopSeen?.(epoch)
+  })
   private quality: QualityPreset | null = null
   /** 选过的画质（SetVideo）；只用老的两档（老被控端）时是 null */
   private video: VideoSettings | null = null
@@ -231,11 +234,12 @@ export class RemoteClient {
   }
 
   /** 发一帧；鼠标移动在发送缓冲积压时丢掉（键盘、点击照发） */
-  send(frame: Uint8Array, droppable = false): void {
+  send(frame: Uint8Array, droppable = false): boolean {
     const ws = this.ws
-    if (!ws || ws.readyState !== WebSocket.OPEN || !this.peer) return
-    if (droppable && ws.bufferedAmount > 256 * 1024) return
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.peer) return false
+    if (droppable && ws.bufferedAmount > 256 * 1024) return false
     ws.send(frame)
+    return true
   }
 
   /**
@@ -593,10 +597,10 @@ export class RemoteClient {
         this.on.clipboard?.(f.text)
         return
       case 'desktop':
-        this.seen.desktop(f, performance.now())
         this.on.desktop?.({
           epoch: f.epoch, kind: f.kind, see: f.see, operate: f.operate, sas: f.sas, fresh: f.fresh, reason: f.reason, fromTimestamp: f.fromTimestamp,
         })
+        this.seen.desktop(f, performance.now())
         return
     }
   }

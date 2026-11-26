@@ -456,7 +456,7 @@ public static class AgentHubEvents
 
 /// <summary>ExpiresInSeconds：等同意还剩几秒（相对时间，被控电脑的时钟不准也不影响）。</summary>
 public sealed record AgentSessionRequest(Guid SessionId, string ControllerName, RemoteSessionMode Mode, RemoteConsentType Consent, DateTimeOffset ExpiresAt, bool Active, int ExpiresInSeconds,
-    int? SecureDesktopLevel = 0, bool AllowUac = false);
+    int? SecureDesktopLevel = null, bool AllowUac = false);
 
 /// <summary>网页设置用的档位。Follow 是跟那台电脑的设置；发给被控端的只有 0 到 3。</summary>
 public enum RemoteSecureDesktopLevel

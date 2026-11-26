@@ -62,12 +62,12 @@ public sealed partial class AgentService
     // 已开始的补发请求可能比 HTTP 同意应答先到。同一会话两个来源都只能收紧。
     private async Task ApplyConsentResultAsync(AgentSessionRequest request, SessionInfo info, bool checkedLocally, CancellationToken ct)
     {
-        var level = Math.Min(request.SecureDesktopLevel ?? 0, (int)SecureDesktopRules.FromServer(info.SecureDesktopLevel));
+        var level = SecureDesktopGrant.LowerServerLevel(request.SecureDesktopLevel, info.SecureDesktopLevel);
         var allowed = checkedLocally && info.AllowUac;
         if (_runner is { } running && running.Id == request.SessionId)
             await RestrictRunningAsync(running, running.Request with
             {
-                SecureDesktopLevel = Math.Min(running.Request.SecureDesktopLevel ?? 0, level),
+                SecureDesktopLevel = SecureDesktopGrant.LowerServerLevel(running.Request.SecureDesktopLevel, level),
                 AllowUac = running.Request.AllowUac && allowed,
             });
         else if (!_ended.Contains(request.SessionId) && !ct.IsCancellationRequested)
