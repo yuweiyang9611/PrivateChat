@@ -38,8 +38,9 @@ internal static class AgentServiceHost
     /// 开发 / 自动化测试时用的跑法（--service-dev，和 --headless 一样的参数：--server、--data-dir、--name、--consent、--source pattern、--dry-input）：
     /// 不经 SCM、不装服务，同样的服务流程和子进程，只是子进程都以当前用户普通地起（<see cref="SessionLauncher.CurrentUserOnly"/>）、继承标准输出，
     /// 界面进程用无界面的 HeadlessUi（设备码、状态写到数据目录，同意由 --consent 决定）。只在 PRIVATECHAT_AGENT_TEST=1 时能用。
+    /// 另外只有这里有的：--test-elevated right（TestElevated）= 主显示器的右半边当作管理员权限的窗口，测服务模式挡键鼠的规矩。
     /// </summary>
-    public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath);
+    public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath, string? TestElevated = null);
 
     public static int Run()
     {
@@ -84,7 +85,7 @@ internal static class AgentServiceHost
                 () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
             var hooks = new AgentHooks(
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
-                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath),
+                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated),
                     bridge, logDir),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,

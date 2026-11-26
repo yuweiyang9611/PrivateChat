@@ -14,7 +14,10 @@ namespace PrivateChat.Agent.Service;
 
 /// <summary>
 /// 服务开始一次远程时交给工作进程的东西（管道只有 SYSTEM 能连，设备令牌只在内存里过）。
-/// UsePattern / BusyPattern / DryInputPath 是自动化测试用的（测试脚本扮演服务），工作进程只在 PRIVATECHAT_AGENT_TEST=1 时认。
+/// UsePattern / BusyPattern / DryInputPath / TestElevatedRegion 是自动化测试用的（测试脚本扮演服务；--service-dev 的参数），
+/// 工作进程只在 PRIVATECHAT_AGENT_TEST=1、而且自己不是以 SYSTEM 跑的时候认（见 <see cref="SessionWorker.TestSeamsAllowed"/>）。
+/// TestElevatedRegion："right" = 主显示器的右半边当作管理员权限的窗口（<see cref="RegionTargetProbe"/>）。
+/// 后加的字段都放在最后、带默认值（服务和工作进程是同一个 exe，缺了就是 null）。
 /// </summary>
 internal sealed record WorkerStart(
     AgentSessionRequest Request,
@@ -23,7 +26,8 @@ internal sealed record WorkerStart(
     IReadOnlyList<ValidatedEncoder> ValidatedEncoders,
     bool UsePattern = false,
     bool BusyPattern = false,
-    string? DryInputPath = null);
+    string? DryInputPath = null,
+    string? TestElevatedRegion = null);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -113,14 +117,43 @@ internal static class SessionWorker
 
     private static SessionRunner Create(WorkerStart start, IAgentUi ui)
     {
-        var test = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1";
+        var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
         var dryInput = test ? start.DryInputPath : null;
         var outputs = start.ValidatedOutputs.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-        var input = new InputController(dryInput is not null ? new DryRunInputSink(dryInput) : new SendInputSink());
+        // 以 SYSTEM 注入时 Windows 不再挡管理员权限的窗口：按普通模式的规矩自己挡（InputTargetFilter）
+        var filter = new InputTargetFilter(TargetProbe(test ? start.TestElevatedRegion : null, dryInput is not null, pattern));
+        var input = new InputController(dryInput is not null ? new DryRunInputSink(dryInput) : new SendInputSink(), filter);
         IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : start.BusyPattern ? new BusyPatternSource() : new TestPatternSource();
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
-        return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui);
+        return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
+            new ServiceSession(filter, ConsoleSession.CurrentProcessSession()));
+    }
+
+    /// <summary>
+    /// 工作进程的测试钩子（测试画面、键鼠写日志、假的管理员窗口，以后加的也一样）只在 PRIVATECHAT_AGENT_TEST=1、
+    /// 而且这个进程不是以 SYSTEM 跑的时候认：真服务起的工作进程都是 SYSTEM，机器级的环境变量漏进 SYSTEM 的环境里也打不开它们；
+    /// 开发模式（--service-dev）的工作进程以当前用户跑。
+    /// </summary>
+    internal static bool TestSeamsAllowed()
+    {
+        if (Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") != "1") return false;
+        using var self = WindowsIdentity.GetCurrent();
+        return !self.IsSystem;
+    }
+
+    /// <summary>键鼠落到哪个窗口上：真电脑上问 Windows；键鼠只写日志时一律当平常的窗口；测试钩子 right 时右半边是假的管理员窗口。</summary>
+    private static IInputTargetProbe TargetProbe(string? elevated, bool dryInput, bool pattern)
+    {
+        if (elevated == "right")
+        {
+            // 测试画面的主显示器在 (0, 0)、1280×720；真屏幕用系统的主显示器（这个进程按每个显示器的 DPI 算，是物理像素）
+            var primary = pattern ? TestPatternSource.PrimaryBounds : Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
+            AgentLog.Info($"测试：主显示器的右半边当作管理员权限的窗口（--test-elevated right，主显示器 {primary.Width}×{primary.Height}）");
+            return new RegionTargetProbe(primary);
+        }
+        if (elevated is not null) AgentLog.Warn($"测试：不认识的 --test-elevated {elevated}（只有 right），不装假的管理员窗口");
+        return dryInput ? new FixedTargetProbe() : new WindowsTargetProbe();
     }
 
     /// <summary>服务进程没了就退出（会话 0 的作业对象装不了控制台会话里的进程，只能自己看着）。</summary>

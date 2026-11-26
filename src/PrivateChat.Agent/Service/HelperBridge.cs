@@ -20,6 +20,7 @@ internal sealed class HelperBridgeUi : IAgentUi
 {
     private readonly Lock _gate = new();
     private PipePeer? _peer;
+    private uint _session = ConsoleSession.None;
     private (AgentState State, string Detail) _state = (AgentState.Connecting, "正在启动");
     private (string? Code, string? Server) _deviceCode;
     private (ConnectionProblem? Problem, string? Server) _problem;
@@ -38,10 +39,23 @@ internal sealed class HelperBridgeUi : IAgentUi
     /// <summary>显示器变了（界面进程报的）。</summary>
     public event Action? DisplayChanged;
 
-    /// <summary>界面进程连上了（peer）或断了（null）。连上时把记着的状态补发过去。</summary>
-    public void Attach(PipePeer? peer)
+    /// <summary>连着的界面进程在哪个 Windows 会话里（没连着时 <see cref="ConsoleSession.None"/>）。服务转剪贴板之前要对一下（见 WorkerSessionHost）。</summary>
+    public uint AttachedSession
     {
-        lock (_gate) _peer = peer;
+        get
+        {
+            lock (_gate) return _session;
+        }
+    }
+
+    /// <summary>界面进程连上了（peer，在 session 会话里）或断了（null）。连上时把记着的状态补发过去。</summary>
+    public void Attach(PipePeer? peer, uint session)
+    {
+        lock (_gate)
+        {
+            _peer = peer;
+            _session = peer is null ? ConsoleSession.None : session;
+        }
         if (peer is null) return;
         Notify("setState", new JsonObject { ["state"] = _state.State.ToString(), ["detail"] = _state.Detail });
         if (_deviceCode.Code is not null) Notify("showDeviceCode", new JsonObject { ["code"] = _deviceCode.Code, ["server"] = _deviceCode.Server });
@@ -160,15 +174,30 @@ internal sealed class HelperBridgeUi : IAgentUi
         Notify("showBanner", new JsonObject { ["request"] = request is null ? null : PipePeer.With(request) });
     }
 
-    public async Task<string?> ReadClipboardAsync()
+    public Task<string?> ReadClipboardAsync() => ReadClipboardAsync(Peer);
+
+    public Task WriteClipboardAsync(string text) => WriteClipboardAsync(text, Peer);
+
+    /// <summary>只经 session 会话里的界面进程读（界面进程刚好换成了别的会话的就不读）。</summary>
+    public Task<string?> ReadClipboardAsync(uint session) => ReadClipboardAsync(PeerIn(session));
+
+    /// <summary>只经 session 会话里的界面进程写。</summary>
+    public Task WriteClipboardAsync(string text, uint session) => WriteClipboardAsync(text, PeerIn(session));
+
+    private PipePeer? PeerIn(uint session)
     {
-        if (Peer is not { } peer) return null;
+        lock (_gate) return _session == session ? _peer : null;
+    }
+
+    private static async Task<string?> ReadClipboardAsync(PipePeer? peer)
+    {
+        if (peer is null) return null;
         return (await peer.CallAsync("readClipboard", null, TimeSpan.FromSeconds(5), CancellationToken.None))["text"]?.GetValue<string>();
     }
 
-    public async Task WriteClipboardAsync(string text)
+    private static async Task WriteClipboardAsync(string text, PipePeer? peer)
     {
-        if (Peer is not { } peer) return;
+        if (peer is null) return;
         await peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text }, TimeSpan.FromSeconds(5), CancellationToken.None);
     }
 }
@@ -208,7 +237,7 @@ internal sealed class HelperSupervisor(HelperBridgeUi bridge, IReadOnlyList<stri
             }
             finally
             {
-                bridge.Attach(null);
+                bridge.Attach(null, ConsoleSession.None);
             }
             // 跑了一分钟以上的算正常退出（注销、切换用户），从头计；一起来就掉的越等越久
             failures = Environment.TickCount64 - startedAt > 60_000 ? 0 : failures + 1;
@@ -241,7 +270,7 @@ internal sealed class HelperSupervisor(HelperBridgeUi bridge, IReadOnlyList<stri
             {
                 var peer = new PipePeer(channel, bridge.HandleAsync);
                 var receive = peer.RunAsync(stop.Token);
-                bridge.Attach(peer);
+                bridge.Attach(peer, session);
                 var moved = WatchConsole(session, changes, stop.Token);
                 await Task.WhenAny(receive, moved, process.WaitForExitAsync(stop.Token));
                 if (moved.IsCompletedSuccessfully)

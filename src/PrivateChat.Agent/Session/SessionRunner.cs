@@ -16,6 +16,12 @@ using HardwareInfo = PrivateChat.Agent.Telemetry.HardwareInfo;
 namespace PrivateChat.Agent.Session;
 
 /// <summary>
+/// 服务模式（SYSTEM 工作进程里）才有的东西，普通模式是 null（和以前一样）。
+/// Filter：管理员权限的窗口不收远程的按下、滚轮、文字、特殊键（和 InputController 里的是同一个）；OwnSession：工作进程所在的 Windows 会话。
+/// </summary>
+public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession);
+
+/// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
 /// - 码率跟着网络走（<see cref="NetworkEstimator"/>）：控制端解码后回 FrameAck、对探测包回 Pong，据此估出线路能传多快，
 ///   发出去的数据按这个速度记账，账上欠多了就先不采——网络慢时少发几帧，延迟不会越积越高。
@@ -110,6 +116,11 @@ public sealed class SessionRunner : ISessionHost
     private readonly Func<IAudioSource> _audioFactory;
     private readonly InputController _input;
     private readonly IAgentUi _ui;
+    /// <summary>服务模式才有（见 <see cref="ServiceSession"/>）；普通模式 null。</summary>
+    private readonly ServiceSession? _service;
+    /// <summary>服务模式："管理员权限的窗口不能操作"最多这么久提醒一次。</summary>
+    private const int ElevatedNoticeMs = 10_000;
+    private long _elevatedNoticeAt = -ElevatedNoticeMs;
     private readonly CancellationTokenSource _cts = new();
     private readonly TaskCompletionSource<string> _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly NetworkEstimator _net = new(MinKbps, VideoSettings.Auto.MaxKbps, StartKbps);
@@ -211,7 +222,7 @@ public sealed class SessionRunner : ISessionHost
 
     public SessionRunner(AgentSessionRequest request, ServerInfo server,
         Func<IFrameSource> sourceFactory, Func<IReadOnlyList<ValidatedEncoder>> validatedEncoders, Func<IAudioSource> audioFactory,
-        InputController input, IAgentUi ui)
+        InputController input, IAgentUi ui, ServiceSession? service = null)
     {
         _request = request;
         _desktop = new NormalDesktopGuard(request.Mode);
@@ -222,6 +233,8 @@ public sealed class SessionRunner : ISessionHost
         _audioFactory = audioFactory;
         _input = input;
         _ui = ui;
+        _service = service;
+        if (service is not null) service.Filter.Blocked += OnElevatedBlocked;
     }
 
     public Guid Id => _request.SessionId;
@@ -410,6 +423,12 @@ public sealed class SessionRunner : ISessionHost
             // 它只会发 SetQuality，不重新看的话它的流畅 / 清晰怎么点都不管用。画质设置本身留着（和以前一样，新来的想改会再说）。
             // 中继先发对端已连上的通知、再转发新控制端的帧：新网页的 SetVideo 一定在这之后到
             _videoSettingsSeen = false;
+            // 服务模式："管理员权限的窗口不能操作"对新来的控制端重新提醒
+            if (_service is { } service)
+            {
+                service.Filter.ResetNotice();
+                Interlocked.Exchange(ref _elevatedNoticeAt, -ElevatedNoticeMs);
+            }
         }
         _peer = connected;
         AgentLog.Info(connected ? "控制端已连上，开始发画面" : "控制端不在，暂停采集");
@@ -551,6 +570,25 @@ public sealed class SessionRunner : ISessionHost
                 _clipboardWrite = WriteClipboardAsync(c.Value, generation);
                 break;
         }
+    }
+
+    /// <summary>
+    /// 服务模式：管理员权限的窗口（任务管理器、提权的命令行、PromptOnSecureDesktop=0 时平常桌面上的 UAC 提示）挡掉了一个输入。
+    /// 也可能是 consent.exe 在跑（UAC 提示出来了），这时落在哪个窗口上都挡，提醒换一句。
+    /// 告诉控制端（新旧网页都把 Unsupported 显示成一条提示），最多 10 秒一次；同一个窗口 filter 只报一次。在收键鼠的线程上、拿着 _desktop 锁调的。
+    /// </summary>
+    private void OnElevatedBlocked(TargetInfo target)
+    {
+        var uac = target.IsConsent || target.ConsentRunning;
+        AgentLog.Info(target.ConsentRunning && !target.IsConsent
+            ? $"UAC 提示（consent.exe）在跑，远程的键鼠先都不收（落在 {target.Image ?? "认不出来的窗口"} 上）"
+            : $"管理员权限的窗口不收远程的键鼠：{target.Image ?? "认不出来的窗口"}（{target.Integrity}{(target.IsConsent ? "，UAC 提示" : "")}）");
+        var now = _clock.ElapsedMilliseconds;
+        var last = Interlocked.Read(ref _elevatedNoticeAt);
+        if (now - last < ElevatedNoticeMs || Interlocked.CompareExchange(ref _elevatedNoticeAt, now, last) != last) return;
+        Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, uac
+            ? "电脑上弹出了管理员确认，处理完之前这次远程不能操作，请对方在电脑上点"
+            : "这是管理员权限的窗口，这次远程不能操作它，请对方在电脑上点"));
     }
 
     private bool CanUseClipboard(int generation)
@@ -1101,8 +1139,27 @@ public sealed class SessionRunner : ISessionHost
             source = _sourceFactory();
             // 抓的是真屏幕（GDI、桌面复制）才查锁屏；测试画面不查
             var realScreen = source.IsRealScreen;
+            // 服务模式：控制台离开了工作进程所在的会话（切换用户、远程桌面接管）就结束。和锁屏一样只对真屏幕查，控制端在不在都每秒查
+            var console = _service is { } service && realScreen ? new ConsoleOwnership(service.OwnSession) : null;
+            long lastConsoleCheck = -10_000;
             while (!_cts.IsCancellationRequested)
             {
+                if (console is not null && _clock.ElapsedMilliseconds - lastConsoleCheck >= 1000)
+                {
+                    lastConsoleCheck = _clock.ElapsedMilliseconds;
+                    var active = Platform.ConsoleSession.ActiveId();
+                    var state = Platform.ConsoleSession.ConnectState(console.Session);
+                    if (console.Lost(active, state))
+                    {
+                        const string reason = "这台电脑换了用户或被远程桌面接管，远程结束了";
+                        AgentLog.Warn($"控制台换成了会话 {active}（工作进程在会话 {console.Session}，连接状态 {state}）：切换了用户或被远程桌面接管，结束远程");
+                        _telemetry?.OnError($"控制台换成了会话 {active}（工作进程在会话 {console.Session}，连接状态 {state}），结束远程");
+                        // 服务器只记"被控端结束"，原因要先告诉控制端（新旧网页都把 Unsupported 显示成一条提示）
+                        if (Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason))) Thread.Sleep(300); // 让这条状态先发出去
+                        Finish(reason);
+                        break;
+                    }
+                }
                 if (!_peer || _connection is null)
                 {
                     DisposeQuietly(encoder, "编码器");

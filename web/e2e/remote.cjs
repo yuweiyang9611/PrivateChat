@@ -17,6 +17,8 @@
 // 同一套用例照样要过；hardware 时另外断言"编码 …"那一行写的是一个（硬件）编码器、中途没有换回软件编码器。
 // 截屏方式跟着环境变量 PRIVATECHAT_AGENT_CAPTURE 走（测试画面用不着；E2E_REAL_SCREEN=1 那一段会说用的是哪种，
 // 设成 dxgi 时还断言用上了桌面复制——锁着屏的电脑上跑不了这一段）。
+// E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑（--service-dev），另外多一段：主显示器的右半边装成管理员权限的窗口
+// （--test-elevated right），那上面的点击、按键、文字、特殊键不到对方电脑，移动和松开照样到，提醒只有一次。
 // 前提：compose 栈已启动，装有 Edge；用法：cd web && node e2e/remote.cjs [--agent-tls13] [--realtime] [--encoder hardware]
 // 对着另一套 compose 栈跑：E2E_BASE（网页地址）、E2E_COMPOSE（docker compose 命令，带 -p / -f）
 const fs = require('fs')
@@ -30,6 +32,8 @@ const ROOT = path.resolve(__dirname, '../..')
 const COMPOSE = process.env.E2E_COMPOSE || `docker compose -f "${path.resolve(ROOT, 'deploy/docker-compose.yml')}"`
 const AGENT = path.resolve(ROOT, 'src/PrivateChat.Agent/bin/Debug/net11.0-windows/PrivateChat.Agent.exe')
 const TLS13 = process.argv.includes('--agent-tls13')
+/** E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑 */
+const SERVICE_DEV = process.env.E2E_AGENT_MODE === 'service-dev'
 const REALTIME = process.argv.includes('--realtime')
 /** --encoder X：被控端的 PRIVATECHAT_AGENT_ENCODER（不给就不设，照环境变量 / 默认的 auto） */
 const ENCODER = process.argv.includes('--encoder') ? process.argv[process.argv.indexOf('--encoder') + 1] : null
@@ -90,13 +94,13 @@ function apiHealthy() {
   return until(async () => (await fetch(BASE + '/healthz').catch(() => null))?.ok, 90000, 500)
 }
 
-/** 起一个无界面 Agent；返回进程、它的输出（累积）、键鼠日志路径。extraEnv：这一次额外带的环境变量（测试钩子） */
-function startAgent(dir, consent, source = 'pattern', extraEnv = {}) {
+/** 起一个无界面 Agent；返回进程、它的输出（累积）、键鼠日志路径。extraEnv、extraArgs：这一次额外带的环境变量、参数（测试钩子） */
+function startAgent(dir, consent, source = 'pattern', extraEnv = {}, extraArgs = []) {
   fs.mkdirSync(dir, { recursive: true })
   const inputLog = path.join(dir, 'input.jsonl')
   // E2E_AGENT_MODE=service-dev：按装成系统服务后的结构跑（服务流程 + 每次远程一个工作进程 + 界面进程，都以当前用户起，见 Service/AgentServiceHost.RunDev）
-  const mode = process.env.E2E_AGENT_MODE === 'service-dev' ? '--service-dev' : '--headless'
-  const args = [mode, '--server', tls ? tls.url : BASE, '--data-dir', dir, '--name', 'E2E 测试电脑', '--consent', consent]
+  const mode = SERVICE_DEV ? '--service-dev' : '--headless'
+  const args = [mode, '--server', tls ? tls.url : BASE, '--data-dir', dir, '--name', 'E2E 测试电脑', '--consent', consent, ...extraArgs]
   if (source === 'pattern') args.push('--source', 'pattern', '--dry-input', inputLog)
   else args.push('--dry-input', inputLog) // 真实屏幕也不注入真实键鼠
   const env = { ...process.env, PRIVATECHAT_AGENT_TEST: '1' }
@@ -938,11 +942,11 @@ async function moveOnCanvas(page, fx, fy) {
 
   // ---- 对方电脑忙不过来，两种慢法。每一种都只在这一段重启一次被控端带上测试钩子，别的用例不受它拖累；
   // 后面"对方拒绝"那一段重启被控端时不带钩子 ----
-  /** 重启被控端，这一次带上测试钩子 extraEnv；回到默认的自动画质，发起远程控制。返回发起之前被控端输出到了哪 */
-  const controlWithHook = async (extraEnv) => {
+  /** 重启被控端，这一次带上测试钩子 extraEnv（环境变量）、extraArgs（参数）；回到默认的自动画质，发起远程控制。返回发起之前被控端输出到了哪 */
+  const controlWithHook = async (extraEnv, extraArgs = []) => {
     agent.proc.kill()
     await until(() => agent.proc.exitCode !== null, 5000)
-    agent = startAgent(dir, 'accept', 'pattern', extraEnv)
+    agent = startAgent(dir, 'accept', 'pattern', extraEnv, extraArgs)
     await until(() => agent.out.includes('已连接服务器'), 20000)
     await admin.goto(BASE + '/devices')
     // 回到默认的自动（不管前面的用例选过什么）
@@ -1031,6 +1035,88 @@ async function moveOnCanvas(page, fx, fy) {
   check('统计里报的每帧采集耗时算上了故意多睡的 90 ms（不算在编码里）', capNow.capture >= 85 && capNow.encode < 40,
     { capture: capNow.capture, encode: capNow.encode, title: capNow.title })
   await endHere()
+
+  // ---- 服务模式：管理员权限的窗口不收远程的键鼠（只在 E2E_AGENT_MODE=service-dev 时跑）----
+  // 工作进程以 SYSTEM 注入时 Windows 不再替我们挡管理员权限的窗口，被控端自己按普通模式的规矩挡（Input/InputTargetFilter）。
+  // --test-elevated right：主显示器（测试画面的第一块，1280×720）的右半边当作一个管理员权限的窗口，键盘落在鼠标最后在的那一半上。
+  // 右半边上的按下、滚轮、按键、文字、特殊键都不到对方电脑，移动和松开照样到；左半边和以前一样；不能操作的提醒只有一次
+  if (SERVICE_DEV) {
+    let notices = 0
+    const countNotices = (ws) => {
+      if (!ws.url().endsWith('/controller')) return
+      ws.on('framereceived', ({ payload }) => {
+        // Status（0x07）+ Unsupported（3）+ 文字
+        if (Buffer.isBuffer(payload) && payload[0] === 0x07 && payload[1] === 3 && payload.subarray(2).toString('utf8').includes('管理员权限的窗口')) notices++
+      })
+    }
+    admin.on('websocket', countNotices)
+    const elevatedMark = await controlWithHook({}, ['--test-elevated', 'right'])
+    const elevatedStreaming = await until(async () => (await canvasSize(admin)) === '1280x720' && (await shownFps(admin)) >= 5, 20000)
+    const seamOn = /测试：主显示器的右半边当作管理员权限的窗口/.test(agent.out.slice(elevatedMark))
+    check('--test-elevated right：远程控制照常开始，工作进程装上了假的管理员窗口', !!elevatedStreaming && seamOn,
+      { size: await canvasSize(admin), seam: agent.out.slice(elevatedMark).match(/测试：[^\r\n]*/g) ?? [] })
+
+    // 左半边（平常的窗口）：和以前一样
+    const leftFrom = inputs(agent).length
+    await moveOnCanvas(admin, 0.25, 0.5)
+    await admin.mouse.down()
+    await admin.mouse.up()
+    await admin.mouse.wheel(0, 100)
+    await admin.keyboard.press('a')
+    await admin.locator('[data-testid=remote-type]').click()
+    await admin.locator('[data-testid=remote-text]').fill('左边的字')
+    await admin.locator('[data-testid=remote-text]').press('Enter')
+    const leftGot = await until(() => {
+      const list = inputs(agent).slice(leftFrom)
+      return list.some((e) => e.t === 'text' && e.text === '左边的字') ? list : null
+    }, 5000)
+    const left = leftGot ?? inputs(agent).slice(leftFrom)
+    check('左半边：点击、滚轮、按键、文字照样到对方电脑',
+      !!leftGot && left.some((e) => e.t === 'button' && e.button === 'Left' && e.down) && left.some((e) => e.t === 'button' && e.button === 'Left' && !e.down)
+        && left.some((e) => e.t === 'wheel' && e.dy === -120) && left.some((e) => e.t === 'key' && e.scan === 0x1e && e.down) && left.some((e) => e.t === 'key' && e.scan === 0x1e && !e.down),
+      left)
+    check('左半边上没有"不能操作"的提醒', notices === 0, { notices })
+
+    // 右半边（假的管理员窗口）：点击（按下）、滚轮、按键（按下）、文字、特殊键都挡掉，移动和松开照样发
+    const toast = admin.locator('.el-message', { hasText: '管理员权限的窗口' }).first().waitFor({ timeout: 8000 }).then(() => true, () => false)
+    const rightFrom = inputs(agent).length
+    await moveOnCanvas(admin, 0.75, 0.5)
+    await admin.mouse.down()
+    await admin.mouse.up()
+    await admin.mouse.wheel(0, 100)
+    await admin.keyboard.press('b')
+    await admin.locator('[data-testid=remote-text]').fill('右边的字')
+    await admin.locator('[data-testid=remote-text]').press('Enter')
+    await admin.locator('button', { hasText: '特殊键' }).click()
+    await admin.locator('.el-dropdown-menu__item', { hasText: 'Win 键' }).click()
+    // 再移回左半边：这一下移动到了，前面那些也都处理完了（被控端按顺序处理）
+    await moveOnCanvas(admin, 0.25, 0.75)
+    const rightDone = await until(() => inputs(agent).slice(rightFrom).some((e) => e.t === 'move' && e.x < 640 && e.y > 500), 5000)
+    const right = inputs(agent).slice(rightFrom)
+    const rightMove = right.find((e) => e.t === 'move' && e.x >= 640)
+    check('右半边（管理员权限的窗口）：鼠标移得过去，按下的鼠标键松开照样发',
+      !!rightDone && !!rightMove && Math.abs(rightMove.x - 959) <= 4 && right.some((e) => e.t === 'button' && e.button === 'Left' && !e.down)
+        && right.some((e) => e.t === 'key' && e.scan === 0x30 && !e.down),
+      right)
+    check('右半边：点击（按下）、滚轮、按键（按下）、文字、特殊键都没到对方电脑',
+      !!rightDone && !right.some((e) => (e.t === 'button' && e.down) || e.t === 'wheel' || (e.t === 'key' && e.down) || e.t === 'text' || (e.t === 'key' && e.scan === 0xe05b)),
+      right)
+    const toastShown = await toast
+    await sleep(500)
+    check('控制端看到一次"这是管理员权限的窗口"的提醒（挡了好几下也只说一次）', toastShown && notices === 1, { toastShown, notices })
+
+    // 回到左半边：又能点了
+    const backFrom = inputs(agent).length
+    await admin.mouse.down()
+    await admin.mouse.up()
+    const back = await until(() => {
+      const list = inputs(agent).slice(backFrom)
+      return list.some((e) => e.t === 'button' && e.button === 'Left' && !e.down) ? list : null
+    }, 5000)
+    check('回到左半边又能点了', !!back?.some((e) => e.t === 'button' && e.button === 'Left' && e.down), back ?? inputs(agent).slice(backFrom))
+    admin.off('websocket', countNotices)
+    await endHere()
+  }
 
   // ---- 对方拒绝 ----
   agent.proc.kill()

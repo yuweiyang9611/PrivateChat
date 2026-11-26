@@ -102,6 +102,9 @@ public sealed class TestPatternSource : IFrameSource
         new(1, new Rectangle(1280, 0, 1920, 1080), false),
     ];
 
+    /// <summary>主显示器（测试钩子用：<see cref="BusyPatternSource"/> 的那一块也在这里、一样大）。</summary>
+    public static Rectangle PrimaryBounds => Fake[0].Bounds;
+
     private byte[] _background = [];
     private (int Screen, int Width, int Height) _backgroundFor = (-1, 0, 0);
     private byte[] _buffer = [];

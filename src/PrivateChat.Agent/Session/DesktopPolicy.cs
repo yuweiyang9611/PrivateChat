@@ -56,6 +56,7 @@ public static class DesktopPolicy
 
     /// <summary>
     /// 认出现在是哪一种界面。锁屏标志优先于桌面的名字（Windows 11 锁屏时输入桌面有时还叫 Default）。
+    /// 问不到锁屏标志时哪个桌面都不敢认（Default 可能是锁屏幕布，Winlogon 可能是 LogonUI 的密码框）：一律 Unknown。
     /// desktopName：OpenInputDesktop 的名字（打不开时 null）；locked：WTS 会话标志（null = 问不到）；userLoggedOn：控制台会话里有没有人登录。
     /// </summary>
     public static DesktopKind Classify(string? desktopName, bool? locked, bool userLoggedOn)
@@ -66,8 +67,8 @@ public static class DesktopPolicy
         {
             null => DesktopKind.Unknown,
             _ when string.Equals(desktopName, DefaultDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.Normal,
-            _ when string.Equals(desktopName, WinlogonDesktop, StringComparison.OrdinalIgnoreCase) => DesktopKind.SecurePrompt,
-            _ when string.Equals(desktopName, ScreenSaverDesktop, StringComparison.OrdinalIgnoreCase) => DesktopKind.LockScreen,
+            _ when string.Equals(desktopName, WinlogonDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.SecurePrompt,
+            _ when string.Equals(desktopName, ScreenSaverDesktop, StringComparison.OrdinalIgnoreCase) => locked is null ? DesktopKind.Unknown : DesktopKind.LockScreen,
             _ => DesktopKind.Unknown,
         };
     }

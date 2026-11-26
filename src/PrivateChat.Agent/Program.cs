@@ -78,7 +78,7 @@ internal static class Program
                 SetProcessDpiAwarenessContext(-4);
                 return Service.AgentServiceHost.RunDev(new Service.AgentServiceHost.DevOptions(
                     Path.GetFullPath(Option("--data-dir") ?? "service-dev"), Option("--server") ?? "", Option("--name") ?? Environment.MachineName,
-                    Option("--consent") ?? "ignore", Option("--source") is "pattern" or "busy", Option("--dry-input")));
+                    Option("--consent") ?? "ignore", Option("--source") is "pattern" or "busy", Option("--dry-input"), Option("--test-elevated")));
             case ["--install" or "--uninstall" or "--configure", ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Service.Installer.Run(args);

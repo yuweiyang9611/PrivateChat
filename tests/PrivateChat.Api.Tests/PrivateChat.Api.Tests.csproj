@@ -28,6 +28,10 @@
     <Compile Include="..\..\src\PrivateChat.Agent\ReleaseSignature.cs" Link="Agent\ReleaseSignature.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\CommandLines.cs" Link="Agent\CommandLines.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopPolicy.cs" Link="Agent\DesktopPolicy.cs" />
+    <!-- 服务模式挡管理员权限窗口的规矩（Windows 那部分在 WindowsTargetProbe.cs、SendInputSink.cs，不编进来）、控制台换了会话就结束 -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputTargetFilter.cs" Link="Agent\InputTargetFilter.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputController.cs" Link="Agent\InputController.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsoleOwnership.cs" Link="Agent\ConsoleOwnership.cs" />
   </ItemGroup>
 
   <!-- 被控端程序是 net11.0-windows 的 WinForms 程序，这个测试项目引用不了它。

@@ -17,8 +17,10 @@ public class DesktopPolicyTests
     // Windows 11 锁屏时输入桌面有时还叫 Default：以锁屏标志为准
     [InlineData("Default", true, true, DesktopKind.LockScreen)]
     [InlineData("Winlogon", true, true, DesktopKind.LockScreen)]
-    // 问不到锁屏标志：Default 也不敢当成平常桌面
+    // 问不到锁屏标志：哪个桌面都不敢认（Default 可能是锁屏幕布，Winlogon 可能是锁屏的密码框）
     [InlineData("Default", null, true, DesktopKind.Unknown)]
+    [InlineData("Winlogon", null, true, DesktopKind.Unknown)]
+    [InlineData("Screen-saver", null, true, DesktopKind.Unknown)]
     [InlineData(null, false, true, DesktopKind.Unknown)]
     [InlineData("Disconnect", false, true, DesktopKind.Unknown)]
     [InlineData("Winlogon", false, false, DesktopKind.SignIn)]

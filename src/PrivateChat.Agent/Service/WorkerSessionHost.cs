@@ -11,12 +11,13 @@ namespace PrivateChat.Agent.Service;
 /// <summary>
 /// 服务模式下的一次远程（<see cref="ISessionHost"/>）：以 SYSTEM 在现在的控制台会话里起一个工作进程（<see cref="SessionWorker"/>），
 /// 管道连上后把会话交给它，转发剪贴板（经 ui，也就是界面进程），等它报结束。
+/// 剪贴板只在界面进程、工作进程都在现在的控制台会话里时转（切换用户后别把下一个人的剪贴板交给这次远程，见 ConsoleOwnership.OwnsClipboard）。
 /// 工作进程起不来、管道断了、进程没了，都算会话结束（原因写清楚，AgentService 会告诉服务器）。
 /// </summary>
 internal sealed class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
-    IAgentUi ui,
+    HelperBridgeUi ui,
     string logDir) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
@@ -27,6 +28,9 @@ internal sealed class WorkerSessionHost(
     private Task _run = Task.CompletedTask;
     private LaunchedProcess? _process;
     private PipePeer? _peer;
+    /// <summary>工作进程起在哪个 Windows 会话里（还没起时 None）。</summary>
+    private volatile uint _session = ConsoleSession.None;
+    private int _clipboardRefusedLogged;
 
     public Guid Id => request.SessionId;
 
@@ -47,6 +51,7 @@ internal sealed class WorkerSessionHost(
                 Finish("这台电脑的屏幕正在切换用户，起不来远程");
                 return;
             }
+            _session = session;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
@@ -89,13 +94,25 @@ internal sealed class WorkerSessionHost(
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
             case "readClipboard":
-                return new JsonObject { ["text"] = await ui.ReadClipboardAsync() };
+                return new JsonObject { ["text"] = OwnsConsole() ? await ui.ReadClipboardAsync(_session) : null };
             case "writeClipboard":
-                await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "");
+                if (OwnsConsole()) await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "", _session);
                 return [];
             default:
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
         }
+    }
+
+    /// <summary>界面进程、工作进程都在现在的控制台会话里（不在的话第一次记一笔）。</summary>
+    private bool OwnsConsole()
+    {
+        var session = _session;
+        var helper = ui.AttachedSession;
+        var console = ConsoleSession.ActiveId();
+        if (ConsoleOwnership.OwnsClipboard(helper, session, console)) return true;
+        if (Interlocked.Exchange(ref _clipboardRefusedLogged, 1) == 0)
+            AgentLog.Warn($"远程 {request.SessionId}：剪贴板不转了——工作进程在会话 {session}，控制台是 {console}，界面进程在 {helper}（这次远程里不再记）");
+        return false;
     }
 
     public async ValueTask DisposeAsync()
