@@ -38,6 +38,8 @@
     <!-- 服务模式的桌面状态（现在在哪种界面上、能不能看 / 操作、围栏）和假的输入桌面文件（真电脑上看的那个在 SystemDesktopProbe.cs，不编进来） -->
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopGate.cs" Link="Agent\DesktopGate.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
+    <!-- 每 50 ms 看一次的 desktop-watch（测试里换成假的探测、假的钟，直接调 Probe，不起线程） -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopWatch.cs" Link="Agent\DesktopWatch.cs" />
   </ItemGroup>
 
   <!-- 被控端程序是 net11.0-windows 的 WinForms 程序，这个测试项目引用不了它。

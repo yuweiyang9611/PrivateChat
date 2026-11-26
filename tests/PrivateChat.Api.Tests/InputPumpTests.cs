@@ -8,7 +8,7 @@ namespace PrivateChat.Api.Tests;
 /// <summary>
 /// 服务模式的键鼠线程（InputPump）：按收到的顺序发、代数对不上的丢掉；拿着桌面状态锁的人往里塞东西不会卡住；
 /// 队列满了、排着的文字太多了怎么办；全部松开在下一个输入之前；文字分段发（回车、Tab 单独一段）、中途不让发了或挡掉了就停；
-/// 没送进去的松开挂上桌面后再发；Complete 之后不收。
+/// 没送进去的松开挂上桌面后再发；Complete 之后不收；连着发了一阵就在锁外停一下（让等这把锁的 desktop-watch 进来）。
 /// </summary>
 public class InputPumpTests
 {
@@ -21,6 +21,9 @@ public class InputPumpTests
         public volatile Func<ControlFrame, InputApplied> Result = _ => InputApplied.Sent;
         public volatile string Desktop = "Default";
         public int Rechecks;
+        /// <summary>连着发了一阵、在锁外停一下的次数（这里只记数，不真停）；其中拿着 Gate 时停的（不该有）。</summary>
+        public int GaveWay;
+        public int GaveWayHoldingGate;
         public FakeDesktopAttacher? Attacher;
         public readonly InputPump Pump;
 
@@ -37,6 +40,11 @@ public class InputPumpTests
                 () => Interlocked.Increment(ref Rechecks), n => n == "Default")
             {
                 Now = now ?? (() => Environment.TickCount64),
+                GiveWay = () =>
+                {
+                    if (Monitor.IsEntered(Gate)) Interlocked.Increment(ref GaveWayHoldingGate);
+                    Interlocked.Increment(ref GaveWay);
+                },
             };
             Pump.Start();
         }
@@ -285,6 +293,43 @@ public class InputPumpTests
         Assert.Equal(3, chunks.Length);
         Assert.All(chunks, c => Assert.Equal(InputPump.TextChunk, c.Length));
         Assert.Equal(text[..(3 * InputPump.TextChunk)], string.Concat(chunks));
+    }
+
+    /// <summary>
+    /// 这把锁不排队，刚放开的线程马上又能拿到：长文字一段接一段发的时候，等着它的 desktop-watch 会一直拿不到。
+    /// 所以连着发了 25 ms 就在锁外停一下；歇过（队列空了、等过）就从头算，平常一个一个来的键鼠不停。
+    /// </summary>
+    [Fact]
+    public void A_long_run_of_chunks_gives_way_outside_the_lock_every_25_ms()
+    {
+        long now = 0;
+        using var h = new Harness(() => Interlocked.Read(ref now));
+        // 每发一段过 10 ms
+        h.Result = _ =>
+        {
+            Interlocked.Add(ref now, 10);
+            return InputApplied.Sent;
+        };
+        const int chunks = 64;
+        var text = string.Concat(Enumerable.Range(0, chunks * InputPump.TextChunk).Select(i => (char)('a' + i % 26)));
+        h.Post(new ControlFrame.Text(text));
+        Assert.True(Eventually(() => h.Applied().Length == chunks));
+        // 第 4 段之前第一次停（已经连着发了 30 ms），之后每 3 段一次；都在锁外
+        Assert.InRange(Volatile.Read(ref h.GaveWay), chunks / 3 - 1, chunks / 3 + 1);
+        Assert.Equal(0, Volatile.Read(ref h.GaveWayHoldingGate));
+        Assert.Equal(text, string.Concat(h.Applied().Cast<ControlFrame.Text>().Select(t => t.Value)));
+
+        // 歇过以后从头算：一个一个来的不停，哪怕离上一个已经很久了
+        var before = Volatile.Read(ref h.GaveWay);
+        for (var i = 0; i < 3; i++)
+        {
+            Thread.Sleep(100); // 等键鼠线程处理完、歇下来
+            Interlocked.Add(ref now, 1000);
+            h.Post(Down(0x1E));
+            var expected = chunks + i + 1;
+            Assert.True(Eventually(() => h.Applied().Length == expected));
+        }
+        Assert.Equal(before, Volatile.Read(ref h.GaveWay));
     }
 
     [Fact]

@@ -10,7 +10,10 @@ namespace PrivateChat.Agent.Session;
 /// - 截屏说被拒（桌面复制说是安全桌面）、系统却说是平常的桌面：算认不出来，先停下（和 0.8.13 一样）；采集线程再采成功了就恢复。
 /// - "控制台换了会话"那条规则也在这里（<see cref="ConsoleOwnership"/>，每秒看一次，连着两次不对就结束这次远程）。
 /// - 每种认不出来的原因只记一次日志；每种界面上待了多久记着，结束时写进日志。
-/// 这个线程没有窗口，不切桌面（SetThreadDesktop）。
+/// 这个线程没有窗口，不切桌面（SetThreadDesktop）。优先级调高一档（每次只忙几毫秒）：电脑很忙时别的线程不容易把它挤掉，
+/// gate 少因为太久没看（<see cref="DesktopGate.FreshMs"/>）误停（真电脑上够不够还没看过）。它卡住时 gate 自己会停，
+/// 这中间没发出去的键鼠 gate 当时就说（<see cref="DesktopGate.StaleDropped"/>），不等它；它再看到时照常接着用，不换段、不全部松开。
+/// "控制台换了会话"那条规则里的 WTSSessionInfoEx 问不到时，用的是单独问的连接状态（<see cref="SystemSnapshot"/>）：这一种查询出错只会暂停，不会结束远程。
 /// </summary>
 internal sealed class DesktopWatch
 {
@@ -57,10 +60,11 @@ internal sealed class DesktopWatch
         _locked = locked;
         _applied = applied;
         _consoleLost = consoleLost;
+        Now = gate.Clock;
     }
 
-    /// <summary>毫秒时钟（测试换成假的）。</summary>
-    internal Func<long> Now { get; init; } = () => Environment.TickCount64;
+    /// <summary>毫秒时钟：默认是 gate 的那个（看多久没看了的也是它），测试换成假的。</summary>
+    internal Func<long> Now { get; init; }
 
     /// <summary>写日志用的说明（界面变了、认不出来的原因）。在这个线程上触发。</summary>
     public event Action<string>? Note;
@@ -74,7 +78,12 @@ internal sealed class DesktopWatch
     {
         if (_thread is not null) throw new InvalidOperationException("desktop-watch 已经起来了");
         var thread = new Thread(Run) { IsBackground = true, Name = ThreadName };
-        if (OperatingSystem.IsWindows()) thread.SetApartmentState(ApartmentState.MTA);
+        if (OperatingSystem.IsWindows())
+        {
+            thread.SetApartmentState(ApartmentState.MTA);
+            // 每 50 ms 醒一次、只忙几毫秒：调高一档，电脑很忙时别的线程不容易把它挤掉（太久没看 gate 就先停了）
+            thread.Priority = ThreadPriority.AboveNormal;
+        }
         _thread = thread;
         thread.Start();
     }
@@ -154,7 +163,8 @@ internal sealed class DesktopWatch
         }
     }
 
-    private void Probe()
+    /// <summary>看一次（这个线程上调；测试直接调，不起线程）。</summary>
+    internal void Probe()
     {
         var now = Now();
         var failed = false;

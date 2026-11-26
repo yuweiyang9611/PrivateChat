@@ -4,7 +4,8 @@ using PrivateChat.Agent.Session;
 namespace PrivateChat.Agent.Platform;
 
 /// <summary>
-/// 真电脑上（服务模式的工作进程，真屏幕）看一眼现在的样子：输入桌面的名字、自己会话的锁屏标志和连接状态（一次 WTS 查询）、
+/// 真电脑上（服务模式的工作进程，真屏幕）看一眼现在的样子：输入桌面的名字、自己会话的锁屏标志和连接状态（一次 WTS 查询；
+/// 问不到时连接状态再单独问一次，只给"控制台换了会话"那条规则用，见 <see cref="SystemSnapshot"/>）、
 /// 控制台是不是自己的会话、有没有人登录（用户名记 1 秒）、平常桌面上前台的是不是 %SystemRoot%\System32\consent.exe。
 /// 只在 desktop-watch 线程上调（不切桌面、没有窗口）。
 /// </summary>
@@ -17,6 +18,8 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
     private long _userAt = long.MinValue;
     /// <summary>上次看的前台窗口、它的进程、是不是 consent.exe（窗口和进程都没变就不再问）。</summary>
     private (IntPtr Window, uint Pid, bool Consent) _foreground;
+    /// <summary>WTSSessionInfoEx 问不到时单独问连接状态（只给"控制台换了会话"那条规则用）。</summary>
+    private readonly Func<int> _connectState = () => ConsoleSession.ConnectState(ownSession);
 
     public DesktopSnapshot Snapshot()
     {
@@ -35,13 +38,10 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
             ConsoleSession.LockState.Unlocked => (bool?)false,
             _ => null,
         };
-        var connectActive = info.ConnectState switch { -1 => null, 0 => true, _ => (bool?)false };
         var consent = string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase) && ConsentInForeground();
-        return new DesktopSnapshot(name, locked, active == ownSession, connectActive, _user is not null, consent)
-        {
-            ActiveConsole = active,
-            ConnectState = info.ConnectState,
-        };
+        // WTSSessionInfoEx 问不到（ConnectState -1）：认不出来、先暂停；"控制台换了会话"那条规则改用单独问的连接状态（WTSConnectState），
+        // 不因为这一种查询出错就当成换了用户
+        return SystemSnapshot.Build(name, locked, info.ConnectState, _connectState, active, ownSession, _user is not null, consent);
     }
 
     /// <summary>

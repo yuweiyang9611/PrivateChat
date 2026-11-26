@@ -7,9 +7,11 @@ namespace PrivateChat.Api.Tests;
 
 /// <summary>
 /// 服务模式的桌面状态（DesktopGate）：变紧马上生效、变松要连着两次隔至少 100 ms；换到另一个能看的界面先停、再等两次；
-/// ViewerHello 只在看准了的界面上马上多给；隔了 1 秒以上算新的一段；换控制端重来；报给控制端没发出去下次再发；剪贴板只在平常桌面上；
-/// 老网页、不回 DesktopSeen 的网页在安全界面上一律看不了；围栏只认会回 DesktopSeen 的控制端说的，画面确认（FrameAck）不算；
-/// 收到时围栏还关着的输入，之后围栏开了也不发。
+/// ViewerHello 只在看准了的界面上马上多给；隔了 1 秒以上：安全界面上、有围栏时算新的一段，平常桌面上不算；换控制端重来；
+/// 报给控制端没发出去下次再发；剪贴板只在平常桌面上；老网页、不回 DesktopSeen 的网页在安全界面上一律看不了；
+/// 围栏只认会回 DesktopSeen 的控制端说的，画面确认（FrameAck）不算；收到时围栏还关着的输入，之后围栏开了也不发；
+/// 超过 500 ms 没看：看、操作、剪贴板都先停（说一次），再看一次就恢复；这中间没发出去的键鼠当时就说（松开要全部松开一次，移动不算）；
+/// 一直这样 5 秒算 desktop-watch 卡死了。
 /// </summary>
 public class DesktopGateTests
 {
@@ -30,8 +32,14 @@ public class DesktopGateTests
     private static (DesktopAccess, RemoteDesktopReason) UacAllowed(RemoteDesktopKind kind)
         => kind is RemoteDesktopKind.Normal or RemoteDesktopKind.SecurePrompt ? (new DesktopAccess(true, true), RemoteDesktopReason.None) : (DesktopAccess.None, RemoteDesktopReason.NotYet);
 
-    private static DesktopGate Gate(Func<RemoteDesktopKind, (DesktopAccess, RemoteDesktopReason)>? decide = null, RemoteSessionMode mode = RemoteSessionMode.Control)
-        => new(mode, decide ?? Today);
+    /// <summary>clock：不给时钟停在最近一次看的那一刻（一直算刚看过，测新鲜度的用例自己给）。</summary>
+    private static DesktopGate Gate(Func<RemoteDesktopKind, (DesktopAccess, RemoteDesktopReason)>? decide = null, RemoteSessionMode mode = RemoteSessionMode.Control,
+        Func<long>? clock = null)
+    {
+        DesktopGate? gate = null;
+        gate = new DesktopGate(mode, decide ?? Today, clock ?? (() => gate!.LastProbeAt ?? 0));
+        return gate;
+    }
 
     /// <summary>以后的规矩（UAC 只能看、不能操作）。</summary>
     private static (DesktopAccess, RemoteDesktopReason) UacSeeOnly(RemoteDesktopKind kind) => kind switch
@@ -42,9 +50,10 @@ public class DesktopGateTests
     };
 
     /// <summary>平常桌面上看准了（两次隔 100 ms）。viewer：控制端的 ViewerHello（默认是以后会回 DesktopSeen 的网页）。</summary>
-    private static DesktopGate Started(Func<RemoteDesktopKind, (DesktopAccess, RemoteDesktopReason)>? decide = null, long at = 0, RemoteViewerFeatures viewer = Acks)
+    private static DesktopGate Started(Func<RemoteDesktopKind, (DesktopAccess, RemoteDesktopReason)>? decide = null, long at = 0, RemoteViewerFeatures viewer = Acks,
+        Func<long>? clock = null)
     {
-        var gate = Gate(decide);
+        var gate = Gate(decide, clock: clock);
         if (viewer != RemoteViewerFeatures.None) gate.SetViewer(viewer);
         Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, at));
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, at + 100));
@@ -161,17 +170,77 @@ public class DesktopGateTests
     }
 
     [Fact]
-    public void A_gap_over_one_second_starts_a_new_epoch_and_restarts_widening()
+    public void A_gap_over_one_second_on_the_normal_desktop_without_a_fence_keeps_the_epoch()
     {
+        // 和 0.8.13 一样：平常桌面上停顿一下（电脑忙、线程卡了一下）不丢排着的键鼠、不全部松开
         var gate = Started();
-        var epoch = gate.Epoch;
+        gate.Report(_ => true, _ => true);
+        var (generation, epoch) = (gate.Generation, gate.Epoch);
         var item = Item(gate);
-        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 1100)); // 隔 1 秒整：不算
-        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 2101));
-        Assert.Equal((epoch + 1) & 0xFFFF, gate.Epoch);
-        Assert.False(gate.CanApply(item, "Default"));
+        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 1100)); // 隔 1 秒整
+        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 2101)); // 隔 1 秒以上
+        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 9000));
+        Assert.Equal((generation, epoch), (gate.Generation, gate.Epoch));
+        Assert.Equal(new DesktopAccess(true, true), gate.Access);
+        Assert.True(gate.CanApply(item, "Default"));
+        Assert.True(gate.CanUseClipboard(generation));
+        Assert.False(gate.ReportPending);
 
+        // 只说了 FollowsDesktop、老网页也一样（它们在平常桌面上从来没有围栏）
+        foreach (var viewer in new[] { RemoteViewerFeatures.FollowsDesktop, RemoteViewerFeatures.None })
+        {
+            gate = Started(UacAllowed, viewer: viewer);
+            epoch = gate.Epoch;
+            Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 5000));
+            Assert.Equal(epoch, gate.Epoch);
+        }
+    }
+
+    [Fact]
+    public void A_gap_over_one_second_on_a_secure_screen_or_with_a_fence_starts_a_new_epoch()
+    {
+        // 安全界面上（暂停着的也算）：之前看到的画面不算数了，之前收到的输入不发
+        var gate = Started();
+        Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150));
+        var item = Item(gate);
+        var epoch = gate.Epoch;
+        Assert.False(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 1150));
+        Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 2151));
+        Assert.Equal((epoch + 1) & 0xFFFF, gate.Epoch);
+        Assert.False(gate.CanApply(item, "Winlogon"));
+
+        // 能看的安全界面上
+        gate = Started(UacAllowed);
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
+        Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250));
+        gate.OnSeen(gate.Epoch);
+        item = Item(gate);
+        Assert.True(gate.CanApply(item, "Winlogon"));
+        Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 1300));
+        Assert.False(gate.CanApply(item, "Winlogon"));
+        Assert.False(gate.FenceOpen); // 新的一段：控制端要再说一次画出来了
+
+        // 回到平常桌面的第一段（有围栏）：控制端还没说画出来，接着围；说了以后围栏这一段还在，下一次停顿也换段（之后就没有围栏了）
+        gate.Observe(Default, RemoteDesktopKind.Normal, 1350);
+        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 1450));
+        Assert.True(gate.FenceArmed);
+        epoch = gate.Epoch;
+        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 2500));
+        Assert.Equal((epoch + 1) & 0xFFFF, gate.Epoch);
+        Assert.True(gate.FenceArmed);
+        gate.OnSeen(gate.Epoch);
+        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 3600));
+        Assert.False(gate.FenceArmed);
+        epoch = gate.Epoch;
+        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 4700));
+        Assert.Equal(epoch, gate.Epoch);
+    }
+
+    [Fact]
+    public void A_gap_over_one_second_restarts_widening()
+    {
         // 等着变松时隔了 1 秒以上：从头看
+        var gate = Started();
         Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 2150));
         Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 2200));
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 3500)); // 新的一段（还是暂停的那种），不是变松
@@ -185,11 +254,206 @@ public class DesktopGateTests
     public void The_epoch_wraps_at_16_bits()
     {
         var gate = Started();
-        var now = 200L;
-        while (gate.Epoch != 0xFFFF) Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, now += 1001));
-        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, now + 1001));
+        while (gate.Epoch != 0xFFFF) Assert.True(gate.BumpEpoch());
+        Assert.True(gate.BumpEpoch());
         Assert.Equal(0, gate.Epoch);
         Assert.Equal(0, RemoteFrames.ParseDesktop(RemoteFrames.Desktop(gate.Frame()))!.Epoch);
+    }
+
+    /// <summary>超过 500 ms 没看：能不能看、操作、用剪贴板都先停（这一回只说一次），不换段、不报；再看一次就恢复。</summary>
+    [Fact]
+    public void Reads_fail_closed_when_the_last_look_is_over_500_ms_old()
+    {
+        var now = 0L;
+        var stale = new List<long>();
+        var dropped = new List<bool>();
+        var gate = Started(clock: () => now);
+        gate.Stale += stale.Add;
+        gate.StaleDropped += dropped.Add;
+        gate.Report(_ => true, _ => true);
+        var item = Item(gate);
+        var (generation, epoch) = (gate.Generation, gate.Epoch);
+
+        now = 100 + DesktopGate.FreshMs; // 最近一次是 100 看的
+        Assert.True(gate.CanSee());
+        Assert.True(gate.CanApply(item, "Default"));
+        Assert.True(gate.CanUseClipboard(generation));
+        Assert.Empty(stale);
+        Assert.Empty(dropped);
+
+        now++;
+        Assert.False(gate.CanSee());
+        Assert.False(gate.CanApply(item, "Default"));
+        Assert.False(gate.CanUseClipboard(generation));
+        Assert.False(gate.CanApply(item, "Default"));
+        // 这一回不管问几次只说一次；没发出去的键鼠（这里是按下）每个都说，不是松开
+        Assert.Equal([DesktopGate.FreshMs + 1L], stale);
+        Assert.Equal([false, false], dropped);
+        // 状态本身没变：不换段、不报给控制端（只是现在不敢用）
+        Assert.Equal((generation, epoch, RemoteDesktopKind.Normal), (gate.Generation, gate.Epoch, gate.Kind));
+        Assert.Equal(new DesktopAccess(true, true), gate.Access);
+        Assert.False(gate.ReportPending);
+
+        // 再看一次（隔了不到 1 秒，什么都没变）：马上恢复，之前收到的照样能发
+        Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, now));
+        Assert.True(gate.CanSee());
+        Assert.True(gate.CanApply(item, "Default"));
+        Assert.True(gate.CanUseClipboard(generation));
+        Assert.Single(stale);
+        Assert.Equal(2, dropped.Count);
+
+        // 下一回又太久没看：再说一次。只问了能不能看、用剪贴板：没有没发出去的键鼠
+        now += DesktopGate.FreshMs + 1;
+        Assert.False(gate.CanSee());
+        Assert.False(gate.CanUseClipboard(generation));
+        Assert.Equal(2, stale.Count);
+        gate.Observe(Default, RemoteDesktopKind.Normal, now);
+        Assert.Equal(2, dropped.Count);
+    }
+
+    /// <summary>
+    /// 只因为太久没看没发出去的键鼠当时就说：松开（键、鼠标键）说"要全部松开"，按下、滚轮、文字、特殊键只说没送到，移动不说；
+    /// 本来就不发的（代数对不上）不算。
+    /// </summary>
+    [Fact]
+    public void Only_a_release_held_back_by_staleness_asks_for_a_release_all()
+    {
+        var now = 0L;
+        var stale = 0;
+        var dropped = new List<bool>();
+        var gate = Started(clock: () => now);
+        gate.Stale += _ => stale++;
+        gate.StaleDropped += dropped.Add;
+        var old = Item(gate, new ControlFrame.Key(0x1E, false));
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
+        gate.Observe(Default, RemoteDesktopKind.Normal, 200);
+        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 300));
+        now = 300 + DesktopGate.FreshMs + 1;
+        // 代数早就对不上的：本来就不发，不算"因为太久没看没发的"，也不说（哪怕它是松开）
+        Assert.False(gate.CanApply(old, "Default"));
+        Assert.Empty(dropped);
+        Assert.Equal(0, stale);
+
+        // 移动：不说（下一个移动会盖掉它）——拖着的时候不会因为它松开鼠标键
+        Assert.False(gate.CanApply(Item(gate, new ControlFrame.MouseMove(0.5f, 0.5f)), "Default"));
+        Assert.Equal(1, stale);
+        Assert.Empty(dropped);
+        // 按下、滚轮、文字、特殊键：没送到，对方电脑上没留下什么，不用全部松开
+        foreach (var frame in new ControlFrame[]
+                 {
+                     new ControlFrame.Key(0x1E, true), new ControlFrame.MouseButton(RemoteMouseButton.Left, true), new ControlFrame.Wheel(0, 1),
+                     new ControlFrame.Text("字"), new ControlFrame.SpecialKey(RemoteSpecialKey.TaskManager),
+                 })
+            Assert.False(gate.CanApply(Item(gate, frame), "Default"));
+        Assert.Equal([false, false, false, false, false], dropped);
+        // 松开：那个键在对方电脑上还按着，要全部松开一次
+        dropped.Clear();
+        Assert.False(gate.CanApply(Item(gate, new ControlFrame.Key(0x1E, false)), "Default"));
+        Assert.False(gate.CanApply(Item(gate, new ControlFrame.MouseButton(RemoteMouseButton.Left, false)), "Default"));
+        Assert.Equal([true, true], dropped);
+
+        // 看过了：照常发，不再说
+        dropped.Clear();
+        gate.Observe(Default, RemoteDesktopKind.Normal, now);
+        Assert.True(gate.CanApply(Item(gate, new ControlFrame.Key(0x1E, false)), "Default"));
+        Assert.Empty(dropped);
+
+        // 说的时候外面出错，不影响问它的线程
+        gate.StaleDropped += _ => throw new InvalidOperationException("外面出错了");
+        now += DesktopGate.FreshMs + 1;
+        Assert.False(gate.CanApply(Item(gate), "Default"));
+    }
+
+    /// <summary>
+    /// desktop-watch 卡死了：问它的连着 5 秒看到的都是太久没看（一直没告诉，或者每次告诉的都是 500 ms 以前看的）。
+    /// 从第一次问到太久没看起算；按时告诉了一次、问到一次最近看过的就从头算。
+    /// </summary>
+    [Fact]
+    public void The_watch_counts_as_stuck_after_five_seconds_of_stale_answers()
+    {
+        var now = 0L;
+        var gate = Gate(clock: () => now);
+        Assert.False(gate.WatchStuck()); // 还没看过：不算
+        gate.Observe(Default, RemoteDesktopKind.Normal, 0);
+        Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 100));
+        var (generation, epoch) = (gate.Generation, gate.Epoch);
+
+        // 电脑睡了一觉刚醒（钟跳了一大截）：第一次问只是开始算
+        now = 100 + 3_600_000;
+        Assert.False(gate.WatchStuck());
+        now += DesktopGate.StuckMs - 1;
+        Assert.False(gate.WatchStuck());
+        // 这时它看了一次（按时告诉的）：从头算
+        gate.Observe(Default, RemoteDesktopKind.Normal, now);
+        Assert.False(gate.WatchStuck());
+
+        // 一直没告诉：每 33 ms 问一次，满 5 秒才算
+        var since = now + DesktopGate.FreshMs + 1;
+        for (now = since; now - since < DesktopGate.StuckMs; now += 33) Assert.False(gate.WatchStuck());
+        Assert.True(gate.WatchStuck());
+        Assert.True(gate.WatchStuck());
+        // 只是问：状态没变（结束这次远程是外面的事）
+        Assert.Equal((generation, epoch), (gate.Generation, gate.Epoch));
+
+        // 每次告诉的都已经是 600 ms 以前看的（看得慢、等锁等了很久）：一直用不上，照样算卡死；按时告诉一次就不算了
+        gate.Observe(Default, RemoteDesktopKind.Normal, now - 600);
+        Assert.True(gate.WatchStuck());
+        gate.Observe(Default, RemoteDesktopKind.Normal, now);
+        Assert.False(gate.WatchStuck());
+        since = now;
+        for (; now - since < DesktopGate.StuckMs + DesktopGate.FreshMs + 700; now += 33)
+        {
+            if (now > since && (now - since) % 660 == 0) gate.Observe(Default, RemoteDesktopKind.Normal, now - 600);
+            var stuck = gate.WatchStuck();
+            if (now - since < DesktopGate.StuckMs) Assert.False(stuck);
+        }
+        Assert.True(gate.WatchStuck());
+
+        // 采集线程自己停了很久没问（这中间它卡过又好了）：按时告诉过，不算
+        gate.Observe(Default, RemoteDesktopKind.Normal, now);
+        now += DesktopGate.FreshMs + 1;
+        Assert.False(gate.WatchStuck()); // 开始算
+        gate.Observe(Default, RemoteDesktopKind.Normal, now + 100); // 好了
+        now += DesktopGate.StuckMs + 1000; // 采集线程这么久没问，desktop-watch 又卡住了
+        Assert.False(gate.WatchStuck());
+
+        // 暂停着时（本来就看不了）也问得出来
+        gate = Started(clock: () => now);
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
+        Assert.False(gate.Access.See);
+        now = 150 + DesktopGate.FreshMs + 1;
+        Assert.False(gate.WatchStuck());
+        now += DesktopGate.StuckMs;
+        Assert.True(gate.WatchStuck());
+    }
+
+    /// <summary>平常的节奏（每 50 ms 看一次，加上看、等锁、电脑忙时被耽误的；偶尔慢到 450 ms）：从来不会因为太久没看停下，也不换段。</summary>
+    [Fact]
+    public void Normal_probe_timing_never_reads_as_stale()
+    {
+        var now = 0L;
+        var stale = 0;
+        var dropped = 0;
+        var gate = Started(clock: () => now);
+        gate.Stale += _ => stale++;
+        gate.StaleDropped += _ => dropped++;
+        var item = Item(gate);
+        var random = new Random(7);
+        var look = 100L;
+        for (var i = 0; i < 2000; i++)
+        {
+            var next = look + DesktopWatch.IntervalMs + (i % 200 == 0 ? 400 : random.Next(0, 40));
+            for (var k = 0; k < 3; k++)
+            {
+                now = random.NextInt64(look, next + 1);
+                Assert.True(gate.CanSee() && gate.CanApply(item, "Default") && gate.CanUseClipboard(item.Generation));
+                Assert.False(gate.WatchStuck());
+            }
+            now = look = next;
+            Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, next));
+        }
+        Assert.Equal(0, stale);
+        Assert.Equal(0, dropped);
     }
 
     [Fact]
@@ -379,11 +643,12 @@ public class DesktopGateTests
         Assert.True(gate.Access.Operate);
         Assert.False(gate.CanUseClipboard(gate.Generation));
 
-        var view = new DesktopGate(RemoteSessionMode.View, kind => (new DesktopAccess(true, false), RemoteDesktopReason.None));
+        var view = Gate(kind => (new DesktopAccess(true, false), RemoteDesktopReason.None), RemoteSessionMode.View);
         view.Observe(Default, RemoteDesktopKind.Normal, 0);
         view.Observe(Default, RemoteDesktopKind.Normal, 100);
         Assert.False(view.CanUseClipboard(view.Generation));
         Assert.False(view.CanApply(Item(view), "Default"));
+        Assert.True(view.CanSee());
     }
 
     [Fact]

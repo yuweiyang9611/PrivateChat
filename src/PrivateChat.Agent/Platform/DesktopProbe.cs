@@ -12,6 +12,24 @@ public interface IDesktopProbe
     DesktopSnapshot Snapshot();
 }
 
+/// <summary>
+/// 真电脑上看到的几样拼成一份 <see cref="DesktopSnapshot"/>（SystemDesktopProbe 用；假的输入桌面文件也走这里，测试钩子和真电脑是一个规矩）。
+/// infoState：WTSSessionInfoEx 里自己会话的连接状态（问不到是 -1，这时锁屏标志也问不到）。认界面只看它：问不到就认不出来（先暂停）。
+/// "控制台换了会话"那条规则（<see cref="ConsoleOwnership"/>）另外要一个连接状态：WTSSessionInfoEx 问不到时单独再问一次
+/// （connectState，WTSConnectState）。不然这一种查询出错，就会被当成"换了用户"结束这次远程。两样都问不到（-1）还是按那条规则算断开了，
+/// 连着两次照样结束（那条规则是第 1 小步加的，0.8.13 没有）。
+/// </summary>
+public static class SystemSnapshot
+{
+    public static DesktopSnapshot Build(string? name, bool? locked, int infoState, Func<int> connectState,
+        uint activeConsole, uint ownSession, bool loggedOn, bool consentForeground)
+        => new(name, locked, activeConsole == ownSession, infoState switch { < 0 => null, 0 => true, _ => false }, loggedOn, consentForeground)
+        {
+            ActiveConsole = activeConsole,
+            ConnectState = infoState >= 0 ? infoState : connectState(),
+        };
+}
+
 /// <summary>一直是平常的桌面：测试画面、没给假的输入桌面文件时用（和以前一样，测试画面不查锁屏）。</summary>
 public sealed class ConstantProbe(uint ownSession) : IDesktopProbe
 {
@@ -26,6 +44,7 @@ public sealed class ConstantProbe(uint ownSession) : IDesktopProbe
 /// 没写的按平常的桌面算（name Default、locked false、console / active / loggedOn true、consent false）；写成 null 的就是"问不到"
 /// （name null = 打不开输入桌面，locked null = 问不到锁屏标志，active null = 问不到连接状态）。
 /// console false 时控制台换成了别的会话；active false 时自己的会话断开了（loggedOn 也是 false 时算 Connected，没人登录的登录界面）。
+/// info false（不写是 true）：WTSSessionInfoEx 问不到，锁屏标志、连接状态都按问不到算；active 还是单独问到的连接状态（"控制台换了会话"那条规则用）。
 /// 读不到、写到一半读到坏的：还用上一次读到的（一开始是平常的桌面）。
 /// </summary>
 public sealed class FileDesktopProbe(string path, uint ownSession) : IDesktopProbe
@@ -58,12 +77,12 @@ public sealed class FileDesktopProbe(string path, uint ownSession) : IDesktopPro
         var console = Flag(o, "console") ?? false;
         var active = Flag(o, "active", whenMissing: true);
         var loggedOn = Flag(o, "loggedOn") ?? false;
+        var info = Flag(o, "info") ?? false;
         var name = o.TryGetPropertyValue("name", out var n) ? n?.GetValue<string>() : DesktopPolicy.DefaultDesktop;
-        return new DesktopSnapshot(name, Flag(o, "locked", whenMissing: false), console, active, loggedOn, Flag(o, "consent", whenMissing: false) ?? false)
-        {
-            ActiveConsole = console ? ownSession : ownSession + 1,
-            ConnectState = active switch { true => Active, null => -1, false => loggedOn ? Disconnected : Connected },
-        };
+        var locked = Flag(o, "locked", whenMissing: false);
+        var state = active switch { true => Active, null => -1, false => loggedOn ? Disconnected : Connected };
+        return SystemSnapshot.Build(name, info ? locked : null, info ? state : -1, () => state,
+            console ? ownSession : ownSession + 1, ownSession, loggedOn, Flag(o, "consent", whenMissing: false) ?? false);
     }
 
     /// <summary>没写这一项：whenMissing（不给时当 true：console、active、loggedOn）；写成 null：null。</summary>

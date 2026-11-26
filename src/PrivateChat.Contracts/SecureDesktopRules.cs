@@ -64,7 +64,7 @@ public static class SecureDesktopRules
     }
 
     /// <summary>
-    /// 看不了的时候为什么（能看时是 None）。先看界面本身（登录界面、认不出来），再看是不是只有这个版本挡着（NotYet），
+    /// 看不了的时候为什么（能看时是 None）。先看界面本身（登录界面、认不出来），再看版本上限（不够就是 NotYet，不管本机、服务器怎么设），
     /// 再看这种远程本来就到不了的（锁屏不给点同意的那种；只看模式点同意的不给 UAC），然后本机上限、服务器设置，最后是有没有勾选。
     /// </summary>
     public static RemoteDesktopReason Reason(RemoteDesktopKind kind, RemoteSessionMode mode, RemoteConsentType consent,

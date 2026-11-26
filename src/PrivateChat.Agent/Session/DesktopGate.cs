@@ -24,7 +24,8 @@ public enum GateControl
 /// 只在它的锁里改、读（SessionRunner 的桌面状态锁；键鼠线程注入时也拿这把锁）。desktop-watch 线程每 50 ms 告诉它看到的（<see cref="Observe"/>），
 /// 采集线程、键鼠线程、收数据的线程只读它；它们自己发现不对时只能让它更紧（请 desktop-watch 马上再看一次）。
 /// - 变紧（能看 / 能操作变成不能，或者换到一种给得更少的界面）马上生效；变松要连着两次、隔至少 100 ms 看到同样的才生效
-///   （锁屏的那一下，输入桌面先换、锁屏标志后到，中间那一刻会被认成 UAC）。两次之间隔了 1 秒以上（睡眠、线程卡住）也算新的一段。
+///   （锁屏的那一下，输入桌面先换、锁屏标志后到，中间那一刻会被认成 UAC）。两次之间隔了 1 秒以上（睡眠、线程卡住）：等着变松的从头看；
+///   安全界面上、有围栏时也算新的一段，平常桌面上、没有围栏时不算（和 0.8.13 一样，排着的键鼠不丢、不全部松开）。
 ///   换到另一个界面（种类或桌面名变了）时，原来那里能看 / 能操作的马上停（新的一段，先什么都不给），新界面上能给的也要这样看准了才给。
 ///   控制端换了（ViewerHello）能给的多了，也要现在这个界面已经看准了；只看了一次的等 desktop-watch 再看。
 /// - 每次生效都是新的一段：代数（Generation）、段号（Epoch，u16）都加一；之前收到、还排着的输入都作废。
@@ -33,14 +34,29 @@ public enum GateControl
 /// - 没说过 AcksDesktop 的控制端在平常桌面以外一律看不了（围栏要它来开，它不会开）：老网页（没说过 ViewerHello）和 0.8.12 一样只收到"安全桌面"的状态；
 ///   只说了 FollowsDesktop 的还收到 Desktop 帧，知道在哪种界面上、为什么停了。
 /// - <see cref="Report"/>：跟着走的控制端先收到 Desktop 帧；然后能看了 / 看不了时发一条 Status（Ok / SecureDesktop，和以前一样）。都发出去了才算报过。
+/// - 太久没看（desktop-watch 超过 <see cref="FreshMs"/> 没告诉它看到的：线程卡住、电脑刚睡醒）：<see cref="CanSee"/>、<see cref="CanApply"/>、
+///   <see cref="CanUseClipboard"/> 都按认不出来算（先停），不换段、不报给控制端；desktop-watch 再看一次就恢复。这中间没发出去的键鼠当时就说
+///   （<see cref="StaleDropped"/>）：松开没送到的要马上全部松开一次，别的告诉控制端没送到；移动不算。
+///   一直这样超过 <see cref="StuckMs"/>（<see cref="WatchStuck"/>）：desktop-watch 卡死了，结束这次远程。
 /// 普通（按用户运行）模式不用它，还是 NormalDesktopGuard。
 /// </summary>
 public sealed class DesktopGate
 {
     /// <summary>变松要连着两次看到、隔至少这么久（以后按虚拟机里量到的锁屏标志延迟定）。</summary>
     public const int WidenAfterMs = 100;
-    /// <summary>两次看之间隔了这么久以上：算新的一段（之前看到的画面不算数了）。</summary>
+    /// <summary>两次看之间隔了这么久以上：等着变松的从头看；安全界面上、有围栏时算新的一段（之前看到的画面不算数了，见 <see cref="GapBump"/>）。</summary>
     public const int GapMs = 1000;
+    /// <summary>
+    /// 这么久没看（desktop-watch 没告诉它）就不敢用了：能不能看、操作、用剪贴板都按认不出来算，等它再看一次。
+    /// 它每 50 ms 看一次（优先级调高了一档），平常离这个数很远。键鼠线程连着发长文字时它要等锁，电脑又很忙的话会慢到一两百毫秒
+    /// （键鼠线程不让的话模拟里量到过三四百毫秒，所以它连着发一阵会让一下，见 InputPump.GiveWayAfterMs）。真电脑上会不会误停还没看过。
+    /// </summary>
+    public const int FreshMs = 500;
+    /// <summary>
+    /// 一直太久没看到这么久（问它的连着这么久看到的都是超过 <see cref="FreshMs"/> 没看）：desktop-watch 卡死了，
+    /// 结束这次远程（<see cref="WatchStuck"/>）。
+    /// </summary>
+    public const int StuckMs = 5000;
     /// <summary>看不了时 Status 里的说明（和以前一样）。</summary>
     public const string PausedText = "对方电脑在锁屏或系统安全提示界面";
 
@@ -62,13 +78,35 @@ public sealed class DesktopGate
     private bool _reportPending;
     /// <summary>给这个控制端报过的 Status 是能看（true）还是看不了（false）；还没报过是 null。</summary>
     private bool? _statusSee;
+    /// <summary>这一回太久没看已经说过了（<see cref="Stale"/>）；下一次 Observe 清掉。</summary>
+    private bool _staleNoted;
+    /// <summary>从什么时候起问到的都是太久没看（<see cref="WatchStuck"/>）；问到一次最近看过的、desktop-watch 按时告诉了一次就清掉。</summary>
+    private long? _staleSince;
 
     /// <param name="decide">这种界面上这次远程能不能看 / 操作、看不了的原因（<see cref="DesktopPolicy.Decide"/>、<see cref="DesktopPolicy.Reason"/>）。</param>
-    public DesktopGate(RemoteSessionMode mode, Func<RemoteDesktopKind, (DesktopAccess Access, RemoteDesktopReason Reason)> decide)
+    /// <param name="clock">毫秒时钟（测试换成假的）。desktop-watch 也用它：Observe 给的时间要和它是同一个钟。</param>
+    public DesktopGate(RemoteSessionMode mode, Func<RemoteDesktopKind, (DesktopAccess Access, RemoteDesktopReason Reason)> decide, Func<long>? clock = null)
     {
         _mode = mode;
         _decide = decide;
+        Clock = clock ?? (() => Environment.TickCount64);
     }
+
+    /// <summary>毫秒时钟：看多久没看了。</summary>
+    public Func<long> Clock { get; }
+
+    /// <summary>
+    /// 太久没看了（超过 <see cref="FreshMs"/>）：每一回（到下一次 Observe 为止）第一次发现时触发，参数是隔了多少毫秒。
+    /// 拿着锁、在问它的那个线程上触发（采集、键鼠、剪贴板）。
+    /// </summary>
+    public event Action<long>? Stale;
+
+    /// <summary>
+    /// 一个键鼠只因为太久没看没发出去（<see cref="CanApply"/>；移动不算，下一个移动会盖掉它）。参数：是不是松开（键、鼠标键）。
+    /// 松开没送到：那个键在对方电脑上还按着，要马上全部松开一次，不等 desktop-watch 再看（它要是一直卡着，就一直按着了）。
+    /// 别的（按下、滚轮、文字、特殊键）在对方电脑上没留下什么，告诉控制端没送到就行。拿着锁、在键鼠线程上触发。
+    /// </summary>
+    public event Action<bool>? StaleDropped;
 
     /// <summary>换一次控制端加一。</summary>
     public int PeerGeneration { get; private set; }
@@ -94,15 +132,20 @@ public sealed class DesktopGate
     public bool Known => _known;
     /// <summary>有变化还没报给控制端。</summary>
     public bool ReportPending => _known && _reportPending;
+    /// <summary>desktop-watch 最近一次看是什么时候（毫秒，<see cref="Clock"/> 上的时间）；还没看过是 null。</summary>
+    public long? LastProbeAt => _lastProbeAt;
 
     /// <summary>
     /// desktop-watch 看到的：snapshot（名字用它的）、认出来的界面、什么时候看的（毫秒）。返回 true = 生效了（新的一段：要全部松开、告诉采集线程、报给控制端）。
     /// </summary>
     public bool Observe(DesktopSnapshot snapshot, RemoteDesktopKind kind, long nowMs)
     {
-        // 隔了 1 秒以上（睡眠、线程卡住）：之前的画面、排着的输入都不算数了，等着变松的也从头看
+        // 隔了 1 秒以上（睡眠、线程卡住）：等着变松的从头看；安全界面上、有围栏时之前的画面、排着的输入也不算数了（GapBump）
         var gap = _lastProbeAt is { } last && nowMs - last > GapMs;
         _lastProbeAt = nowMs;
+        _staleNoted = false;
+        // 这一次是按时告诉的（看、等锁加起来没超过 FreshMs）：desktop-watch 没卡死，"一直太久没看"从头算
+        if (Clock() - nowMs <= FreshMs) _staleSince = null;
         if (gap) _candidate = null;
         var (access, reason) = Resolve(kind);
         var name = snapshot.Name;
@@ -115,11 +158,11 @@ public sealed class DesktopGate
             if (access == Access && reason == _reason)
             {
                 _candidate = null;
-                return gap && BumpEpoch();
+                return gap && GapBump();
             }
             // 同一个界面上能给的变了（ViewerHello 时还没看准、先没给的）：变紧马上；变松要这个界面看准了
             _candidate = null;
-            if (Gains(access) && !_screenConfirmed) return gap && BumpEpoch();
+            if (Gains(access) && !_screenConfirmed) return gap && GapBump();
             Apply(kind, name, access, reason);
             return true;
         }
@@ -143,7 +186,7 @@ public sealed class DesktopGate
         if (_candidate is not { } c || c.Kind != kind || !SameName(c.Name, name) || c.Access != access || c.Reason != reason)
         {
             _candidate = (kind, name, access, reason, nowMs);
-            return gap && BumpEpoch();
+            return gap && GapBump();
         }
         if (nowMs - c.Since < WidenAfterMs) return false;
         _candidate = null;
@@ -154,6 +197,12 @@ public sealed class DesktopGate
 
     /// <summary>比现在多给了（多了能看或能操作）。</summary>
     private bool Gains(DesktopAccess access) => (access.See && !Access.See) || (access.Operate && !Access.Operate);
+
+    /// <summary>
+    /// 隔了 1 秒以上、看到的没变：安全界面上（认不出来、暂停着的界面也算）、有围栏时算新的一段——控制端看到的画面可能早就不是这样了，
+    /// 之前收到的输入不发。平常桌面上、没有围栏时不算（和 0.8.13 一样：排着的键鼠不丢，也不全部松开）。返回 true = 生效了。
+    /// </summary>
+    private bool GapBump() => (Kind != RemoteDesktopKind.Normal || FenceArmed) && BumpEpoch();
 
     /// <summary>以后用的：同一种界面上换了一个提示（前台窗口变了）、换了显示器，也算新的一段。返回 true = 生效了。</summary>
     public bool BumpEpoch()
@@ -235,15 +284,76 @@ public sealed class DesktopGate
 
     /// <summary>
     /// 键鼠线程拿着锁问：这个输入现在还能不能发。attachedName：键鼠线程挂着的桌面（平常桌面上不看，那里一直是 Default）。
+    /// 太久没看时不发；本来能发、只因为这个没发的（移动除外）当时就说（<see cref="StaleDropped"/>）。
     /// </summary>
     public bool CanApply(InputItem item, string? attachedName)
-        => _known && _mode == RemoteSessionMode.Control && Access.Operate
-            && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen
-            && (Kind == RemoteDesktopKind.Normal || SameName(attachedName, Name));
+    {
+        if (!(_known && _mode == RemoteSessionMode.Control && Access.Operate
+                && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen
+                && (Kind == RemoteDesktopKind.Normal || SameName(attachedName, Name))))
+            return false;
+        if (Fresh()) return true;
+        // 只因为太久没看才没发的。移动不用管；松开没送到的话那个键在对方电脑上还按着，按下、滚轮、文字、特殊键没留下什么
+        if (item.Frame is not ControlFrame.MouseMove)
+        {
+            try
+            {
+                StaleDropped?.Invoke(item.Frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false });
+            }
+            catch (Exception)
+            {
+                // 同 Stale：外面出错也不能让键鼠线程出错
+            }
+        }
+        return false;
+    }
 
-    /// <summary>剪贴板只在平常的桌面上、控制模式、现在能操作（刚从安全界面回来、还没看准的那一下不算）、代数没变时读写。</summary>
+    /// <summary>剪贴板只在平常的桌面上、控制模式、现在能操作（刚从安全界面回来、还没看准的那一下不算）、代数没变、最近看过时读写。</summary>
     public bool CanUseClipboard(int generation)
-        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && generation == Generation;
+        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && generation == Generation && Fresh();
+
+    /// <summary>采集线程拿着锁问：现在能不能看（太久没看时不能：这一帧不编不发）。</summary>
+    public bool CanSee() => Access.See && Fresh();
+
+    /// <summary>
+    /// 采集线程每一轮拿着锁问：desktop-watch 是不是卡死了——连着 <see cref="StuckMs"/> 问到的都是太久没看（它一直没告诉，
+    /// 或者每次告诉的都已经是 <see cref="FreshMs"/> 以前看的）。从第一次问到太久没看起算：电脑睡了一觉刚醒，第一次问只是开始算。
+    /// 这时画面、键鼠一直停着，控制端那边也没有"已暂停"，不会自己好：结束这次远程、告诉它原因（和键鼠线程卡住一样）。
+    /// 现在能不能看都问（暂停着时它卡死了，回到桌面也恢复不了）。
+    /// </summary>
+    public bool WatchStuck()
+    {
+        if (_lastProbeAt is not { } last) return false;
+        var now = Clock();
+        if (now - last <= FreshMs)
+        {
+            _staleSince = null;
+            return false;
+        }
+        _staleSince ??= now;
+        return now - _staleSince >= StuckMs;
+    }
+
+    /// <summary>desktop-watch 最近 <see cref="FreshMs"/> 里看过（拿着锁调）。太久没看的这一回第一次发现时触发 <see cref="Stale"/>。</summary>
+    private bool Fresh()
+    {
+        if (_lastProbeAt is not { } last) return false;
+        var age = Clock() - last;
+        if (age <= FreshMs) return true;
+        if (!_staleNoted)
+        {
+            _staleNoted = true;
+            try
+            {
+                Stale?.Invoke(age);
+            }
+            catch (Exception)
+            {
+                // 写日志出错也不能让问它的线程出错
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// 有变化就报给控制端（拿着锁调；send 只往发送队列里放，不等）：跟着走的先发 Desktop 帧；能看 / 看不了变了（或者这个控制端还没收到过）再发 Status。

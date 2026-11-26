@@ -19,9 +19,9 @@
 // 设成 dxgi 时还断言用上了桌面复制——锁着屏的电脑上跑不了这一段）。
 // E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑（--service-dev），另外多一段：主显示器的右半边装成管理员权限的窗口
 // （--test-elevated right），那上面的点击、按键、文字、特殊键不到对方电脑，移动和松开照样到，提醒只有一次；
-// 再发一段 20 KB 的长文字（服务模式在单独的键鼠线程上分段发），到对方电脑上要完整、顺序不乱；
+// 再发一段 20 KB 的长文字（服务模式在单独的键鼠线程上分段发），到对方电脑上要完整、顺序不乱，这中间 desktop-watch 不会被当成太久没看；
 // 再用假的输入桌面（--test-desktop 文件）装成 UAC、锁屏、认不出来、换了用户：马上暂停并说明原因，暂停时绕过页面发的键鼠也到不了，
-// 回到桌面接着用；装成老网页（不说 ViewerHello）时和以前一样只看到"已暂停"。
+// 回到桌面接着用；WTSSessionInfoEx 问不到时只暂停、不当成换了用户；装成老网页（不说 ViewerHello）时和以前一样只看到"已暂停"。
 // 前提：compose 栈已启动，装有 Edge；用法：cd web && node e2e/remote.cjs [--agent-tls13] [--realtime] [--encoder hardware]
 // 对着另一套 compose 栈跑：E2E_BASE（网页地址）、E2E_COMPOSE（docker compose 命令，带 -p / -f）
 const fs = require('fs')
@@ -1140,6 +1140,7 @@ async function moveOnCanvas(page, fx, fy) {
     let longText = ''
     for (let i = 0; Buffer.byteLength(longText) < 20 * 1024; i++) longText += `${i}号字😀`
     const longFrom = inputs(agent).length
+    const longMark = agent.out.length
     await admin.locator('[data-testid=remote-text]').fill(longText)
     await admin.locator('[data-testid=remote-text]').press('Enter')
     const longGot = await until(() => texts(inputs(agent).slice(longFrom)).includes(longText), 15000)
@@ -1148,12 +1149,15 @@ async function moveOnCanvas(page, fx, fy) {
     check('20 KB 的长文字完整、按顺序到对方电脑（一段一段发，每段最多 32 个字，表情符号不拆开）',
       !!longGot && longChunks.length > 1 && longSplit.length === 0,
       { chars: longText.length, chunks: longChunks.length, badChunks: longSplit.slice(0, 3), got: texts(inputs(agent).slice(longFrom)).map((s) => s.length) })
+    // 一段接一段发的时候 desktop-watch 要等键鼠线程放开锁：不该慢到被当成太久没看（那样画面、键鼠会停一下，剩下的字也不发了）
+    const longStale = agent.out.slice(longMark).match(/[^\r\n]*(?:没看输入桌面|没按时看输入桌面)[^\r\n]*/g) ?? []
+    check('发长文字时 desktop-watch 没有慢到被当成太久没看', longStale.length === 0, longStale.slice(0, 3))
     admin.off('websocket', countNotices)
     await endHere()
   }
 
   // ---- 服务模式：输入桌面换了（UAC、锁屏、认不出来）马上暂停、说清楚为什么；回到平常的桌面接着用（只在 E2E_AGENT_MODE=service-dev 时跑）----
-  // --test-desktop 文件：工作进程每次都读这个文件当作输入桌面（{name, locked, console, active, loggedOn, consent}，见 Platform/DesktopProbe.cs）。
+  // --test-desktop 文件：工作进程每次都读这个文件当作输入桌面（{name, locked, console, active, loggedOn, consent, info}，见 Platform/DesktopProbe.cs）。
   // 这一步还不跟过去：平常桌面以外一律暂停，原因是"还不支持"（NotYet）；问不到锁屏标志的是认不出来（Unknown）。
   // 暂停时控制端发的键鼠（这里绕过页面直接往连接上发）一样都到不了对方电脑；按着的键回到桌面后才松开（全部松开只在平常的桌面上发）。
   // 没说过 ViewerHello 的老网页看到的和 0.8.12 一样（遮罩没有原因，也收不到 Desktop 帧）。控制台换了会话（切换用户）：远程结束，控制端看到原因
@@ -1271,6 +1275,21 @@ async function moveOnCanvas(page, fx, fy) {
       { ms: unknown.ms, cover: unknown.got ?? await coverNow(admin), causes, desk: deskLines(unknownMark) })
     setDesktop()
     check('认得出来以后接着出画面', !!(await waitResumed(admin)))
+
+    // WTSSessionInfoEx 问不到（info:false：锁屏标志、连接状态都问不到；单独问的连接状态还是 Active）：认不出来、暂停，
+    // 但不当成换了用户——过了好几次每秒一次的检查也不结束；问得到了接着用
+    const infoMark = agent.out.length
+    setDesktop({ info: false })
+    const infoCover = await waitCover(admin, (c) => c.kind === 'Unknown')
+    await sleep(3000)
+    const infoCauses = agent.out.slice(infoMark).match(/桌面：认不出来，先暂停（问不到会话的锁屏标志和连接状态（WTSSessionInfoEx）[^\r\n]*/g) ?? []
+    const infoEnded = await admin.locator('[data-testid=remote-ended]').isVisible().catch(() => false)
+    check('WTSSessionInfoEx 问不到：认不出来、暂停（原因 Unknown），3 秒里没有当成"换了用户"结束；被控端日志里说了为什么（只说一次）',
+      !!infoCover.got && infoCover.got.reason === 'Unknown' && !infoEnded && (await coverNow(admin))?.kind === 'Unknown'
+        && !agent.out.slice(infoMark).includes('切换了用户或被远程桌面接管') && infoCauses.length === 1,
+      { ms: infoCover.ms, cover: infoCover.got ?? await coverNow(admin), ended: infoEnded, causes: infoCauses, desk: deskLines(infoMark) })
+    setDesktop()
+    check('WTSSessionInfoEx 问得到了以后接着出画面', !!(await waitResumed(admin)))
     await endHere()
 
     // 装成没更新的老网页：不说 ViewerHello。看到的和 0.8.12 一样：遮罩没有原因（默认的提示），也收不到 Desktop 帧

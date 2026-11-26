@@ -53,7 +53,8 @@ public enum RemoteDesktopKind : byte { Normal = 0, SecurePrompt = 1, LockScreen 
 
 /// <summary>
 /// 画面或操作为什么停了（Desktop 帧）。网页按这个给对方的提示；不认识的值用默认的提示。
-/// NotYet：这个版本还不支持（只有版本这一条挡着）；LocalOff：那台电脑本机没打开；ServerOff：电脑的主人在网页上关了；
+/// NotYet：这个版本还不支持（先看版本上限：版本不够时就是它，不管本机、服务器怎么设；本机开着、老服务器不给级别时也是它）；
+/// LocalOff：那台电脑本机没打开；ServerOff：电脑的主人在网页上关了；
 /// NeedsUacConsent：电脑前的人同意时没勾"也允许处理管理员确认"；UnattendedUacOff：那台电脑只在电脑前的人同意并勾选时才允许 UAC；
 /// LockNeedsPin：锁屏只给 PIN、免同意名单；LocalUser：电脑前有人在用；SignIn：没人登录；Unknown：认不出来；CannotFollow：跟不过去（切桌面失败）。
 /// </summary>

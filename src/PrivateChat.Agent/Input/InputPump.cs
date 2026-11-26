@@ -39,6 +39,8 @@ public enum InputApplied
 /// - <see cref="RequestReleaseAll"/>：设个标志、叫醒线程，下一个输入之前先全部松开。不看控制模式、控制端在不在、会话是不是在收尾
 ///   （和以前的全部松开一样），但只在允许的桌面上发（allowDesktop，现在只有 Default）；没送进去的松开还记着，之后挂上允许的桌面时再发。
 /// - 排得深过 32 个时，连着的移动只留最后一个；别的都按收到的顺序来。
+/// - 连着发了 <see cref="GiveWayAfterMs"/>（长文字一段接一段、排着的一个接一个，锁外几乎不停）就在锁外停 1 ms：这把锁不排队，
+///   刚放开的线程马上又能拿到，等着它的 desktop-watch 会一直拿不到（一次要等一百毫秒上下），gate 就可能因为太久没看误停。
 /// - <see cref="Complete"/>：等线程退出（最多给的时间，SendInput 卡住了就不等了），之后 Post 的都丢掉。
 /// </summary>
 public sealed class InputPump
@@ -52,6 +54,8 @@ public sealed class InputPump
     public const int StuckMs = 2000;
     /// <summary>全部松开没发出去（不在允许的桌面上、SendInput 没全收下）：隔这么久再试。</summary>
     public const int RetryMs = 200;
+    /// <summary>连着发了这么久就在锁外停一下，让等这把锁的（desktop-watch）进来。</summary>
+    public const int GiveWayAfterMs = 25;
 
     private static readonly ControlFrame ReleaseFrame = new ControlFrame.ReleaseAll();
 
@@ -92,9 +96,14 @@ public sealed class InputPump
     private bool _releaseOwed;
     private long _retryAt;
     private bool _releaseDeferred;
+    /// <summary>从什么时候起连着在发（-1 = 刚歇过）。只有这个线程碰。</summary>
+    private long _busySince = -1;
 
     /// <summary>毫秒时钟（测试换成假的）。</summary>
     internal Func<long> Now { get; init; } = () => Environment.TickCount64;
+
+    /// <summary>连着发了一阵，在锁外停一下（测试换成记数的）。</summary>
+    internal Action GiveWay { get; init; } = static () => Thread.Sleep(1);
 
     /// <summary>队列满了、或者排着的文字太多了，丢掉了一段文字（又收下一个输入之前只说一次）。在调 Post 的线程上触发。</summary>
     public event Action? Overflowed;
@@ -247,6 +256,7 @@ public sealed class InputPump
                     Guarded(attacher, null);
                     continue;
                 }
+                _busySince = -1;
                 _wake.WaitOne(_releaseOwed ? (int)Math.Clamp(_retryAt - Now(), 1, RetryMs) : Timeout.Infinite);
             }
         }
@@ -334,6 +344,14 @@ public sealed class InputPump
     /// <summary>拿着锁看一眼还能不能发，能就发。返回 true = 发出去了，系统也全收下了（不让发、挡掉了、没送进去都是 false）。</summary>
     private bool Apply(InputItem item, ControlFrame frame, IDesktopAttacher attacher)
     {
+        // 连着发了一阵：先在锁外停一下，让等这把锁的 desktop-watch 进来看一眼
+        var now = Now();
+        if (_busySince < 0) _busySince = now;
+        else if (now - _busySince >= GiveWayAfterMs)
+        {
+            GiveWay();
+            _busySince = Now();
+        }
         InputApplied result;
         lock (_gateLock)
         {

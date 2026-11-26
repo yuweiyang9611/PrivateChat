@@ -78,7 +78,9 @@ public static class DesktopPolicy
     {
         if (Classify(s) != RemoteDesktopKind.Unknown) return null;
         if (!s.OwnSessionIsConsole) return "控制台不是工作进程所在的会话";
-        if (s.ConnectActive is null) return "问不到会话的连接状态";
+        // 单独问到了连接状态（ConnectState）：是 WTSSessionInfoEx 这一种查询出的错（见 SystemSnapshot）
+        if (s.ConnectActive is null)
+            return s.ConnectState >= 0 ? $"问不到会话的锁屏标志和连接状态（WTSSessionInfoEx），单独问到的连接状态是 {s.ConnectState}" : "问不到会话的连接状态";
         if (s.ConnectActive == false) return "会话不是 Active（断开了）";
         if (s.Name is null) return "打不开输入桌面";
         if (s.Locked is null) return $"问不到锁屏标志（输入桌面 {s.Name}）";

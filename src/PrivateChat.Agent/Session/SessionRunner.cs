@@ -141,6 +141,14 @@ public sealed class SessionRunner : ISessionHost
     private long _inputFailedLogAt = -InputFailedLogMs;
     private int _inputFailures;
     private int _inputFailureReported;
+    /// <summary>服务模式："desktop-watch 太久没看了"最多这么久记一次日志；遥测里每次远程只记一笔（都只在 _desktop 锁里碰）。</summary>
+    private const int GateStaleLogMs = 10_000;
+    private long _gateStaleLogAt = -GateStaleLogMs;
+    private int _gateStaleTimes;
+    private bool _gateStaleReported;
+    /// <summary>服务模式："对方电脑忙，刚才的操作没送到"最多这么久提醒一次（desktop-watch 太久没看时没发出去的键鼠）。</summary>
+    private const int StaleNoticeMs = 10_000;
+    private long _staleNoticeAt = -StaleNoticeMs;
     private readonly CancellationTokenSource _cts = new();
     private readonly TaskCompletionSource<string> _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly NetworkEstimator _net = new(MinKbps, VideoSettings.Auto.MaxKbps, StartKbps);
@@ -259,6 +267,8 @@ public sealed class SessionRunner : ISessionHost
             service.Filter.Blocked += OnElevatedBlocked;
             _gate = new DesktopGate(request.Mode, kind => (DesktopPolicy.Decide(kind, request.Mode, request.Consent, service.Grant),
                 DesktopPolicy.Reason(kind, request.Mode, request.Consent, service.Grant)));
+            _gate.Stale += OnGateStale;
+            _gate.StaleDropped += OnStaleDropped;
         }
     }
 
@@ -476,6 +486,7 @@ public sealed class SessionRunner : ISessionHost
             {
                 service.Filter.ResetNotice();
                 Interlocked.Exchange(ref _elevatedNoticeAt, -ElevatedNoticeMs);
+                Interlocked.Exchange(ref _staleNoticeAt, -StaleNoticeMs);
             }
         }
         _peer = connected;
@@ -786,6 +797,57 @@ public sealed class SessionRunner : ISessionHost
         AgentLog.Warn($"键鼠没送进系统（SendInput 没全收下，这次远程第 {count} 次），现在的输入桌面：{desktop ?? "打不开（安全桌面）"}{(locked ? "，锁着屏" : "")}");
         if (desktop == InputDesktop.Default && !locked && Interlocked.Exchange(ref _inputFailureReported, 1) == 0)
             _telemetry?.OnError("平常的桌面上键鼠没送进系统（SendInput 没全收下）");
+    }
+
+    /// <summary>
+    /// 服务模式：desktop-watch 太久没看了（<see cref="DesktopGate.Stale"/>，拿着 _desktop 锁、在问 gate 的线程上触发；每一回只触发一次）。
+    /// 这时画面、键鼠、剪贴板都先停（按认不出来算），等它再看一次就恢复。日志最多 10 秒一条；遥测里每次远程记一笔
+    /// （平常不该有：哪台电脑上有，服务器上看得到）。
+    /// </summary>
+    private void OnGateStale(long ageMs)
+    {
+        _gateStaleTimes++;
+        if (!_gateStaleReported)
+        {
+            _gateStaleReported = true;
+            _telemetry?.OnError($"{DesktopWatch.ThreadName} 太久没看输入桌面（{ageMs} ms，超过 {DesktopGate.FreshMs} ms），画面、键鼠先停了一下");
+        }
+        var now = _clock.ElapsedMilliseconds;
+        if (now - _gateStaleLogAt < GateStaleLogMs) return;
+        _gateStaleLogAt = now;
+        AgentLog.Warn($"{DesktopWatch.ThreadName} 已经 {ageMs} ms 没看输入桌面了（超过 {DesktopGate.FreshMs} ms，这次远程第 {_gateStaleTimes} 次）：" +
+            "先当认不出来，画面、键鼠、剪贴板都停，等它再看一次");
+    }
+
+    /// <summary>
+    /// 服务模式：一个键鼠只因为 desktop-watch 太久没看没发出去（<see cref="DesktopGate.StaleDropped"/>，在键鼠线程上、拿着 _desktop 锁调的；移动不算）。
+    /// 松开没送到：那个键在对方电脑上还按着，马上请键鼠线程全部松开一次（只在允许的桌面上发），不等 desktop-watch 再看。
+    /// 都告诉控制端一声（新旧网页都把 Unsupported 显示成一条提示），最多 10 秒一次：不然它点了没反应、字没打完，也不知道为什么。
+    /// </summary>
+    private void OnStaleDropped(bool release)
+    {
+        if (release) _pump?.RequestReleaseAll();
+        var now = _clock.ElapsedMilliseconds;
+        var last = Interlocked.Read(ref _staleNoticeAt);
+        if (now - last < StaleNoticeMs || Interlocked.CompareExchange(ref _staleNoticeAt, now, last) != last) return;
+        Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "对方电脑忙，刚才的操作没送到，请再试一次"));
+    }
+
+    /// <summary>
+    /// 服务模式：desktop-watch 卡死了（<see cref="DesktopGate.WatchStuck"/>，采集线程发现的，只调一次）。画面、键鼠一直停着，
+    /// 控制端那边也没有"已暂停"，不会自己好：告诉控制端原因，结束这次远程（和键鼠线程卡住一样；重新连接会起一个新的）。
+    /// </summary>
+    private void DesktopWatchStuck()
+    {
+        const string reason = "对方电脑卡住了，这次远程结束了，请重新连接";
+        AgentLog.Warn($"{DesktopWatch.ThreadName} 一直没按时看输入桌面（{DesktopGate.StuckMs / 1000} 秒），卡死了，结束远程");
+        _telemetry?.OnError($"{DesktopWatch.ThreadName} 一直没按时看输入桌面 {DesktopGate.StuckMs / 1000} 秒，结束远程");
+        // 在采集线程上发现的：不在这里等
+        _ = Task.Run(async () =>
+        {
+            if (Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason))) await Task.Delay(300); // 让这条状态先发出去
+            Finish(reason);
+        });
     }
 
     private void HandleInput(ControlFrame frame, int generation)
@@ -1342,6 +1404,8 @@ public sealed class SessionRunner : ISessionHost
         var sourceSecureWarned = false;
         // 服务模式：这一帧开始采之前是第几段（采完还是这一段、还能看，才编、才发）
         var captureEpoch = -1;
+        // 服务模式：desktop-watch 卡死了，已经说过要结束这次远程了
+        var watchStuck = false;
 
         // 建编码器：这次远程里硬件出过错就直接用软件的；否则按探测验证过的挑（同一张显卡上的优先），挑不上是软件的（note 说为什么）
         IVideoEncoder CreateEncoder(int width, int height, VideoSettings settings, ScreenInfo screen)
@@ -1429,7 +1493,7 @@ public sealed class SessionRunner : ISessionHost
                 return false;
             }
             _sourceDenied = false;
-            lock (_desktop) return gate.Access.See && gate.Epoch == captureEpoch;
+            lock (_desktop) return gate.CanSee() && gate.Epoch == captureEpoch;
         }
 
         // 硬件编码器出错（驱动出错、超时）：记下原因，这个编码器本进程里不再选，这次远程之后只用软件编码器；不结束远程，下一帧是关键帧。
@@ -1509,10 +1573,18 @@ public sealed class SessionRunner : ISessionHost
                 var peer = _desktop.PeerGeneration;
                 if (_gate is { } gate)
                 {
-                    // 服务模式：能不能看由 desktop-watch 定（DesktopGate），这里只读。暂停着时等"能看了"那条状态先发出去再出画面
+                    // 服务模式：能不能看由 desktop-watch 定（DesktopGate），这里只读（它太久没看时也不能看）。暂停着时等"能看了"那条状态先发出去再出画面
                     // （控制端收到它会清掉画布，画面先到的话会被清掉）
-                    bool see, reporting;
-                    lock (_desktop) (see, reporting, captureEpoch) = (gate.Access.See, gate.ReportPending, gate.Epoch);
+                    bool see, allowed, reporting, stuck;
+                    lock (_desktop) (see, allowed, reporting, captureEpoch, stuck) = (gate.CanSee(), gate.Access.See, gate.ReportPending, gate.Epoch, gate.WatchStuck());
+                    if (stuck && !watchStuck)
+                    {
+                        watchStuck = true;
+                        DesktopWatchStuck();
+                    }
+                    // 本来能看，只是 desktop-watch 太久没看：这一轮不采不发（画面停在上一帧），也不当成暂停——控制端那边没盖上"已暂停"，
+                    // 快速线路保活的那一帧（可能是黑的，见 lastFrameOverwritten）发出去它会看到；它再看一次就接着采，不用从关键帧重来
+                    if (allowed && !see) continue;
                     var s = !see || (secure && reporting);
                     // 系统说是平常的桌面、桌面复制还说被拒（被拒时先暂停，见 FrameStillShown）：它得再采一次才知道现在能不能用了
                     // （每秒一次；采到的不要，恢复后从整幅比较重新开始）
