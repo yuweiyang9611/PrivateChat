@@ -23,7 +23,11 @@ namespace PrivateChat.Agent.Session;
 /// Probe：desktop-watch 线程怎么看这台电脑现在的样子（真屏幕是 SystemDesktopProbe，测试画面一直是平常的桌面，测试钩子按文件来）；
 /// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；这一步一律只有平常的桌面）。
 /// </summary>
-public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant);
+public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant)
+{
+    /// <summary>真服务的工作进程用去特权令牌；这里记完整令牌探测通过的显示器（开发模式为 null）。</summary>
+    internal IReadOnlySet<string>? FullTokenValidatedOutputs { get; init; }
+}
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -1406,6 +1410,23 @@ public sealed class SessionRunner : ISessionHost
         var captureEpoch = -1;
         // 服务模式：desktop-watch 卡死了，已经说过要结束这次远程了
         var watchStuck = false;
+        var fullTokenOutputs = _service?.FullTokenValidatedOutputs;
+        var workerDdaFailed = false;
+        var workerEncoderFailed = false;
+
+        void NoteWorkerDdaFailure(ScreenInfo screen)
+        {
+            if (workerDdaFailed || fullTokenOutputs is null || screen.DeviceName is not { } name || !fullTokenOutputs.Contains(name)) return;
+            workerDdaFailed = true;
+            _telemetry?.OnError("去特权后桌面复制不能用");
+        }
+
+        void NoteWorkerEncoderFailure()
+        {
+            if (workerEncoderFailed) return;
+            workerEncoderFailed = true;
+            _telemetry?.OnError("去特权后硬件编码不能用");
+        }
 
         // 建编码器：这次远程里硬件出过错就直接用软件的；否则按探测验证过的挑（同一张显卡上的优先），挑不上是软件的（note 说为什么）
         IVideoEncoder CreateEncoder(int width, int height, VideoSettings settings, ScreenInfo screen)
@@ -1424,7 +1445,12 @@ public sealed class SessionRunner : ISessionHost
                     // 探测验证过的硬件编码器这次起不来才是要查的问题（没有验证过的、用环境变量指定了软件编码器的都不算；
                     // 和 VideoEncoders 认环境变量的写法一样，software / sw 都算）
                     var forcedSoftware = EncoderChoice.ParseSwitch(Environment.GetEnvironmentVariable(VideoEncoders.SwitchVariable)) == EncoderSwitch.Software;
-                    if (!created.IsHardware && validated.Count > 0 && !forcedSoftware) _telemetry?.OnError($"硬件编码器没用上：{note}");
+                    if (!created.IsHardware && validated.Count > 0 && !forcedSoftware)
+                    {
+                        _telemetry?.OnError($"硬件编码器没用上：{note}");
+                        if (fullTokenOutputs is not null && validated.Any(v => v.QualityMode || v.PerFrameQp))
+                            NoteWorkerEncoderFailure();
+                    }
                 }
             }
             return created;
@@ -1476,6 +1502,7 @@ public sealed class SessionRunner : ISessionHost
                 sourceSecureWarned = true;
                 AgentLog.Warn($"系统没在锁屏，截屏（{source!.Name}）却一直说在安全桌面、被拒：控制端那边一直显示锁屏");
                 _telemetry?.OnError("系统没在锁屏，桌面复制却一直被拒");
+                if (lastTarget is { } target) NoteWorkerDdaFailure(target.Screen);
             }
         }
 
@@ -1505,6 +1532,8 @@ public sealed class SessionRunner : ISessionHost
             if (ex is EncoderFailedException) AgentLog.Warn($"硬件编码器 {failed.Name} 出错，这次远程改用软件编码器：{reason}");
             else AgentLog.Error($"硬件编码器 {failed.Name} 出了意外的错，这次远程改用软件编码器", ex);
             _telemetry?.OnError($"硬件编码器 {failed.Name} 出错，改用软件编码器：{reason}");
+            if (fullTokenOutputs is not null && _validatedEncoders().Any(v => EncoderChoice.BaseName(v.Name) == EncoderChoice.BaseName(failed.Name)))
+                NoteWorkerEncoderFailure();
             VideoEncoders.MarkFailed(failed.Name, reason);
             softwareOnly = true;
             DisposeInBackground(failed, $"出错的硬件编码器 {failed.Name}");
@@ -1595,6 +1624,8 @@ public sealed class SessionRunner : ISessionHost
                         // 按最近一次采的那样再采（被拒的那一帧也算：第一帧就被拒时还没有要了的帧）；来源的缓冲区换成了这一次的
                         lastFrameOverwritten = true;
                         source.Capture(retry.Screen, retry.Width, retry.Height);
+                        if (fullTokenOutputs is not null && source.Name.StartsWith(DdaFallbackPrefix, StringComparison.Ordinal))
+                            NoteWorkerDdaFailure(retry.Screen);
                         if (!source.SecureDesktop)
                         {
                             _sourceDenied = false;
@@ -1736,6 +1767,8 @@ public sealed class SessionRunner : ISessionHost
                 if (captureDelayMs > 0) Thread.Sleep(captureDelayMs);
                 var captureTicks = Stopwatch.GetTimestamp() - captureStart;
                 lastTarget = (screen, width, height);
+                if (fullTokenOutputs is not null && source.Name.StartsWith(DdaFallbackPrefix, StringComparison.Ordinal))
+                    NoteWorkerDdaFailure(screen);
                 if (_gate is { } shown && !FrameStillShown(shown, realScreen && source.SecureDesktop))
                 {
                     // 这一帧不要：它的变化区域没比过，下一帧整幅重新比较；它盖掉了 lastFrame 的内容（见 lastFrameOverwritten）

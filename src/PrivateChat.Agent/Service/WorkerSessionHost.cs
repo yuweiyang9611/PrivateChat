@@ -57,6 +57,7 @@ internal sealed class WorkerSessionHost(
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
+                restricted: true,
                 environment: new Dictionary<string, string?> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") });
             AgentLog.Info($"远程 {Id}：工作进程 {process.Id}（会话 {session}）");
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);

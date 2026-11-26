@@ -55,7 +55,8 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// 客户端：连 name（最多等 timeoutMs）；expectedServerPid 不为 null 时服务端必须是这个进程。
-    /// level：服务端能拿我们的身份做什么（Identification 只能看；Impersonation 能以我们的身份调系统函数，比如 SendSAS 要的）。
+    /// level：服务端能拿我们的身份做什么（Identification 只查身份；Impersonation 可以用我们的身份操作）。
+    /// 工作进程用 Identification；SendSAS 由会话 0 的服务用自己的身份调用。
     /// </summary>
     public static async Task<PipeChannel> ConnectAsync(string name, int? expectedServerPid, TokenImpersonationLevel level, int timeoutMs, CancellationToken ct)
     {

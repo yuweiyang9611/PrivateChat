@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 using PrivateChat.Agent.Audio;
 using PrivateChat.Agent.Input;
 using PrivateChat.Agent.Platform;
@@ -46,13 +47,19 @@ internal static class SessionWorker
         if (console) Console.OutputEncoding = System.Text.Encoding.UTF8;
         AgentLog.Init(logDir, console, fileName: $"worker-{Environment.ProcessId}.log");
         AgentLog.Info($"工作进程启动（进程 {Environment.ProcessId}，会话 {ConsoleSession.CurrentProcessSession()}）");
+        bool systemWorker;
+        using (var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
+        {
+            systemWorker = identity.IsSystem;
+            LogPrivilegeCount(identity.AccessToken);
+        }
         using var stop = new CancellationTokenSource();
         WatchService(servicePid, stop);
         SessionRunner? runner = null;
         var gate = new SemaphoreSlim(1, 1);
         try
         {
-            using var channel = PipeChannel.ConnectAsync(pipe, servicePid, TokenImpersonationLevel.Impersonation, 20_000, stop.Token).GetAwaiter().GetResult();
+            using var channel = PipeChannel.ConnectAsync(pipe, servicePid, TokenImpersonationLevel.Identification, 20_000, stop.Token).GetAwaiter().GetResult();
             PipePeer? peer = null;
             peer = new PipePeer(channel, async (cmd, message) =>
             {
@@ -65,7 +72,7 @@ internal static class SessionWorker
                         try
                         {
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
-                            runner = Create(start, new WorkerUi(peer!));
+                            runner = Create(start, new WorkerUi(peer!), systemWorker);
                             runner.Start();
                         }
                         finally
@@ -119,7 +126,29 @@ internal static class SessionWorker
         }
     }
 
-    private static SessionRunner Create(WorkerStart start, IAgentUi ui)
+    private static void LogPrivilegeCount(SafeAccessTokenHandle token)
+    {
+        Native.GetTokenInformation(token, Native.TokenPrivileges, IntPtr.Zero, 0, out var size);
+        if (size >= sizeof(int))
+        {
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (Native.GetTokenInformation(token, Native.TokenPrivileges, buffer, size, out _))
+                {
+                    AgentLog.Info($"工作进程令牌有 {Marshal.ReadInt32(buffer)} 项特权");
+                    return;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        AgentLog.Warn($"查不到工作进程令牌的特权数（{Marshal.GetLastWin32Error()}）");
+    }
+
+    private static SessionRunner Create(WorkerStart start, IAgentUi ui, bool systemWorker)
     {
         var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
@@ -142,7 +171,10 @@ internal static class SessionWorker
         IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : start.BusyPattern ? new BusyPatternSource() : new TestPatternSource();
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
-            new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None));
+            new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None)
+            {
+                FullTokenValidatedOutputs = systemWorker ? outputs : null,
+            });
     }
 
     /// <summary>
@@ -218,7 +250,9 @@ internal static class SessionWorker
     private static class Native
     {
         public const uint SYNCHRONIZE = 0x00100000;
+        public const int TokenPrivileges = 3;
 
+        [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass, IntPtr info, int length, out int returned);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
         [DllImport("kernel32.dll")] public static extern int WaitForSingleObject(IntPtr handle, int milliseconds);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
