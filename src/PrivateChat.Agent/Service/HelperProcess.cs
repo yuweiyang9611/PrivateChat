@@ -104,6 +104,9 @@ internal static class HelperProcess
             case "showBanner":
                 ui.ShowBanner(message["request"] is JsonObject banner ? PipePeer.Body<AgentSessionRequest>(banner) : null);
                 return null;
+            case "secureDesktop":
+                if (ui is TrayUi tray) tray.ShowSecureCeiling(message["ceiling"]?.GetValue<int>() ?? 0);
+                return [];
             case "askConsent":
             {
                 var request = PipePeer.Body<AgentSessionRequest>((JsonObject)message["request"]!);
@@ -111,7 +114,8 @@ internal static class HelperProcess
                 lock (ConsentGate) Consents[request.SessionId] = cancel;
                 try
                 {
-                    return new JsonObject { ["answer"] = await ui.AskConsentAsync(request, cancel.Token) };
+                    var answer = await ui.AskConsentAsync(request, message["offerUac"]?.GetValue<bool>() == true, cancel.Token);
+                    return new JsonObject { ["answer"] = answer?.Accept, ["allowUac"] = answer?.AllowUac ?? false };
                 }
                 finally
                 {

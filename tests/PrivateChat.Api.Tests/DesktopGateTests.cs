@@ -213,6 +213,7 @@ public class DesktopGateTests
         gate = Started(UacAllowed);
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
         Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250));
+        gate.MarkFresh(100);
         gate.OnSeen(gate.Epoch);
         item = Item(gate);
         Assert.True(gate.CanApply(item, "Winlogon"));
@@ -228,6 +229,7 @@ public class DesktopGateTests
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 2500));
         Assert.Equal((epoch + 1) & 0xFFFF, gate.Epoch);
         Assert.True(gate.FenceArmed);
+        gate.MarkFresh(100);
         gate.OnSeen(gate.Epoch);
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 3600));
         Assert.False(gate.FenceArmed);
@@ -666,6 +668,8 @@ public class DesktopGateTests
             Assert.Equal(GateControl.NotMine, gate.OnControl(frame));
         Assert.False(gate.FenceOpen);
         // 别的段的不算
+        Assert.False(gate.OnSeen(gate.Epoch));
+        gate.MarkFresh(100);
         Assert.Equal(GateControl.Handled, gate.OnControl(new ControlFrame.DesktopSeen((gate.Epoch + 1) & 0xFFFF)));
         Assert.False(gate.FenceOpen);
         Assert.Equal(GateControl.Handled, gate.OnControl(new ControlFrame.DesktopSeen(gate.Epoch)));
@@ -682,6 +686,7 @@ public class DesktopGateTests
         // 隔了一下又是同一种界面（新的一段）：还没说画出来，接着围
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 1500));
         Assert.False(gate.FenceOpen);
+        gate.MarkFresh(100);
         gate.OnSeen(gate.Epoch);
         Assert.True(gate.CanApply(Item(gate), "Default"));
         // 之后平常桌面上的新一段不围
@@ -718,6 +723,43 @@ public class DesktopGateTests
         Assert.False(gate.SetViewer(RemoteViewerFeatures.FollowsDesktop));
         Assert.False(gate.FenceArmed);
         Assert.True(gate.CanApply(Item(gate), "Default"));
+    }
+
+    [Fact]
+    public void Running_reduction_rechecks_the_current_desktop_without_waiting_for_a_probe()
+    {
+        var grant = new SecureDesktopGrant(3, SecureDesktopLevel.LockScreen, true, false, SecureDesktopLevel.UacAlways, false);
+        var gate = new DesktopGate(RemoteSessionMode.Control, kind =>
+            (DesktopPolicy.Decide(kind, RemoteSessionMode.Control, RemoteConsentType.Prompt, grant),
+             DesktopPolicy.Reason(kind, RemoteSessionMode.Control, RemoteConsentType.Prompt, grant)), () => 250);
+        gate.SetViewer(Acks);
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250);
+        Assert.True(gate.CanSee());
+        var epoch = gate.Epoch;
+        grant = grant.Restrict(grant with { ServerLevel = 0 });
+        gate.Restrict();
+        Assert.NotEqual(epoch, gate.Epoch);
+        Assert.False(gate.CanSee());
+        Assert.Equal(RemoteDesktopReason.ServerOff, gate.Reason);
+        Assert.False(gate.OnSeen(epoch));
+    }
+
+    [Fact]
+    public void Failed_attachment_pauses_picture_and_input_until_a_new_epoch()
+    {
+        var gate = Started();
+        var before = Item(gate);
+        gate.ReportFollowFailure();
+        Assert.True(gate.CanTryCapture());
+        Assert.False(gate.CanSee());
+        Assert.False(gate.CanApply(before, "Default"));
+        Assert.False(gate.CanUseClipboard(gate.Generation));
+        gate.Report(f => f.Flags == RemoteDesktopFlags.None, see => !see);
+        Assert.False(gate.ReportPending);
+        gate.FollowRecovered();
+        Assert.True(gate.CanSee());
+        Assert.False(gate.CanApply(before, "Default"));
     }
 
     [Fact]
@@ -769,6 +811,7 @@ public class DesktopGateTests
                 Assert.True(pump.Post(Item(gate, new ControlFrame.MouseMove(0.5f, 0.5f))));
                 Assert.True(SpinWait.SpinUntil(() => pump.Pending == 0, 5000));
                 Assert.True(pump.Post(Item(gate, click)));
+                gate.MarkFresh(100);
                 // 同一次读到的下一帧就是 DesktopSeen
                 Assert.Equal(GateControl.Handled, gate.OnControl(new ControlFrame.DesktopSeen(gate.Epoch)));
                 Assert.True(gate.FenceOpen);

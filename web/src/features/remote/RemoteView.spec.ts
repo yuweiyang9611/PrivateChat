@@ -8,6 +8,7 @@ import RemoteView from './RemoteView.vue'
 
 let events: RemoteClientEvents
 const send = vi.fn()
+const selectMonitor = vi.fn()
 const setAudio = vi.fn((on: boolean) => events.audio(on ? 'playing' : 'off'))
 const end = vi.fn()
 const devices = ref<{ id: string; online: boolean; agentMode: string; agentFeatures: string[] | null }[]>([])
@@ -25,6 +26,7 @@ vi.mock('./RemoteClient', () => ({
   RemoteClient: class {
     constructor(_id: string, _canvas: HTMLCanvasElement, on: RemoteClientEvents) { events = on }
     connect() { events.state('streaming') }
+    selectMonitor = selectMonitor
     send = send
     setAudio = setAudio
     setVideo() {}
@@ -83,6 +85,27 @@ it('安全桌面上暂停正在排队和新来的输入，仍可静音、结束�
   }
 })
 
+it('管理员确认可看时保留画布，只允许切到主显示器', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 1, features: 0 })
+    events.monitors([{ index: 0, width: 640, height: 480, primary: true }, { index: 1, width: 640, height: 480, primary: false }])
+    events.desktop({ epoch: 3, kind: DesktopKind.SecurePrompt, see: true, operate: false, fresh: true, sas: false, reason: 0, fromTimestamp: 20 })
+    await nextTick()
+    expect(root.querySelector('[data-testid=remote-secure-prompt]')?.textContent).toContain('现在只能看')
+    expect(root.querySelector<HTMLElement>('[data-testid=remote-canvas]')?.style.display).not.toBe('none')
+    expect(root.querySelector('[data-testid=remote-type]')).toBeNull()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-primary]')!.click()
+    expect(selectMonitor).toHaveBeenCalledWith(0)
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
 it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端）就是默认的提示、没有 data-desktop-kind；不认识的原因也用默认的', async () => {
   const root = document.body.appendChild(document.createElement('div'))
   const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
@@ -114,8 +137,12 @@ it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端�
     expect(cover()?.dataset.desktopKind).toBe('LockScreen')
     expect(hint()).toContain('锁屏时只有输了 PIN')
 
+    events.desktop(paused({ reason: DesktopReason.CannotFollow }))
+    await nextTick()
+    expect(hint()).toContain('正在重试')
+
     // 这一步只会出现的几种（还不支持、认不出来、没人登录）和以后加的原因：默认的提示
-    for (const reason of [DesktopReason.NotYet, DesktopReason.Unknown, DesktopReason.SignIn, DesktopReason.CannotFollow, 99]) {
+    for (const reason of [DesktopReason.NotYet, DesktopReason.Unknown, DesktopReason.SignIn, 99]) {
       events.desktop(paused({ reason }))
       await nextTick()
       expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')

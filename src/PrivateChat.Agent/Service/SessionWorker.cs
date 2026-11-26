@@ -31,7 +31,7 @@ internal sealed record WorkerStart(
     string? DryInputPath = null,
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
-    string? TestDesktopPath = null);
+    string? TestDesktopPath = null, int TestHoldFreshMs = 0);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -49,6 +49,7 @@ internal static class SessionWorker
         using var stop = new CancellationTokenSource();
         WatchService(servicePid, stop);
         SessionRunner? runner = null;
+        SecureDesktopGrant? pendingLimit = null;
         var gate = new SemaphoreSlim(1, 1);
         try
         {
@@ -65,7 +66,8 @@ internal static class SessionWorker
                         try
                         {
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
-                            runner = Create(start, new WorkerUi(peer!));
+                            if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
+                            runner = Create(start, new WorkerUi(peer!), peer!);
                             runner.Start();
                         }
                         finally
@@ -81,6 +83,17 @@ internal static class SessionWorker
                         AgentLog.Info($"远程会话开始：{start.Request.SessionId}（{start.Request.ControllerName}，{start.Request.Mode}）");
                         return [];
                     }
+                    case "restrict":
+                        var reduction = PipePeer.Body<SecureDesktopGrant>(message);
+                        await gate.WaitAsync();
+                        try
+                        {
+                            pendingLimit = pendingLimit?.Restrict(reduction) ?? reduction;
+                            runner?.RestrictGrant(pendingLimit);
+                            AgentLog.Info($"工作进程已收紧远程上限：服务器 {pendingLimit.ServerLevel}，本机 {pendingLimit.LocalCeiling}");
+                        }
+                        finally { gate.Release(); }
+                        return [];
                     case "stop":
                         await StopAsync();
                         // 先让回答发出去再断
@@ -119,7 +132,7 @@ internal static class SessionWorker
         }
     }
 
-    private static SessionRunner Create(WorkerStart start, IAgentUi ui)
+    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer)
     {
         var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
@@ -139,10 +152,16 @@ internal static class SessionWorker
         Func<IDesktopAttacher> attacher = dryInput is not null || pattern
             ? () => new FakeDesktopAttacher(desktopFile is null ? null : desktopFile.InputDesktopName)
             : () => new DesktopFollower();
-        IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : start.BusyPattern ? new BusyPatternSource() : new TestPatternSource();
+        IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : new DesktopPatternSource(
+            start.BusyPattern ? new BusyPatternSource() : new TestPatternSource(), start.TestHoldFreshMs);
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
-            new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None));
+            new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None,
+                () => peer.CallAsync("secureFrame", null, TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true,
+                (generation, kind, see, operate) => peer.NotifyAsync("desktop", new JsonObject
+                {
+                    ["generation"] = generation, ["kind"] = (int)kind, ["see"] = see, ["operate"] = operate,
+                }, CancellationToken.None)));
     }
 
     /// <summary>

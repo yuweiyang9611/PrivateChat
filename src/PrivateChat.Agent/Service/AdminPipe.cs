@@ -12,7 +12,7 @@ namespace PrivateChat.Agent.Service;
 ///   status → {version, state}；setup {text} → 换成这个配置串（重新登记设备码）。
 /// 一次只处理一个连接；名字被别人先占了（服务重启的空档里）建不起来就过一会儿再试，不让服务崩。
 /// </summary>
-internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state)
+internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, SecureDesktopSettings settings, Func<Task> changed)
 {
     public const string Name = "PrivateChat.Agent.Admin";
 
@@ -63,7 +63,11 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state)
         switch (cmd)
         {
             case "status":
-                return Task.FromResult<JsonObject?>(new JsonObject { ["version"] = AgentService.Version, ["state"] = state() });
+                return Task.FromResult<JsonObject?>(new JsonObject { ["version"] = AgentService.Version, ["state"] = state(), ["ceiling"] = (int)settings.Read() });
+            case "getSecureDesktop":
+                return Task.FromResult<JsonObject?>(new JsonObject { ["ceiling"] = (int)settings.Read(), ["sasAllowed"] = SasPolicy.AllowsServices(SasPolicy.Read()) });
+            case "setSecureDesktop":
+                return SetCeilingAsync(message["ceiling"]?.GetValue<int>() ?? -1);
             case "setup":
             {
                 var text = message["text"]?.GetValue<string>() ?? "";
@@ -75,6 +79,22 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state)
             default:
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
         }
+    }
+
+    private readonly SemaphoreSlim _settingsLock = new(1, 1);
+
+    private async Task<JsonObject?> SetCeilingAsync(int level)
+    {
+        await _settingsLock.WaitAsync();
+        try
+        {
+            settings.Write(level);
+            await changed();
+            bridge.SecureDesktopChanged(settings.Read());
+            SessionAudit.Write($"本机的远程上限改为 {level}");
+            return [];
+        }
+        finally { _settingsLock.Release(); }
     }
 
     /// <summary>以连上来的进程的身份看它的令牌：提权了、而且是管理员组的。</summary>

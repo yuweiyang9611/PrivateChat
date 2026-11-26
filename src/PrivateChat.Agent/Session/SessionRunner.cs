@@ -23,7 +23,8 @@ namespace PrivateChat.Agent.Session;
 /// Probe：desktop-watch 线程怎么看这台电脑现在的样子（真屏幕是 SystemDesktopProbe，测试画面一直是平常的桌面，测试钩子按文件来）；
 /// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；这一步一律只有平常的桌面）。
 /// </summary>
-public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant);
+public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant,
+    Func<bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null);
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -42,7 +43,7 @@ public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, F
 /// - 遥测：这次远程的汇总（<see cref="SessionTelemetry"/>：帧率、码率、采集 / 编码用时、线路、出的问题）中途每 60 秒、结束时各报一次给服务器，
 ///   管理员在设备页的"诊断"里看。环境变量 PRIVATECHAT_AGENT_TELEMETRY=off 时不收集也不报。
 /// </summary>
-public sealed class SessionRunner : ISessionHost
+public sealed partial class SessionRunner : ISessionHost
 {
     /// <summary>
     /// 帧率按画质设置的发（最高 30）：画面不动时不发，变化大时码率预算不够也会少发；控制端跟不上时它会请这边少发（MaxFps）。
@@ -265,8 +266,9 @@ public sealed class SessionRunner : ISessionHost
         if (service is not null)
         {
             service.Filter.Blocked += OnElevatedBlocked;
-            _gate = new DesktopGate(request.Mode, kind => (DesktopPolicy.Decide(kind, request.Mode, request.Consent, service.Grant),
-                DesktopPolicy.Reason(kind, request.Mode, request.Consent, service.Grant)));
+            _grant = service.Grant;
+            _gate = new DesktopGate(request.Mode, kind => (DesktopPolicy.Decide(kind, request.Mode, request.Consent, _grant),
+                DesktopPolicy.Reason(kind, request.Mode, request.Consent, _grant)));
             _gate.Stale += OnGateStale;
             _gate.StaleDropped += OnStaleDropped;
         }
@@ -462,6 +464,7 @@ public sealed class SessionRunner : ISessionHost
             {
                 // 服务模式：新来的控制端还没说过 ViewerHello、什么都没看过
                 gate.ResetPeer();
+                TrackDesktop(gate);
                 // 控制端不在时这台电脑上复制的不发给新来的（可能是密码）：和普通模式换控制端时一样，只同步之后新复制的
                 _clipboardSeq = _ui.ClipboardSequence;
                 _clipboardText = null;
@@ -567,7 +570,16 @@ public sealed class SessionRunner : ISessionHost
                 if (m.Fps > 0 && (before <= 0 || m.Fps < before)) _net.ReceiverWasBehind(_clock.ElapsedMilliseconds);
                 return;
             case ControlFrame.SelectMonitor m:
-                _monitor = m.Index;
+                if (_gate is { } monitorGate)
+                {
+                    lock (_desktop)
+                    {
+                        if (_monitor != m.Index && monitorGate.Kind != RemoteDesktopKind.Normal) monitorGate.BumpEpoch();
+                        _monitor = m.Index;
+                        if (_peer) ReportDesktop(monitorGate);
+                    }
+                }
+                else _monitor = m.Index;
                 _reconfigure = true;
                 return;
             case ControlFrame.SetAudio a:
@@ -634,9 +646,13 @@ public sealed class SessionRunner : ISessionHost
     }
 
     /// <summary>服务模式：有变化就报给控制端（拿着 _desktop 锁调；Send 只往发送队列里放）。</summary>
-    private void ReportDesktop(DesktopGate gate) => gate.Report(
-        f => Send(RemoteFrames.Desktop(f)),
-        see => Send(RemoteFrames.Status(see ? RemoteStatusCode.Ok : RemoteStatusCode.SecureDesktop, see ? "" : DesktopGate.PausedText)));
+    private void ReportDesktop(DesktopGate gate)
+    {
+        TrackDesktop(gate);
+        gate.Report(
+            f => Send(RemoteFrames.Desktop(f)),
+            see => Send(RemoteFrames.Status(see ? RemoteStatusCode.Ok : RemoteStatusCode.SecureDesktop, see ? "" : DesktopGate.PausedText)));
+    }
 
     /// <summary>
     /// 服务模式：键鼠带着收到时的样子（代数、段号、围栏）交给键鼠线程，按收到的顺序注入（那边拿着锁再看一次能不能发）。
@@ -1351,6 +1367,17 @@ public sealed class SessionRunner : ISessionHost
     private void VideoLoop()
     {
         IFrameSource? source = null;
+        IDesktopAttacher? videoDesktop = null;
+        var sourceEpoch = -1;
+        var epochKind = RemoteDesktopKind.Unknown;
+        nint? foreground = null;
+        var retryAttachAt = 0L;
+        var forcedFrames = 0;
+        var freshAt = 0L;
+        var needEpochKey = false;
+        var sentPlaceholder = false;
+        IDesktopProbe? videoProbe = null;
+        string? captureNameExpected = null;
         IVideoEncoder? encoder = null;
         QualityPlanner? planner = null;
         // 上一帧（比较变化用）：只和同一种格式、同样每行字节数的帧比（截屏中途从桌面复制退回 GDI 时，NV12 换成了 BGRA）
@@ -1438,7 +1465,7 @@ public sealed class SessionRunner : ISessionHost
             {
                 // 留下锁屏前的最后一帧给快速线路保活：桌面复制给的 NV12 是来源的缓冲区（下一次采集就变了），拷一份。
                 // BGRA 的来源编每一帧时已经转在 nv12 里了。服务模式下那块缓冲区被没要的帧盖掉了：保活发黑的（Y 16、UV 128）
-                if (lastFrameOverwritten && encoder is not null)
+                if ((_gate is not null || lastFrameOverwritten) && encoder is not null)
                 {
                     var luma = encoder.Width * encoder.Height;
                     if (nv12.Length < luma * 3 / 2) nv12 = new byte[luma * 3 / 2];
@@ -1493,7 +1520,17 @@ public sealed class SessionRunner : ISessionHost
                 return false;
             }
             _sourceDenied = false;
-            lock (_desktop) return gate.CanSee() && gate.Epoch == captureEpoch;
+            if (videoProbe is not null)
+            {
+                // Winlogon 既可能是确认窗口，也可能已经是锁屏。采集线程只核对，不放宽 desktop-watch 的决定。
+                var observed = videoProbe.Snapshot();
+                if (DesktopPolicy.Classify(observed) != epochKind || !string.Equals(observed.Name, captureNameExpected, StringComparison.OrdinalIgnoreCase))
+                {
+                    _watch!.RequestRecheck();
+                    return false;
+                }
+            }
+            lock (_desktop) return _peer && gate.CanSee() && gate.Epoch == captureEpoch;
         }
 
         // 硬件编码器出错（驱动出错、超时）：记下原因，这个编码器本进程里不再选，这次远程之后只用软件编码器；不结束远程，下一帧是关键帧。
@@ -1521,13 +1558,17 @@ public sealed class SessionRunner : ISessionHost
         try
         {
             source = _sourceFactory();
+            videoDesktop = _service?.Attacher();
             // 抓的是真屏幕（GDI、桌面复制）才查锁屏；测试画面不查。
             // 服务模式不在这里查：desktop-watch 线程每 50 ms 看一次（控制台换了会话也在那里看），这里只读 _gate
             var realScreen = source.IsRealScreen;
+            if (realScreen && _service is { } session)
+                videoProbe = session.Probe is SystemDesktopProbe ? new SystemDesktopProbe(session.OwnSession) : session.Probe;
             while (!_cts.IsCancellationRequested)
             {
                 if (!_peer || _connection is null)
                 {
+                    videoDesktop?.ReturnToOriginal();
                     DisposeQuietly(encoder, "编码器");
                     encoder = null;
                     Interlocked.Exchange(ref _encodedSize, 0);
@@ -1576,7 +1617,68 @@ public sealed class SessionRunner : ISessionHost
                     // 服务模式：能不能看由 desktop-watch 定（DesktopGate），这里只读（它太久没看时也不能看）。暂停着时等"能看了"那条状态先发出去再出画面
                     // （控制端收到它会清掉画布，画面先到的话会被清掉）
                     bool see, allowed, reporting, stuck;
-                    lock (_desktop) (see, allowed, reporting, captureEpoch, stuck) = (gate.CanSee(), gate.Access.See, gate.ReportPending, gate.Epoch, gate.WatchStuck());
+                    string? name;
+                    RemoteDesktopKind kind;
+                    lock (_desktop)
+                    {
+                        (see, allowed, reporting, stuck) = (gate.CanTryCapture(), gate.Access.See, gate.ReportPending, gate.WatchStuck());
+                        (captureEpoch, name, kind) = (gate.Epoch, gate.Name, gate.Kind);
+                    }
+                    if (sourceEpoch != captureEpoch)
+                    {
+                        sourceEpoch = captureEpoch;
+                        captureNameExpected = name;
+                        sentPlaceholder = false;
+                        epochKind = kind;
+                        source.DesktopChanged(sourceEpoch, kind);
+                        foreground = null;
+                        retryAttachAt = 0;
+                        forcedFrames = 0;
+                        hasPrevious = nv12Valid = false;
+                        needEpochKey = _keyRequested = true;
+                        // 软件编码器可能晚一轮才交出上一帧。换段时清掉旧段的缓存。
+                        if (encoder is { IsHardware: false } oldEncoder)
+                        {
+                            encoder = new H264Encoder(oldEncoder.Width, oldEncoder.Height, oldEncoder.Fps, settings.MaxKbps, quality: 30);
+                            DisposeQuietly(oldEncoder, "软件编码器");
+                        }
+                    }
+                    var stale = allowed && !see;
+                    if (!see) videoDesktop!.ReturnToOriginal();
+                    else if (now >= retryAttachAt)
+                    {
+                        bool Attached() => videoDesktop!.EnsureAttached(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+                            && string.Equals(videoDesktop.Current, name, StringComparison.OrdinalIgnoreCase);
+                        var attached = Attached();
+                        if (!attached && encoder is { IsHardware: true } hardware && videoDesktop is DesktopFollower { Busy: true })
+                        {
+                            _telemetry?.OnError("硬件编码器占用桌面，改用软件编码器");
+                            softwareOnly = true;
+                            DisposeQuietly(hardware, "硬件编码器");
+                            encoder = null;
+                            attached = Attached();
+                        }
+                        lock (_desktop)
+                        {
+                            if (gate.Epoch != captureEpoch) continue;
+                            if (!attached)
+                            {
+                                gate.ReportFollowFailure();
+                                retryAttachAt = now + 1000;
+                                see = false;
+                            }
+                            else if (gate.FollowFailed) gate.FollowRecovered();
+                            else if (kind != RemoteDesktopKind.Normal && realScreen)
+                            {
+                                var window = GetForegroundWindow();
+                                if (foreground.HasValue && window != foreground) gate.BumpEpoch();
+                                foreground = window;
+                            }
+                            ReportDesktop(gate);
+                            if (gate.Epoch != captureEpoch) continue;
+                        }
+                    }
+                    else see = false;
                     if (stuck && !watchStuck)
                     {
                         watchStuck = true;
@@ -1584,11 +1686,11 @@ public sealed class SessionRunner : ISessionHost
                     }
                     // 本来能看，只是 desktop-watch 太久没看：这一轮不采不发（画面停在上一帧），也不当成暂停——控制端那边没盖上"已暂停"，
                     // 快速线路保活的那一帧（可能是黑的，见 lastFrameOverwritten）发出去它会看到；它再看一次就接着采，不用从关键帧重来
-                    if (allowed && !see) continue;
+                    if (stale) continue;
                     var s = !see || (secure && reporting);
                     // 系统说是平常的桌面、桌面复制还说被拒（被拒时先暂停，见 FrameStillShown）：它得再采一次才知道现在能不能用了
                     // （每秒一次；采到的不要，恢复后从整幅比较重新开始）
-                    var deniedOnly = s && _sourceDenied && _watch!.ProbeSaysNormal;
+                    var deniedOnly = s && _sourceDenied && _watch!.ProbeSaysNormal && string.Equals(videoDesktop!.Current, InputDesktop.Default, StringComparison.OrdinalIgnoreCase);
                     if (deniedOnly && now - lastDesktopCheck >= 1000 && lastTarget is { } retry)
                     {
                         lastDesktopCheck = now;
@@ -1750,12 +1852,21 @@ public sealed class SessionRunner : ISessionHost
                 {
                     // 同一块显示器上截屏方式变了：桌面复制出错（显卡驱动重置、同时复制桌面的程序太多……），这次远程退回了 GDI
                     // （换了显示器时变了不算：那块可能本来就没验证过桌面复制）
-                    AgentLog.Warn($"截屏改用 {captureName}（之前是 {pipelineCapture}）");
-                    _telemetry?.OnError($"截屏改用 {captureName}");
+                    if (captureName != ScreenCapture.TemporaryGdi && pipelineCapture != ScreenCapture.TemporaryGdi)
+                    {
+                        AgentLog.Warn($"截屏改用 {captureName}（之前是 {pipelineCapture}）");
+                        _telemetry?.OnError($"截屏改用 {captureName}");
+                    }
                     pipelineCapture = captureName;
                     if (encoder is not null) _telemetry?.SetPipeline(encoder.Name, encoder.QualityMode, pipelineCapture);
                 }
 
+                var firstContent = false;
+                if (_gate is { } contentGate && source.ContentEpoch == captureEpoch)
+                    lock (_desktop) firstContent = contentGate.Epoch == captureEpoch && contentGate.ViewerAcks && !contentGate.FreshTimestamp.HasValue;
+                // 软件编码器可能留着之前的黑帧，新的时间戳必须对应真正的新画面。
+                if (firstContent && sentPlaceholder && encoder is { IsHardware: false }) rebuildWanted = true;
+                if (firstContent) sentPlaceholder = false;
                 if (rebuildWanted || encoder is null || planner is null || _reconfigure || _announce || !ReferenceEquals(settings, built)
                     || encoder.Width != width || encoder.Height != height || encoder.Fps != settings.Fps || screen != _current)
                 {
@@ -1823,12 +1934,13 @@ public sealed class SessionRunner : ISessionHost
                     : FrameTiles.Diff(before, current, width, height, frame.Stride, changed, hint);
                 captureTicks += Stopwatch.GetTimestamp() - diffStart;
                 changedLastTime = changedTiles > 0;
-                var key = _keyRequested;
+                var key = _keyRequested || needEpochKey || firstContent;
                 var sustained = now - lastChangeAt < 300;
                 var refining = false;
                 var quality = 0;
                 // 快速线路上屏幕不动也要隔一阵发一帧（内容没变，编出来很小），不然 Cloudflare 会把这条轨道回收掉
-                var keepAlive = line is not null && now - lastSentAt >= LineKeepAliveMs;
+                var forceFresh = forcedFrames > 0 && now - freshAt >= (forcedFrames == 2 ? 150 : 400);
+                var keepAlive = (line is not null && now - lastSentAt >= LineKeepAliveMs) || forceFresh;
                 var learn = true;
                 int? bitrate = null;
                 if (encoder.QualityMode)
@@ -1941,14 +2053,34 @@ public sealed class SessionRunner : ISessionHost
                     if (refining) planner.LearnRefine(quality, bytes);
                     else planner.Learn(quality, changed, changedTiles, key || encoded.IsKey, sustained, bytes);
                 }
-                line?.Publisher.SendVideo(ts, encoded.Data);
-                if (VerboseLine && line is not null && encoded.IsKey) AgentLog.Info($"快速线路：发了一个关键帧，{encoded.Data.Length} 字节（时间戳 {ts}）");
-                if (!lineOnly &&!Send(RemoteFrames.VideoFrame(ts, encoded.IsKey, encoded.Data)))
+                if (_gate is not null && (needEpochKey && !encoded.IsKey ||
+                    epochKind == RemoteDesktopKind.SecurePrompt && _service!.ConfirmSecureFrame?.Invoke() != true))
                 {
-                    // 发送队列满了（网络发不动）：这一帧丢了，后面的 P 帧解不出来，下一帧从关键帧开始
                     _keyRequested = true;
-                    _telemetry?.OnRelaySendDrop();
                     continue;
+                }
+                if (_gate is { } publishingGate && !FrameStillShown(publishingGate, false))
+                {
+                    _keyRequested = true;
+                    hasPrevious = false;
+                    continue;
+                }
+                if (!PublishVideo(line, lineOnly, ts, encoded, captureEpoch)) continue;
+                if (_gate is not null && source.ContentEpoch != captureEpoch) sentPlaceholder = true;
+                needEpochKey = false;
+                if (forceFresh) forcedFrames--;
+                if (_gate is { } freshGate && source.ContentEpoch == captureEpoch)
+                {
+                    lock (_desktop)
+                    {
+                        if (freshGate.Epoch == captureEpoch && freshGate.ViewerAcks && !freshGate.FreshTimestamp.HasValue)
+                        {
+                            freshGate.MarkFresh(ts);
+                            ReportDesktop(freshGate);
+                            freshAt = now;
+                            forcedFrames = 2;
+                        }
+                    }
                 }
                 net.OnSent(ts, bytes, now);
                 lastSentAt = now;
@@ -1970,6 +2102,7 @@ public sealed class SessionRunner : ISessionHost
             // 这里抛出去就是整个程序崩掉（线程上没人接）：显卡驱动关的时候出错也只记一笔
             DisposeQuietly(encoder, "编码器");
             DisposeQuietly(source, "截屏");
+            DisposeQuietly(videoDesktop, "桌面");
         }
     }
 
@@ -2158,7 +2291,7 @@ public sealed class SessionRunner : ISessionHost
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TelemetryCheckpointTimeoutMs);
-            await SendTelemetryAsync(telemetry.Build(final: false), timeout.Token);
+            await SendTelemetryAsync(BuildTelemetry(telemetry, false), timeout.Token);
             _telemetrySent = revision;
         }
         catch (Exception ex)
@@ -2180,7 +2313,7 @@ public sealed class SessionRunner : ISessionHost
             using var budget = new CancellationTokenSource(TelemetryFinalBudgetMs);
             await _telemetryLoop.WaitAsync(budget.Token);
             if (_telemetryStopped) return;
-            var report = telemetry.Build(final: true);
+            var report = BuildTelemetry(telemetry, true);
             for (var attempt = 1; ; attempt++)
             {
                 try

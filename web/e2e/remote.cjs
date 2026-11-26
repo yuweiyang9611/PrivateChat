@@ -963,10 +963,10 @@ async function moveOnCanvas(page, fx, fy) {
   // ---- 对方电脑忙不过来，两种慢法。每一种都只在这一段重启一次被控端带上测试钩子，别的用例不受它拖累；
   // 后面"对方拒绝"那一段重启被控端时不带钩子 ----
   /** 重启被控端，这一次带上测试钩子 extraEnv（环境变量）、extraArgs（参数）；回到默认的自动画质，发起远程控制。返回发起之前被控端输出到了哪 */
-  const controlWithHook = async (extraEnv, extraArgs = []) => {
+  const controlWithHook = async (extraEnv, extraArgs = [], consent = 'accept') => {
     agent.proc.kill()
     await until(() => agent.proc.exitCode !== null, 5000)
-    agent = startAgent(dir, 'accept', 'pattern', extraEnv, extraArgs)
+    agent = startAgent(dir, consent, 'pattern', extraEnv, extraArgs)
     await until(() => agent.out.includes('已连接服务器'), 20000)
     await admin.goto(BASE + '/devices')
     // 回到默认的自动（不管前面的用例选过什么）
@@ -1218,9 +1218,9 @@ async function moveOnCanvas(page, fx, fy) {
     const pauseMark = agent.out.length
     const pauseFrom = inputs(agent).length
     setDesktop({ name: 'Winlogon' })
-    const uac = await waitCover(admin, (c) => c.reason === 'NotYet')
-    check('输入桌面换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停，界面是 SecurePrompt、原因是"还不支持"（NotYet），提示是默认的那句',
-      !!held && !!uac.got && uac.ms <= 300 && uac.got.kind === 'SecurePrompt' && uac.got.hint.includes(defaultHint),
+    const uac = await waitCover(admin, (c) => c.reason === 'NeedsUacConsent')
+    check('输入桌面换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停，界面是 SecurePrompt、同意时没有勾选管理员确认，说明原因',
+      !!held && !!uac.got && uac.ms <= 300 && uac.got.kind === 'SecurePrompt' && uac.got.hint.includes("没有勾"),
       { held: !!held, ms: uac.ms, cover: uac.got ?? await coverNow(admin), desk: deskLines(pauseMark) })
 
     // 暂停时：绕过页面发点击、按键、滚轮、文字、移动；页面自己也不发
@@ -1347,6 +1347,106 @@ async function moveOnCanvas(page, fx, fy) {
         && agent.out.slice(consoleMark).includes('切换了用户或被远程桌面接管，结束远程'),
       { streaming: !!consoleStreaming, pauseMs: switched.ms, endedMs, cover: switched.got, agent: agent.out.slice(consoleMark).match(/(控制台|桌面)[^\r\n]*/g) ?? [] })
     setDesktop()
+    const deviceSettings = async (settings) => {
+      const res = await adminCtx.request.patch(BASE + '/api/devices/' + deviceId, { data: settings })
+      if (!res.ok()) throw new Error('修改测试电脑设置失败：' + res.status())
+      await res.dispose()
+    }
+    const label = admin.locator('[data-testid=remote-secure-prompt]')
+    const followed = async () => !!await until(async () => await label.isVisible() && await admin.evaluate(() => {
+      const canvas = document.querySelector('[data-testid=remote-canvas]')
+      if (!canvas?.width || !canvas.height) return false
+      const pixel = canvas.getContext('2d').getImageData(canvas.width >> 1, Math.floor(canvas.height * 0.3), 1, 1).data
+      return pixel[0] > 180 && pixel[1] > 180 && pixel[2] < 90
+    }), 8000)
+    await deviceSettings({ secureDesktopLevel: 'UacAlways', pin: '246810' })
+    const startPrompt = async (ceiling) => {
+      setDesktop()
+      await controlWithHook({}, ['--secure-ceiling', ceiling, '--test-desktop', desktopFile, '--test-hold-fresh-ms', '750'], 'accept-uac')
+      await until(async () => (await shownFps(admin)) > 0, 20000)
+      setDesktop({ name: 'Winlogon' })
+    }
+    await startPrompt('always')
+    check('勾选管理员确认后看到提示和黄色测试画面，键鼠与剪贴板暂停', await followed() && !await admin.locator('[data-testid=remote-type]').isVisible())
+    const dryFrom = inputs(agent).length
+    await sendRaw(admin, [0x11, 0, 1])
+    await sendRaw(admin, [0x13, 0x1e, 0, 1, 0])
+    await sleep(300)
+    check('查看管理员确认时绕过网页发送的按下也到不了对方', inputs(agent).length === dryFrom)
+    // 回到平常桌面，已准许操作、还没交出新画面这段时间的点击不能落到电脑上。
+    await admin.evaluate(() => {
+      window.__normalEpoch = -1
+      window.__normalFresh = false
+      window.__controllerSocket.addEventListener('message', e => {
+        if (!(e.data instanceof ArrayBuffer)) return
+        const bytes = new Uint8Array(e.data)
+        if (bytes[0] !== 0x0b || bytes[3] !== 0 || !(bytes[4] & 2)) return
+        window.__normalEpoch = bytes[1] | (bytes[2] << 8)
+        window.__normalFresh = !!(bytes[4] & 8)
+      })
+    })
+    setDesktop()
+    const beforeFresh = await until(() => admin.evaluate(() => window.__normalEpoch >= 0 && !window.__normalFresh), 3000, 10)
+    const fenceFrom = inputs(agent).length
+    await sendRaw(admin, [0x11, 0, 1])
+    await sendRaw(admin, [0x11, 0, 0])
+    const fresh = await until(() => admin.evaluate(() => window.__normalFresh), 5000, 20)
+    const earlyDown = inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.down)
+    const delivered = await until(async () => {
+      await sendRaw(admin, [0x11, 0, 1])
+      await sendRaw(admin, [0x11, 0, 0])
+      return inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.down)
+    }, 5000, 80)
+    check('从管理员确认回来，画出新画面前的点击丢弃，画出后能点', !!beforeFresh && !!fresh && !earlyDown && !!delivered)
+    setDesktop({ name: 'Winlogon' })
+    await followed()
+    const reductionFrom = agent.out.length
+    await deviceSettings({ secureDesktopLevel: 'UacWhenAsked' })
+    check('调低到勾选档，运行中的工作进程收到新上限，已勾选的远程接着看',
+      !!await until(() => agent.out.slice(reductionFrom).includes('工作进程已收紧远程上限：服务器 1'), 5000) && await followed() && !await admin.locator('[data-testid=remote-ended]').isVisible())
+    await deviceSettings({ secureDesktopLevel: 'None' })
+    check('调低到平常桌面，失去查看权限的会话结束', await admin.locator('[data-testid=remote-ended]').waitFor({ timeout: 10000 }).then(() => true, () => false))
+
+    await startPrompt('always')
+    check('服务器关掉管理员确认，显示 ServerOff', !!(await waitCover(admin, c => c.reason === 'ServerOff')).got)
+    await deviceSettings({ secureDesktopLevel: 'UacAlways' })
+    await sleep(300)
+    check('运行中调高服务器设置，这次仍按原上限暂停', (await coverNow(admin))?.reason === 'ServerOff')
+    await endHere()
+    await startPrompt('none')
+    check('本机只允许平常桌面，显示 LocalOff', !!(await waitCover(admin, c => c.reason === 'LocalOff')).got)
+    await endHere()
+
+    const startPin = async mode => {
+      setDesktop()
+      const res = await adminCtx.request.post(BASE + '/api/remote/sessions', { data: { targetDeviceId: deviceId, mode, pin: '246810' } })
+      if (!res.ok()) throw new Error('测试 PIN 连接失败：' + res.status())
+      const session = await res.json()
+      await res.dispose()
+      await admin.goto(BASE + '/remote/' + session.id)
+      await until(async () => (await shownFps(admin)) > 0, 20000)
+      setDesktop({ name: 'Winlogon' })
+    }
+    const restartWithCeiling = async ceiling => {
+      agent.proc.kill()
+      await until(() => agent.proc.exitCode !== null, 5000)
+      agent = startAgent(dir, 'decline', 'pattern', {}, ['--secure-ceiling', ceiling, '--test-desktop', desktopFile])
+      await until(() => agent.out.includes('已连接服务器'), 20000)
+    }
+    await restartWithCeiling('asked')
+    await startPin('Control')
+    check('PIN 在勾选档不能看管理员确认', !!(await waitCover(admin, c => c.reason === 'UnattendedUacOff')).got)
+    await endHere()
+    await restartWithCeiling('always')
+    for (const mode of ['Control', 'View']) {
+      await startPin(mode)
+      check('PIN ' + mode + ' 在免询问档可以看到管理员确认', await followed())
+      setDesktop({ name: 'Winlogon', locked: true })
+      check('PIN ' + mode + ' 遇到锁屏仍暂停', !!(await waitCover(admin, c => c.kind === 'LockScreen' && c.reason === 'NotYet')).got)
+      await endHere()
+    }
+    await deviceSettings({ secureDesktopLevel: 'Follow', clearPin: true })
+    setDesktop()
   }
 
   // ---- 对方拒绝 ----
@@ -1377,10 +1477,10 @@ async function moveOnCanvas(page, fx, fy) {
   check('设备列表显示被控端上报的运行方式',
     reportedDevice?.agentMode === expectedMode && (SERVICE_DEV ? serviceTag[0]?.trim() === '系统服务' : serviceTag.length === 0))
   const runMode = (await admin.locator('[data-testid=device-run-mode]').textContent())?.trim()
-  check('电脑设置显示运行方式，没报上限或切换功能时不显示档位和托盘提示',
+  check('电脑设置显示运行方式；服务上报本机上限后显示档位',
     runMode === (SERVICE_DEV ? '系统服务' : '只在一个 Windows 账户里运行')
-    && reportedDevice?.secureCeiling == null && reportedDevice?.agentFeatures?.length === 0
-    && await admin.locator('[data-testid=device-secure-settings]').count() === 0
+    && (SERVICE_DEV ? reportedDevice?.secureCeiling === 'LockScreen' : reportedDevice?.secureCeiling == null) && !reportedDevice?.agentFeatures?.includes('sas')
+    && await admin.locator('[data-testid=device-secure-settings]').count() === (SERVICE_DEV ? 1 : 0)
     && await card.locator('[data-testid=device-service-switch-hint]').count() === 0)
   const trustOptions = (await admin.locator('[data-testid=device-trusted] .el-checkbox').allTextContents()).map((s) => s.trim())
   check('电脑设置里能勾免同意的人：主人和远程名单里的人，默认都没勾',

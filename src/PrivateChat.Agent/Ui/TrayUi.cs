@@ -55,6 +55,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             });
 
         var menu = new ContextMenuStrip { Font = BodyFont };
+        if (serviceMode) AddSecureDesktopMenu(menu);
         _showCode.Click += (_, _) => _codeForm?.ShowAndActivate();
         _showProblem.Click += (_, _) => _problemForm?.ShowAndActivate();
         _disconnect.Click += (_, _) => DisconnectRequested?.Invoke();
@@ -215,9 +216,12 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         if (changed) _problemForm.ShowAndActivate();
     });
 
-    public Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)
+    public async Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)
+        => (await AskConsentAsync(request, false, ct))?.Accept;
+
+    public Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
     {
-        var tcs = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcs = new TaskCompletionSource<ConsentAnswer?>(TaskCreationOptions.RunContinuationsAsynchronously);
         Ui(() =>
         {
             // 窗口还没建出来请求就已经结束了（对方取消、超时）：不弹
@@ -226,7 +230,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
                 tcs.TrySetResult(null);
                 return;
             }
-            var form = new ConsentForm(request);
+            var form = new ConsentForm(request, offerUac);
             form.Show();
             form.Activate();
             SystemSounds.Exclamation.Play();
@@ -237,7 +241,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             form.FormClosed += (_, _) =>
             {
                 registration.Dispose();
-                tcs.TrySetResult(form.Answer);
+                tcs.TrySetResult(form.Answer is { } accept ? new(accept, accept && form.AllowUac) : null);
             };
         });
         return tcs.Task;
@@ -540,7 +544,10 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         private int _left;
         public bool? Answer { get; private set; }
 
-        public ConsentForm(AgentSessionRequest request)
+        private CheckBox? _uac;
+        public bool AllowUac => _uac?.Checked == true;
+
+        public ConsentForm(AgentSessionRequest request, bool offerUac)
         {
             Text = "PrivateChat 远程协助";
             Font = BodyFont;
@@ -561,6 +568,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
                 ? "同意后对方能看到你的屏幕、听到电脑播放的声音，但不能操作。"
                 : "同意后对方能看到你的屏幕、听到电脑播放的声音，并用鼠标键盘帮你操作。"));
             col.Controls.Add(TrayUi.Text("随时可以点屏幕顶部红条上的「断开」，或按 Ctrl+Alt+Shift+Q 结束。", color: Color.DimGray));
+            if (offerUac) _uac = AddConsentOption(col);
             col.Controls.Add(_countdown);
             var accept = Button("同意", primary: true);
             var decline = Button("拒绝");

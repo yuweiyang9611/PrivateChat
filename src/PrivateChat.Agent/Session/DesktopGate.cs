@@ -217,7 +217,24 @@ public sealed class DesktopGate
     {
         if (_followFailed) return;
         _followFailed = true;
+        FreshTimestamp = null;
+        SeenEpoch = -1;
+        Generation++;
         _reportPending = true;
+    }
+
+    public void Restrict()
+    {
+        _candidate = null;
+        if (!_known) return;
+        var (access, reason) = Resolve(Kind);
+        if (!Gains(access) && (access != Access || reason != _reason)) Apply(Kind, Name, access, reason);
+    }
+
+    public bool FollowFailed => _followFailed;
+    public void FollowRecovered()
+    {
+        if (_followFailed) BumpEpoch();
     }
 
     /// <summary>ViewerHello：这个控制端能不能跟着走、会不会回 DesktopSeen。返回 true = 能不能看 / 操作因此变了（新的一段）。</summary>
@@ -238,9 +255,18 @@ public sealed class DesktopGate
     }
 
     /// <summary>DesktopSeen：控制端画出了这一段的新画面。只认会回 DesktopSeen 的控制端说的、只认现在这一段。返回 true = 记下了。</summary>
+    public uint? FreshTimestamp { get; private set; }
+
+    public void MarkFresh(uint timestamp)
+    {
+        if (FreshTimestamp.HasValue || !ViewerAcks || !Access.See || _followFailed) return;
+        FreshTimestamp = timestamp;
+        _reportPending = true;
+    }
+
     public bool OnSeen(int epoch)
     {
-        if (!ViewerAcks || !_known || epoch != Epoch) return false;
+        if (!ViewerAcks || !_known || epoch != Epoch || (FenceArmed && !FreshTimestamp.HasValue)) return false;
         SeenEpoch = epoch;
         return true;
     }
@@ -288,7 +314,7 @@ public sealed class DesktopGate
     /// </summary>
     public bool CanApply(InputItem item, string? attachedName)
     {
-        if (!(_known && _mode == RemoteSessionMode.Control && Access.Operate
+        if (!(_known && _mode == RemoteSessionMode.Control && Access.Operate && !_followFailed
                 && item.Generation == Generation && item.Epoch == Epoch && item.FenceOpen
                 && (Kind == RemoteDesktopKind.Normal || SameName(attachedName, Name))))
             return false;
@@ -310,10 +336,11 @@ public sealed class DesktopGate
 
     /// <summary>剪贴板只在平常的桌面上、控制模式、现在能操作（刚从安全界面回来、还没看准的那一下不算）、代数没变、最近看过时读写。</summary>
     public bool CanUseClipboard(int generation)
-        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && generation == Generation && Fresh();
+        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && !_followFailed && generation == Generation && Fresh();
 
     /// <summary>采集线程拿着锁问：现在能不能看（太久没看时不能：这一帧不编不发）。</summary>
-    public bool CanSee() => Access.See && Fresh();
+    public bool CanTryCapture() => Access.See && Fresh();
+    public bool CanSee() => !_followFailed && CanTryCapture();
 
     /// <summary>
     /// 采集线程每一轮拿着锁问：desktop-watch 是不是卡死了——连着 <see cref="StuckMs"/> 问到的都是太久没看（它一直没告诉，
@@ -363,17 +390,19 @@ public sealed class DesktopGate
     {
         if (!ReportPending) return;
         if (ViewerFollows && !sendDesktop(Frame())) return;
-        if (_statusSee != Access.See)
+        var see = Access.See && !_followFailed;
+        if (_statusSee != see)
         {
-            if (!sendStatus(Access.See)) return;
-            _statusSee = Access.See;
+            if (!sendStatus(see)) return;
+            _statusSee = see;
         }
         _reportPending = false;
     }
 
     /// <summary>现在的样子写成 Desktop 帧（这一步还不发"有新画面了"、不发能按 Ctrl+Alt+Del）。</summary>
     public DesktopFrame Frame()
-        => new(Epoch, Kind, (Access.See ? RemoteDesktopFlags.See : 0) | (Access.Operate ? RemoteDesktopFlags.Operate : 0), Reason);
+        => new(Epoch, Kind, (Access.See && !_followFailed ? RemoteDesktopFlags.See : 0) | (Access.Operate && !_followFailed ? RemoteDesktopFlags.Operate : 0)
+            | (FreshTimestamp.HasValue && !_followFailed ? RemoteDesktopFlags.Fresh : 0), Reason, FreshTimestamp ?? 0);
 
     /// <summary>
     /// 不会回 DesktopSeen 的控制端（老网页、只说了 FollowsDesktop 的）在平常桌面以外一律看不了：围栏要它来开，它不会开。
@@ -392,6 +421,8 @@ public sealed class DesktopGate
         // 上一段有围栏、控制端还没说画出来了：这一段接着围（不然隔了一下的同一种界面会把围栏放开）
         var carried = FenceArmed && SeenEpoch != Epoch;
         Generation++;
+        FreshTimestamp = null;
+        SeenEpoch = -1;
         Epoch = (Epoch + 1) & 0xFFFF;
         Kind = kind;
         Name = name;

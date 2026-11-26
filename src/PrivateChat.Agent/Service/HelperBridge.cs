@@ -57,6 +57,7 @@ internal sealed class HelperBridgeUi : IAgentUi
             _session = peer is null ? ConsoleSession.None : session;
         }
         if (peer is null) return;
+        Notify("secureDesktop", new JsonObject { ["ceiling"] = Volatile.Read(ref _ceiling) });
         Notify("setState", new JsonObject { ["state"] = _state.State.ToString(), ["detail"] = _state.Detail });
         if (_deviceCode.Code is not null) Notify("showDeviceCode", new JsonObject { ["code"] = _deviceCode.Code, ["server"] = _deviceCode.Server });
         if (_problem.Problem is not null) Notify("showConnectionProblem", new JsonObject { ["problem"] = PipePeer.With(_problem.Problem), ["server"] = _problem.Server });
@@ -142,6 +143,9 @@ internal sealed class HelperBridgeUi : IAgentUi
     }
 
     public async Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)
+        => (await AskConsentAsync(request, false, ct))?.Accept;
+
+    public async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
     {
         if (Peer is not { } peer)
         {
@@ -150,9 +154,9 @@ internal sealed class HelperBridgeUi : IAgentUi
         }
         try
         {
-            var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request) },
+            var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request), ["offerUac"] = offerUac },
                 TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds) + 10), ct);
-            return reply["answer"]?.GetValue<bool?>();
+            return reply["answer"]?.GetValue<bool>() is { } accept ? new(accept, accept && offerUac && reply["allowUac"]?.GetValue<bool>() == true) : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -166,6 +170,13 @@ internal sealed class HelperBridgeUi : IAgentUi
             AgentLog.Warn($"同意窗口没有回答：{ex.Message}");
             return null;
         }
+    }
+
+    private int _ceiling;
+    public void SecureDesktopChanged(SecureDesktopLevel level)
+    {
+        Volatile.Write(ref _ceiling, (int)level);
+        Notify("secureDesktop", new JsonObject { ["ceiling"] = (int)level });
     }
 
     public void ShowBanner(AgentSessionRequest? request)

@@ -10,6 +10,47 @@ namespace PrivateChat.Api.Tests;
 /// </summary>
 public class DesktopPolicyTests
 {
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData("2", 0)]
+    [InlineData(2L, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(4, 0)]
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    [InlineData(3, 3)]
+    public void Registry_ceiling_requires_a_valid_dword(object? value, int expected)
+        => Assert.Equal((SecureDesktopLevel)expected, SecureDesktopRules.FromRegistry(value));
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public void Install_default_is_written_only_once(bool recorded, bool exists, bool write)
+        => Assert.Equal(write, SecureDesktopRules.NeedsInstallDefault(recorded, exists));
+
+    [Theory]
+    [InlineData(RemoteConsentType.Prompt, true, 1, false)]
+    [InlineData(RemoteConsentType.Prompt, false, 0, false)]
+    [InlineData(RemoteConsentType.Prompt, true, 0, true)]
+    [InlineData(RemoteConsentType.Unattended, false, 1, true)]
+    [InlineData(RemoteConsentType.Trusted, false, 2, false)]
+    public void Version_cap_and_session_reductions(RemoteConsentType consent, bool checkbox, int local, bool ends)
+    {
+        var request = new AgentSessionRequest(Guid.NewGuid(), "家人", RemoteSessionMode.Control, consent, default, true, 0, 3, checkbox);
+        var grant = SecureDesktopGrant.ForSession(request, SecureDesktopLevel.LockScreen);
+        var next = grant.Restrict(grant with { LocalCeiling = (SecureDesktopLevel)local });
+        Assert.Equal(ends, grant.EndsWhenChangedTo(next, request));
+        Assert.Equal(next, next.Restrict(grant));
+        Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, request.Mode, consent, grant).Operate);
+        Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, request.Mode, consent, grant).See);
+        var server = grant.Restrict(grant with { ServerLevel = 0, AllowUac = false });
+        Assert.Equal(server, server.Restrict(grant));
+        Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, request.Mode, consent, server).See);
+    }
+
     private static DesktopSnapshot Snap(string? name = "Default", bool? locked = false, bool console = true, bool? active = true, bool loggedOn = true, bool consent = false)
         => new(name, locked, console, active, loggedOn, consent);
 

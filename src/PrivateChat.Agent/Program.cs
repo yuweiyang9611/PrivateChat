@@ -74,13 +74,15 @@ internal static class Program
                 return Service.HelperProcess.Run(helperPipe, int.Parse(helperService),
                     headlessUi is not null && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1" ? headlessUi : null, Option("--consent") ?? "ignore");
             }
-            case ["--service-dev", ..] when Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1":
+            case ["--service-dev", ..] when Service.SessionWorker.TestSeamsAllowed():
                 SetProcessDpiAwarenessContext(-4);
                 return Service.AgentServiceHost.RunDev(new Service.AgentServiceHost.DevOptions(
                     Path.GetFullPath(Option("--data-dir") ?? "service-dev"), Option("--server") ?? "", Option("--name") ?? Environment.MachineName,
                     Option("--consent") ?? "ignore", Option("--source") is "pattern" or "busy", Option("--dry-input"), Option("--test-elevated"),
-                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null));
-            case ["--install" or "--uninstall" or "--configure", ..]:
+                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null,
+                    Service.SecureDesktopSettings.Parse(Option("--secure-ceiling")), int.TryParse(Option("--test-hold-fresh-ms"), out var hold) ? Math.Clamp(hold, 0, 60_000) : 0,
+                    Option("--source") == "busy"));
+            case ["--install" or "--uninstall" or "--configure" or "--secure-desktop", ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Service.Installer.Run(args);
             case ["--apply-update", var staged, var newVersion, var fromVersion, var oldService, ..]:

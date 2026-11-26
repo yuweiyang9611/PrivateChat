@@ -2,6 +2,7 @@ import {
   codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, Transport, TransportState, ViewerFeatures,
   type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
+import { DesktopSeenTracker } from './desktopSeen'
 import { RemoteAudio } from './RemoteAudio'
 import { RemoteRealtime, pageVisible, realtimeSupported } from './RemoteRealtime'
 import { FrameRateGovernor } from './FrameRateGovernor'
@@ -87,6 +88,8 @@ export class RemoteClient {
   private decodedThisSecond = 0
   private decodedLastSecond = 0
   private readonly ctx: CanvasRenderingContext2D | null
+  private viewerFeatures = 0
+  private readonly seen = new DesktopSeenTracker(epoch => this.send(encode.desktopSeen(epoch)))
   private quality: QualityPreset | null = null
   /** 选过的画质（SetVideo）；只用老的两档（老被控端）时是 null */
   private video: VideoSettings | null = null
@@ -343,8 +346,19 @@ export class RemoteClient {
     this.requestRealtime()
   }
 
+  private reportViewerFeatures(): void {
+    if (!this.peer) return
+    // 快速线路必须能辨认一幅实际送去显示的新帧。只会轮询播放位置的旧浏览器继续用暂停遮罩。
+    const canAck = !this.onFastLine || typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function'
+    const features = ViewerFeatures.FollowsDesktop | (canAck ? ViewerFeatures.AcksDesktop : 0)
+    if (features === this.viewerFeatures) return
+    this.viewerFeatures = features
+    this.send(encode.viewerHello(features))
+  }
+
   /** 按用户选的线路（和被控端支不支持）把这边摆对。选择变了、被控端报上来支不支持的时候调 */
   private applyTransport(): void {
+    this.reportViewerFeatures()
     if (this.onFastLine) {
       if (this.line === 'relay') {
         // 从标准线路换过来：中继那边的声音停掉，画面也不再解（见 onVideo）
@@ -393,8 +407,8 @@ export class RemoteClient {
     this.dropRealtime(null)
     this.telemetry?.startup.pulling(performance.now())
     this.realtimeGeneration = generation
-    const realtime = new RemoteRealtime(this.sessionId, (video, mediaMs) => {
-      if (this.realtime === realtime) this.paint(video, mediaMs)
+    const realtime = new RemoteRealtime(this.sessionId, (video, mediaMs, received, rtt) => {
+      if (this.realtime === realtime) this.paint(video, mediaMs, received, rtt)
     }, {
       first: () => {
         if (this.realtime !== realtime) return
@@ -472,13 +486,14 @@ export class RemoteClient {
   }
 
   /** 快速线路出了一帧：画到同一块 canvas 上。mediaMs：这一帧在对方电脑上的时间（遥测用） */
-  private paint(video: HTMLVideoElement, mediaMs: number | null): void {
+  private paint(video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number): void {
     if (this.closed || !video.videoWidth || !video.videoHeight) return
     if (this.canvas.width !== video.videoWidth || this.canvas.height !== video.videoHeight) {
       this.canvas.width = video.videoWidth
       this.canvas.height = video.videoHeight
     }
     this.ctx?.drawImage(video, 0, 0, this.canvas.width, this.canvas.height)
+    if (this.ctx) this.seen.fastPaint(received, rtt)
     if (this.ctx) this.telemetry?.startup.painted(performance.now(), 'realtime')
     this.decodedThisSecond++
     this.telemetry?.frame(performance.now(), mediaMs)
@@ -489,6 +504,10 @@ export class RemoteClient {
       const notice = JSON.parse(text) as { type?: string; connected?: boolean }
       if (notice.type !== 'peer') return
       this.peer = !!notice.connected
+      this.viewerFeatures = 0
+      this.seen.reset()
+      if (this.decoder && this.decoder.state !== 'closed') this.decoder.close()
+      this.decoder = null
       this.on.state?.(this.peer ? 'streaming' : 'waiting-agent')
       // 对面换了一条连接（或者走了）：它那边的快速线路已经收掉，这边的也收掉；等它回来再按选的线路接
       this.dropRealtime()
@@ -511,8 +530,7 @@ export class RemoteClient {
         // 没收到（还没更新的旧页面）就照旧按 20 / 15 帧发，免得旧页面在慢设备上跟不上又说不出来
         this.send(encode.maxFps(0))
         // 告诉它这边认得 Desktop 帧：对方电脑锁屏、弹出管理员确认时，它会说在哪种界面上、为什么停了（没说过的老页面只收到"已暂停"）。
-        // 这边还不回 DesktopSeen，所以不说 AcksDesktop：被控端在平常桌面以外不给看（见 ViewerFeatures）
-        this.send(encode.viewerHello(ViewerFeatures.FollowsDesktop))
+        this.reportViewerFeatures()
         // 要不要走快速线路等它的 VideoConfig 来了再说（里面有它支不支持）
       }
     } catch {
@@ -575,6 +593,7 @@ export class RemoteClient {
         this.on.clipboard?.(f.text)
         return
       case 'desktop':
+        this.seen.desktop(f, performance.now())
         this.on.desktop?.({
           epoch: f.epoch, kind: f.kind, see: f.see, operate: f.operate, sas: f.sas, fresh: f.fresh, reason: f.reason, fromTimestamp: f.fromTimestamp,
         })
@@ -623,7 +642,10 @@ export class RemoteClient {
     this.decoder = null
     try {
       const decoder = new VideoDecoder({
-        output: (frame) => this.draw(frame),
+        output: (frame) => {
+          if (this.peer && this.decoder === decoder) this.draw(frame)
+          else frame.close()
+        },
         error: (e) => {
           if (this.decoder !== decoder) return
           if (e.name === 'NotSupportedError') {
@@ -678,6 +700,7 @@ export class RemoteClient {
         this.canvas.height = frame.displayHeight
       }
       this.ctx?.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height)
+      if (this.ctx && !this.closed) this.seen.relayPaint(timestamp)
       if (this.ctx && !this.closed) this.telemetry?.startup.painted(performance.now(), 'relay')
       this.decodedThisSecond++
       // 帧的时间戳就是它在对方电脑上的时间（毫秒）

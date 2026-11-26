@@ -43,6 +43,7 @@ const line = vi.fn()
 const desktop = vi.fn()
 beforeEach(() => {
   vi.useFakeTimers()
+  Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', { configurable: true, value: vi.fn() })
   vi.stubGlobal('WebSocket', AgentSocket)
   vi.stubGlobal('RTCPeerConnection', class {})
   const canvas = document.createElement('canvas')
@@ -59,6 +60,7 @@ beforeEach(() => {
 afterEach(() => {
   client.close()
   vi.unstubAllGlobals()
+  Reflect.deleteProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback')
   vi.restoreAllMocks()
   vi.useRealTimers()
   line.mockClear()
@@ -169,10 +171,39 @@ it('五次自动重试耗尽后保持快速线路的失败提示，用户可重�
   expect(agent.transports).toEqual(Array(7).fill(Transport.Realtime))
 })
 
+it('快速线路没有逐帧显示回调时继续暂停，切回中继重新声明能回执', () => {
+  Reflect.deleteProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback')
+  agent.config()
+  const last = () => agent.frames.filter(f => f[0] === FrameType.ViewerHello).at(-1)
+  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop])
+  client.setTransport(false)
+  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop])
+})
+
+it('旧对端的解码回调晚到，不能替新对端确认已经看到画面', () => {
+  let output: VideoFrameOutputCallback
+  vi.stubGlobal('VideoDecoder', class {
+    state = 'configured'
+    constructor(init: VideoDecoderInit) { output = init.output }
+    configure() {}
+    decode() {}
+    close() {}
+  })
+  vi.stubGlobal('EncodedVideoChunk', class {})
+  client.setTransport(false)
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.VideoFrame, 90, 0, 0, 0, 1, 0, 0, 1, 0x67, 0x4d, 0, 0x1f).buffer })
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Desktop, 1, 0, DesktopKind.Normal, 11, DesktopReason.None, 10, 0, 0, 0).buffer })
+  const close = vi.fn()
+  output!({ timestamp: 90000, displayWidth: 640, displayHeight: 480, close } as unknown as VideoFrame)
+  expect(close).toHaveBeenCalledOnce()
+  expect(agent.frames.some(f => f[0] === FrameType.DesktopSeen)).toBe(false)
+})
+
 it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），收到的 Desktop 帧交给页面', () => {
   const hellos = () => agent.frames.filter((f) => f[0] === FrameType.ViewerHello)
-  // 还不回 DesktopSeen：只说 FollowsDesktop，不说 AcksDesktop
-  expect(hellos()).toEqual([[FrameType.ViewerHello, ViewerFeatures.FollowsDesktop]])
+  expect(hellos()).toEqual([[FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop]])
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
   expect(hellos()).toHaveLength(2)

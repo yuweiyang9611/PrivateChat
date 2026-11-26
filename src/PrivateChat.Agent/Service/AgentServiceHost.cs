@@ -43,7 +43,7 @@ internal static class AgentServiceHost
     /// --test-desktop 文件（TestDesktop）= 假的输入桌面（工作进程每次都读这个 JSON 文件，见 FileDesktopProbe），测锁屏、UAC 时的暂停。
     /// </summary>
     public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath, string? TestElevated = null,
-        string? TestDesktop = null);
+        string? TestDesktop = null, PrivateChat.Contracts.Remote.SecureDesktopLevel Ceiling = SecureDesktopSettings.Default, int HoldFreshMs = 0, bool BusyPattern = false);
 
     public static int Run()
     {
@@ -79,6 +79,8 @@ internal static class AgentServiceHost
         {
             AgentLog.Info($"PrivateChat Agent {AgentService.Version} 服务启动{(dev is null ? "" : "（开发模式，不是真的服务）")}，数据目录 {dataDir}");
             if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
+            if (dev is null) ServiceFixups.AtStartup();
+            var settings = new SecureDesktopSettings(dev);
             var bridge = new HelperBridgeUi();
             var helpers = new HelperSupervisor(bridge, dev is null ? [] : ["--headless-ui", dataDir, "--consent", dev.Consent]);
             AgentService? agent = null;
@@ -87,15 +89,16 @@ internal static class AgentServiceHost
                 ConsoleLocked,
                 () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
             var hooks = new AgentHooks(
-                // 锁屏、UAC：这一步什么都不给（只有平常的桌面，和 0.8.13 一样；暂停时告诉控制端原因）
+                LocalCeiling: settings.Read,
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
-                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated,
-                        SecureDesktopGrant.None, dev?.TestDesktop),
-                    bridge, logDir),
+                    () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, dev?.BusyPattern ?? false, dev?.DryInputPath, dev?.TestElevated,
+                        TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0),
+                    bridge, logDir, SecureDesktopGrant.ForSession(request, settings.Read())),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
                 ApplyUpdate: ServiceUpdate.Begin);
             agent = new AgentService(new AgentOptions(dataDir, name, UsePattern: false, DryInputPath: null, Headless: true), bridge, hooks);
+            bridge.SecureDesktopChanged(settings.Read());
             bridge.DisplayChanged += agent.DisplayChanged;
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
             if (dev is not null && !AgentConfig.Load(dataDir).HasServer) bridge.AdminSetup(dev.Server);
@@ -104,7 +107,7 @@ internal static class AgentServiceHost
             ServiceUpdate.SignalReady();
             var run = agent.RunAsync(stop.Token);
             var ui = helpers.RunAsync(changes, stop.Token);
-            var admin = dev is null ? new AdminPipe(bridge, () => bridge.State).RunAsync(stop.Token) : Task.CompletedTask;
+            var admin = dev is null ? new AdminPipe(bridge, () => bridge.State, settings, agent.LocalCeilingChangedAsync).RunAsync(stop.Token) : Task.CompletedTask;
             try
             {
                 await run;

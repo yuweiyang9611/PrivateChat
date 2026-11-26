@@ -123,6 +123,23 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     /// 复制被拒（E_ACCESSDENIED：锁屏、UAC 提示）。是 true 时采集循环一般不再调 Capture，所以这里每 0.5 秒自己再试一次建复制，
     /// 能建了就变回 false（下一次 Capture 拿到整幅新画面）。不抛异常；试的时候发现不能再用了就返回 false，让下一次 Capture 抛出来换 GDI。
     /// </summary>
+    private bool _following;
+    internal bool Denied => _denied;
+    internal bool HasDesktopImage => _hasImage && _cleanState == Clean.Image;
+
+    internal void DesktopChanged()
+    {
+        _following = true;
+        Com.Release(ref _duplication);
+        _retryAt = 0;
+        _denied = _hasImage = _imageChanged = _pointerVisible = false;
+        _shape = null;
+        _drawn = _cursorTarget = Rectangle.Empty;
+        _cleanState = Clean.None;
+        _dirty.Clear();
+        _allDirty = _firstAcquire = true;
+    }
+
     public bool SecureDesktop
     {
         get
@@ -442,6 +459,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             Problem = $"AcquireNextFrame：{HResults.Describe(hr)}";
             if (hr == DxgiNative.DXGI_ERROR_ACCESS_LOST) CountLost();
             else (_interrupted, _lostCount) = (true, 0); // 安全桌面：拿不到画面的原因清楚了
+            if (_following && hr == DxgiNative.E_ACCESSDENIED) _denied = true;
             return false;
         }
         CaptureErrors.Check(hr, "AcquireNextFrame");

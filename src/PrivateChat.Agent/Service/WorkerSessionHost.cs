@@ -18,7 +18,7 @@ internal sealed class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
-    string logDir) : ISessionHost
+    string logDir, SecureDesktopGrant initialGrant) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -31,6 +31,36 @@ internal sealed class WorkerSessionHost(
     /// <summary>工作进程起在哪个 Windows 会话里（还没起时 None）。</summary>
     private volatile uint _session = ConsoleSession.None;
     private int _clipboardRefusedLogged;
+
+    private readonly Lock _authority = new();
+    private SecureDesktopGrant _grant = initialGrant;
+    private readonly SessionAudit _audit = new(request);
+
+    public async Task RestrictAsync(SecureDesktopGrant limit)
+    {
+        PipePeer? peer;
+        bool end;
+        SecureDesktopGrant next;
+        lock (_authority)
+        {
+            next = _grant.Restrict(limit);
+            if (next == _grant) return;
+            end = _grant.EndsWhenChangedTo(next, Request);
+            _grant = next;
+            peer = _peer;
+        }
+        try
+        {
+            if (peer is not null)
+                await peer.CallAsync("restrict", PipePeer.With(next), CallTimeout, _cts.Token);
+            if (end) Finish("远程上限已调低");
+        }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"工作进程没有确认新的远程上限：{ex.Message}");
+            Finish("工作进程没有确认新的远程上限");
+        }
+    }
 
     private volatile AgentSessionRequest _request = request;
     public AgentSessionRequest Request { get => _request; set => _request = value; }
@@ -72,9 +102,16 @@ internal sealed class WorkerSessionHost(
                 Finish($"工作进程 {ConnectTimeout.TotalSeconds:0} 秒没连上（退出码 {process.ExitCode?.ToString() ?? "还在跑"}）");
                 return;
             }
-            var peer = _peer = new PipePeer(channel, HandleAsync);
+            var peer = new PipePeer(channel, HandleAsync);
+            WorkerStart start;
+            lock (_authority)
+            {
+                _peer = peer;
+                start = startInfo() with { Request = Request, Grant = _grant };
+            }
+            _audit.Start(start.Grant!);
             var receive = peer.RunAsync(ct);
-            await peer.CallAsync("start", PipePeer.With(startInfo() with { Request = Request }), CallTimeout, ct);
+            await peer.CallAsync("start", PipePeer.With(start), CallTimeout, ct);
             var exited = process.WaitForExitAsync(ct);
             await Task.WhenAny(receive, exited);
             // 正常结束时工作进程先报 finished（通知）再退出；没报就没了 = 意外
@@ -92,6 +129,13 @@ internal sealed class WorkerSessionHost(
     {
         switch (cmd)
         {
+            case "secureFrame":
+                lock (_authority)
+                    return new JsonObject { ["see"] = !_finished.Task.IsCompleted && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt,
+                        Request.Mode, Request.Consent, _grant).See };
+            case "desktop":
+                _audit.Desktop(message["generation"]!.GetValue<int>(), (RemoteDesktopKind)message["kind"]!.GetValue<int>(), message["see"]!.GetValue<bool>());
+                return [];
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
@@ -119,6 +163,7 @@ internal sealed class WorkerSessionHost(
 
     public async ValueTask DisposeAsync()
     {
+        lock (_authority) _grant = SecureDesktopGrant.None;
         if (_peer is { } peer)
         {
             try { await peer.CallAsync("stop", null, TimeSpan.FromSeconds(8), CancellationToken.None); }
@@ -138,6 +183,7 @@ internal sealed class WorkerSessionHost(
         catch (Exception) { }
         if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
+        _audit.End();
         _cts.Dispose();
     }
 }

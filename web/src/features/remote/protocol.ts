@@ -54,7 +54,6 @@ export const DesktopFlags = { See: 1, Operate: 2, Sas: 4, Fresh: 8 } as const
 /**
  * 这个页面能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方在哪种界面上、为什么停了）。
  * AcksDesktop：画出了一段的新画面会回 DesktopSeen；被控端只给说过它的页面看、操作 Windows 安全界面。
- * 这个版本的页面还不回 DesktopSeen，不能说 AcksDesktop（说了以后它在 UAC 之后回到平常桌面时，点击会一直被被控端挡着）
  */
 export const ViewerFeatures = { FollowsDesktop: 1, AcksDesktop: 2 } as const
 

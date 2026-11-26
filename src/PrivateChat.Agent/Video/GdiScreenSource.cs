@@ -14,6 +14,16 @@ public sealed class GdiScreenSource : IFrameSource
 {
     public const string GdiName = "GDI";
 
+    private int _epoch = -1;
+    public int ContentEpoch { get; private set; } = -1;
+
+    public void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind)
+    {
+        _epoch = epoch;
+        ContentEpoch = -1;
+        FreeBitmap();
+    }
+
     private IntPtr _memDc;
     private IntPtr _bitmap;
     private IntPtr _oldBitmap;
@@ -39,16 +49,26 @@ public sealed class GdiScreenSource : IFrameSource
         var screenDc = Native.GetDC(IntPtr.Zero);
         try
         {
+            bool copied;
             if (width == b.Width && height == b.Height)
             {
-                Native.BitBlt(_memDc, 0, 0, width, height, screenDc, b.X, b.Y, Native.SRCCOPY);
+                copied = Native.BitBlt(_memDc, 0, 0, width, height, screenDc, b.X, b.Y, Native.SRCCOPY);
             }
             else
             {
                 Native.SetStretchBltMode(_memDc, Native.HALFTONE);
                 Native.SetBrushOrgEx(_memDc, 0, 0, IntPtr.Zero);
-                Native.StretchBlt(_memDc, 0, 0, width, height, screenDc, b.X, b.Y, b.Width, b.Height, Native.SRCCOPY);
+                copied = Native.StretchBlt(_memDc, 0, 0, width, height, screenDc, b.X, b.Y, b.Width, b.Height, Native.SRCCOPY);
             }
+            if (_epoch >= 0 && !copied)
+            {
+                ContentEpoch = -1;
+                var size = width * height * 4;
+                if (_buffer.Length < size) _buffer = new byte[size];
+                else Array.Clear(_buffer, 0, size);
+                return new CapturedFrame(_buffer, width, height, width * 4);
+            }
+            ContentEpoch = _epoch;
             DrawCursor(_memDc, b, width, height);
         }
         finally

@@ -208,10 +208,11 @@ export class RemoteRealtime {
   peak = 0
 
   private readonly sessionId: string
-  private readonly paint: (video: HTMLVideoElement, mediaMs: number | null) => void
+  private fastRttMs = 0
+  private readonly paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void
   private readonly on: RemoteRealtimeEvents
 
-  constructor(sessionId: string, paint: (video: HTMLVideoElement, mediaMs: number | null) => void, on: RemoteRealtimeEvents) {
+  constructor(sessionId: string, paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void, on: RemoteRealtimeEvents) {
     this.sessionId = sessionId
     this.paint = paint
     this.on = on
@@ -296,7 +297,7 @@ export class RemoteRealtime {
         this.lastTime = video.currentTime
         this.stall.frame(performance.now())
         this.framesSinceReport++
-        this.paint(video, this.mediaTimeOf(metadata))
+        this.paint(video, this.mediaTimeOf(metadata), perFrame ? metadata?.receiveTime ?? _now ?? performance.now() : Number.NEGATIVE_INFINITY, this.fastRttMs)
         if (!this.started) {
           this.started = true
           window.clearTimeout(this.firstTimer)
@@ -364,6 +365,7 @@ export class RemoteRealtime {
       return
     }
     if (this.closed || this.pc !== pc || framesDecoded < 0) return
+    this.fastRttMs = rttMs
     const now = performance.now()
     if (this.silence.sample(now, packets)) {
       this.fail('收不到对方的数据')

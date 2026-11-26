@@ -35,6 +35,20 @@ public sealed record SecureDesktopGrant(int? ServerLevel, SecureDesktopLevel Loc
     /// <summary>什么都不给：只有平常的桌面（和 0.8.13 一样）。</summary>
     public static readonly SecureDesktopGrant None = new((int)SecureDesktopLevel.None, SecureDesktopLevel.None, false, false, SecureDesktopLevel.None, false);
 
+    public static SecureDesktopGrant ForSession(AgentSessionRequest request, SecureDesktopLevel ceiling)
+        => new(request.SecureDesktopLevel, ceiling, request.AllowUac, false, SecureDesktopLevel.UacAlways, false);
+
+    public SecureDesktopGrant Restrict(SecureDesktopGrant limit) => this with
+    {
+        ServerLevel = Math.Min(ServerLevel ?? 0, limit.ServerLevel ?? 0),
+        LocalCeiling = (SecureDesktopLevel)Math.Min((int)LocalCeiling, (int)limit.LocalCeiling),
+        AllowUac = AllowUac && limit.AllowUac,
+    };
+
+    public bool EndsWhenChangedTo(SecureDesktopGrant next, AgentSessionRequest request)
+        => SecureDesktopRules.EndsOnLowering(SecureDesktopRules.Reachable(request.Mode, request.Consent, AllowUac, Effective),
+            SecureDesktopRules.Reachable(request.Mode, request.Consent, next.AllowUac, next.Effective));
+
     /// <summary>实际用的级别（三样里最低的）。不经管道传。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public SecureDesktopLevel Effective => SecureDesktopRules.Effective(ServerLevel, LocalCeiling, Cap);

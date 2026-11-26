@@ -23,7 +23,8 @@ internal sealed record AgentHooks(
     TelemetryEnvironment? Telemetry = null,
     Func<IReadOnlyList<ScreenInfo>>? Screens = null,
     Action<string, string, string>? ApplyUpdate = null,
-    Func<IReadOnlyList<string>>? Features = null);
+    Func<IReadOnlyList<string>>? Features = null,
+    Func<SecureDesktopLevel>? LocalCeiling = null);
 
 /// <summary>启动参数（Program 解析命令行）。</summary>
 public sealed record AgentOptions(string DataDir, string DeviceName, bool UsePattern, string? DryInputPath, bool Headless, bool BusyPattern = false);
@@ -33,7 +34,7 @@ public sealed record AgentOptions(string DataDir, string DeviceName, bool UsePat
 /// 没配置 → 要配置串；没令牌 → 设备码登记；有令牌 → 连 /hubs/agent 等远程请求（弹窗征求同意 / 无人值守直接开始），
 /// 会话期间显示红条，本机随时可以断开。令牌被吊销 → 回到设备码登记。
 /// </summary>
-public sealed class AgentService
+public sealed partial class AgentService
 {
     public static string Version => PretendVersion ?? typeof(AgentService).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0";
     /// <summary>自动化测试用（--pretend-version，只在 PRIVATECHAT_AGENT_TEST=1 时生效）：假装自己是个旧版本，好触发自动升级。</summary>
@@ -672,7 +673,7 @@ public sealed class AgentService
             var screens = list.Select(s => new AgentScreen(s.Bounds.Width, s.Bounds.Height, s.IsPrimary)).ToList();
             var mode = _hooks.SessionFactory is null ? "user" : "service";
             await hub.InvokeAsync(AgentHubEvents.Report, new AgentReport(Version, RuntimeInformation.OSDescription, screens,
-                mode, _hooks.Features?.Invoke() ?? []));
+                mode, _hooks.Features?.Invoke() ?? [], (int?)_hooks.LocalCeiling?.Invoke()));
         }
         catch (Exception ex)
         {
@@ -694,11 +695,11 @@ public sealed class AgentService
             {
                 // 重连补发和收紧通知可能交错。同一次远程只接受更低的上限。
                 if (request.Active)
-                    running.Request = running.Request with
+                    await RestrictRunningAsync(running, running.Request with
                     {
                         SecureDesktopLevel = Math.Min(running.Request.SecureDesktopLevel ?? 0, request.SecureDesktopLevel ?? 0),
                         AllowUac = running.Request.AllowUac && request.AllowUac,
-                    };
+                    });
                 return;
             }
             if (_runner is { } old && old.Id != request.SessionId) await StopRunnerCoreAsync(); // 服务端保证旧的已经结束
@@ -721,10 +722,10 @@ public sealed class AgentService
             _gate.Release();
         }
 
-        bool? answer;
+        ConsentAnswer? answer;
         try
         {
-            answer = await _ui.AskConsentAsync(request, consent.Token);
+            answer = await _ui.AskConsentAsync(request, OfferUac(request), consent.Token);
         }
         catch (OperationCanceledException)
         {
@@ -735,16 +736,16 @@ public sealed class AgentService
         try
         {
             using var api = new ServerApi(server);
-            var info = await api.ConsentAsync(request.SessionId, answer.Value, CancellationToken.None);
-            AgentLog.Info($"已{(answer.Value ? "同意" : "拒绝")} {request.ControllerName} 的远程请求");
-            if (answer.Value && info?.State == RemoteSessionState.Active)
+            if (await RecordLocalConsentAsync(request, answer, consent) is not { } allowUac) return;
+            var info = await api.ConsentAsync(request.SessionId, answer.Accept, CancellationToken.None, allowUac);
+            AgentLog.Info($"已{(answer.Accept ? "同意" : "拒绝")} {request.ControllerName} 的远程请求");
+            if (answer.Accept && info?.State == RemoteSessionState.Active)
             {
                 await _gate.WaitAsync();
                 try
                 {
                     // 同意之后、开始之前对方已经挂断（SessionEnded 先到了）：不再开红条
-                    if (_runner?.Id != request.SessionId && !_ended.Contains(request.SessionId) && !consent.IsCancellationRequested)
-                        StartRunner(request with { Active = true, SecureDesktopLevel = info.SecureDesktopLevel, AllowUac = info.AllowUac });
+                    await ApplyConsentResultAsync(request, info, allowUac, consent.Token);
                 }
                 finally
                 {
@@ -760,6 +761,7 @@ public sealed class AgentService
 
     private void StartRunner(AgentSessionRequest request)
     {
+        request = CheckLocalConsent(request);
         var runner = _hooks.SessionFactory?.Invoke(request, _server!) ?? new SessionRunner(request, _server!, CreateSource, ValidatedEncoders, CreateAudioSource, _input, _ui);
         _runner = runner;
         // 建截屏、问验证过的编码器（runner.Start 之后在采集线程上）之前再对一次指纹：连着服务器时装了新显卡驱动、换了显示器，
@@ -809,6 +811,7 @@ public sealed class AgentService
 
     private void MarkEnded(Guid id)
     {
+        ForgetLocalConsent(id);
         if (!_ended.Add(id)) return;
         _endedOrder.Enqueue(id);
         while (_endedOrder.Count > 64) _ended.Remove(_endedOrder.Dequeue());
@@ -900,6 +903,7 @@ public sealed class AgentService
     private async Task StopRunnerCoreAsync()
     {
         if (_runner is not { } runner) return;
+        ForgetLocalConsent(runner.Id);
         _runner = null;
         _ui.ShowBanner(null);
         _ui.SetState(_connectionState.State, _connectionState.Detail);

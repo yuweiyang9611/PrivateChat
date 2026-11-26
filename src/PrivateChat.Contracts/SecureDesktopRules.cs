@@ -24,6 +24,12 @@ public readonly record struct DesktopAccess(bool See, bool Operate)
 /// </summary>
 public static class SecureDesktopRules
 {
+    /// <summary>只认有效的 DWORD。缺失、类型不对或越界都按关闭处理。</summary>
+    public static SecureDesktopLevel FromRegistry(object? value) =>
+        value is int level and >= 0 and <= 3 ? (SecureDesktopLevel)level : SecureDesktopLevel.None;
+
+    public static bool NeedsInstallDefault(bool recorded, bool valueExists) => !recorded && !valueExists;
+
     /// <summary>服务器给的整数 → 级别（夹到 0..3；没给的、负数都是 None）。</summary>
     public static SecureDesktopLevel FromServer(int? level) => level switch
     {

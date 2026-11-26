@@ -82,8 +82,11 @@ internal sealed class DesktopFollower : IDesktopAttacher
     /// 跟上现在的输入桌面。返回 true = 线程已经在输入桌面上（<see cref="Current"/> 是它的名字）；
     /// false = 没跟上（打不开、不允许、SetThreadDesktop 失败），线程还在原来的桌面上，原因在 <see cref="Problem"/>。
     /// </summary>
+    public bool Busy { get; private set; }
+
     public bool EnsureAttached(Func<string, bool>? allow = null)
     {
+        Busy = false;
         if (Environment.CurrentManagedThreadId != _threadId) throw new InvalidOperationException("DesktopFollower 只能在建它的线程上用");
         var desktop = InputDesktop.Native.OpenInputDesktop(0, false, InputDesktop.Native.GENERIC_ALL);
         if (desktop == IntPtr.Zero)
@@ -113,6 +116,7 @@ internal sealed class DesktopFollower : IDesktopAttacher
         if (!InputDesktop.Native.SetThreadDesktop(desktop))
         {
             var error = Marshal.GetLastWin32Error();
+            Busy = error == 170;
             InputDesktop.Native.CloseDesktop(desktop);
             Problem = $"SetThreadDesktop({name})：{Describe(error)}";
             return false;

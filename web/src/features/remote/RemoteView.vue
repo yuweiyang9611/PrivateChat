@@ -10,7 +10,7 @@ import { RemoteClient, webCodecsSupported, type AudioState, type LineProblem, ty
 import { realtimeSupported } from './RemoteRealtime'
 import { audioSupported } from './RemoteAudio'
 import {
-  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopReason, desktopKindName, desktopReasonName, encode, Features, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint,
+  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, DesktopReason, desktopKindName, desktopReasonName, encode, Features, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint,
   normalizeVideoSettings, Quality, scanCodeOf, SpecialKey, StatsFlags, StatusCode, utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, WheelAccumulator,
   type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
@@ -140,6 +140,7 @@ const state = computed(() => session.value?.state)
 const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
 /** 暂停的遮罩上的提示：对方说了为什么停的用它的说法；没说、说的是"还不支持 / 认不出来 / 没人登录"或者不认识的，用默认的 */
 const DESKTOP_HINTS: Partial<Record<number, string>> = {
+  [DesktopReason.CannotFollow]: 'remote.viewer.desktopHints.cannotFollow',
   [DesktopReason.LocalOff]: 'remote.viewer.desktopHints.localOff',
   [DesktopReason.ServerOff]: 'remote.viewer.desktopHints.serverOff',
   [DesktopReason.NeedsUacConsent]: 'remote.viewer.desktopHints.needsUacConsent',
@@ -151,7 +152,9 @@ const pausedDesktop = computed(() => (desktop.value && !desktop.value.see ? desk
 const pausedHint = computed(() => t(DESKTOP_HINTS[pausedDesktop.value?.reason ?? -1] ?? 'remote.viewer.secureDesktopHint'))
 const targetDevice = computed(() => remote.devices.find((device) => device.id === session.value?.targetDeviceId))
 const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevice.value.agentMode === 'user')
-const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value)
+const securePrompt = computed(() => desktop.value?.kind === DesktopKind.SecurePrompt && desktop.value.see && !secureDesktop.value)
+const primary = computed(() => monitors.value.find(m => m.primary))
+const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value && (desktop.value?.operate ?? true))
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -349,7 +352,10 @@ function startClient(): void {
   lineProblem.value = null
   desktop.value = null
   const c = new RemoteClient(props.id, canvas.value, {
-    state: (s) => (link.value = s),
+    state: (s) => {
+      link.value = s
+      if (s === 'streaming' || s === 'waiting-agent') desktop.value = null
+    },
     config: (v) => {
       video.value = v
       features.value = v.features
@@ -381,10 +387,16 @@ function startClient(): void {
     },
     // 对方说在哪种界面上、为什么停了：暂停的遮罩照旧跟着状态（Status）走，这里只换上它说的原因
     desktop: (d) => {
-      if (client === c) desktop.value = d
+      if (client !== c) return
+      desktop.value = d
+      if (!d.operate) {
+        clearPendingInput()
+        textOpen.value = false
+        textValue.value = ''
+      }
     },
     clipboard: (text) => {
-      if (!control.value || client !== c) return
+      if (!control.value || client !== c || (desktop.value && desktop.value.kind !== DesktopKind.Normal)) return
       navigator.clipboard?.writeText(text).then(() => toast('success', t('remote.viewer.clipboardIn')), () => undefined)
     },
     ended: (why) => {
@@ -780,9 +792,15 @@ watch(textOpen, (open) => {
   <div ref="root" class="fixed inset-0 z-[2000] flex flex-col bg-black text-white" data-testid="remote-view">
     <!-- 工具栏 -->
     <header class="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2" style="background: #1c1a19">
-      <div class="min-w-0 flex-1 truncate text-sm">
+      <div class="min-w-0 text-sm" :class="securePrompt ? 'flex basis-full flex-wrap items-center gap-y-1' : 'flex-1 truncate'">
         <span class="font-medium">{{ session?.deviceName }}</span>
         <span v-if="session?.mode === 'View'" class="ml-2 rounded px-1.5 py-0.5 text-xs" style="background: #3a3530">{{ t('remote.viewer.viewOnly') }}</span>
+        <span v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt">
+          {{ t('remote.viewer.securePrompt') }} · {{ t('remote.viewer.securePromptHint') }}
+        </span>
+        <button v-if="securePrompt && primary && video && primary.index !== video.monitor" type="button" class="ml-2 text-xs underline" data-testid="remote-primary" @click="selectMonitor(primary.index)">
+          {{ t('remote.viewer.securePromptPrimary') }}
+        </button>
         <template v-if="!secureDesktop">
           <span
             v-if="statsText" class="ml-2 text-xs text-gray-400" :data-line="line" :title="statsTitle"

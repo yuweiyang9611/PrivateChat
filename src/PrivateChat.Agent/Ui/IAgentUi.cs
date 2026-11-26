@@ -4,6 +4,8 @@ using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent.Ui;
 
+public sealed record ConsentAnswer(bool Accept, bool AllowUac = false);
+
 public enum AgentState { NeedsSetup, Registering, Connecting, Online, InSession }
 
 /// <summary>Agent 的界面：托盘 + 窗口（<see cref="TrayUi"/>），或无界面模式（<see cref="HeadlessUi"/>，自动化测试用）。</summary>
@@ -25,6 +27,9 @@ public interface IAgentUi
 
     /// <summary>"XX 请求远程控制"：true 同意、false 拒绝、null 没回答（超时或请求被取消，ct 触发）。</summary>
     Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct);
+
+    async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
+        => await AskConsentAsync(request, ct) is { } accept ? new(accept) : null;
 
     /// <summary>屏幕顶部的红条"正在被 XX 远程控制 [断开]"（null 收起）。</summary>
     void ShowBanner(AgentSessionRequest? request);
@@ -81,6 +86,12 @@ public sealed class HeadlessUi(string dataDir, string? serverUrl, string consent
         var path = Path.Combine(dataDir, "problem.txt");
         if (problem is null) File.Delete(path);
         else File.WriteAllLines(path, [problem.Summary, problem.Advice, problem.Technical]);
+    }
+
+    public async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
+    {
+        if (consent == "accept-uac" && Service.SessionWorker.TestSeamsAllowed()) return new(true, offerUac);
+        return await AskConsentAsync(request, ct) is { } accept ? new(accept) : null;
     }
 
     public async Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)

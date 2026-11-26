@@ -64,6 +64,9 @@ internal static class Installer
                     MessageBox.Show($"卸载没有完成：{ex.Message}", Title);
                 }
                 return 0;
+            case "--secure-desktop":
+                Application.Run(new SecureDesktopForm());
+                return 0;
             case "--configure":
                 Application.Run(new ConfigureForm());
                 return 0;
@@ -113,6 +116,7 @@ internal static class Installer
         File.WriteAllText(InstallInfoPath, info.ToJsonString());
         SasPolicy.Write(SasPolicy.Allowing(info["sasOriginal"]?.GetValue<int?>()));
 
+        ServiceFixups.Apply();
         progress("安装服务……");
         var commandLine = $"{SessionLauncher.Quote(ServicePaths.ProgramExe)} --service";
         if (!ServiceControl.Exists(ServicePaths.ServiceName))
@@ -188,6 +192,7 @@ internal static class Installer
         {
             AgentLog.Error("还原 SoftwareSASGeneration 失败", ex);
         }
+        ServiceFixups.Remove();
         Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false);
         try
         {
@@ -270,7 +275,7 @@ internal static class Installer
             {
                 AutoSize = true,
                 MaximumSize = new Size(520, 0),
-                Text = "把远程协助装成系统服务：以后锁屏、弹出管理员确认（UAC）时家人也能远程帮忙，开机还没登录也在线。\r\n\r\n" +
+                Text = "把远程协助装成系统服务：默认允许管理员确认和锁屏。目前管理员确认只能看，锁屏时暂停。以后可以在右下角托盘菜单里改。\r\n\r\n" +
                        "在 PrivateChat 网页上打开「设备」→「添加电脑」，复制配置串粘贴到下面（已经添加过的电脑也要粘一次，装好后要在网页上再输一次设备码）：",
             });
             _setup.Text = setup ?? "";

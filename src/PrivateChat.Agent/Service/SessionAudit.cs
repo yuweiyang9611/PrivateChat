@@ -1,0 +1,68 @@
+using PrivateChat.Agent.Platform;
+using PrivateChat.Agent.Session;
+using PrivateChat.Contracts.Remote;
+
+namespace PrivateChat.Agent.Service;
+
+internal sealed class SessionAudit(AgentSessionRequest request)
+{
+    private readonly Lock _sync = new();
+    private bool _ended;
+    private int _generation = -1;
+    private long? _entered;
+    private bool _seeing;
+
+    internal static void Write(string message)
+    {
+        if (SessionLauncher.CurrentUserOnly) AgentLog.Info($"事件日志：{message}");
+        else EventLogWriter.Write(message);
+    }
+
+    public void Start(SecureDesktopGrant grant)
+    {
+        var mode = request.Mode == RemoteSessionMode.View ? "只看" : "控制";
+        var consent = request.Consent == RemoteConsentType.Prompt ? "本机同意" : "PIN 或免同意";
+        Write($"远程 {request.SessionId} 开始：{request.ControllerName}，{mode}，{consent}，" +
+            $"勾选管理员确认：{(grant.AllowUac ? "是" : "否")}，服务器上限 {grant.ServerLevel}，本机上限 {(int)grant.LocalCeiling}，本版本上限 {(int)grant.Cap}");
+    }
+
+    public void Desktop(int generation, RemoteDesktopKind kind, bool see)
+    {
+        lock (_sync)
+        {
+            if (_ended || generation <= _generation) return;
+            _generation = generation;
+            if (kind != RemoteDesktopKind.SecurePrompt)
+            {
+                Leave();
+                return;
+            }
+            var state = see ? "只能看" : "已暂停";
+            if (_entered is null)
+            {
+                _entered = Environment.TickCount64;
+                Write($"远程 {request.SessionId} 进入 Windows 安全界面，{state}");
+            }
+            else if (_seeing != see) Write($"远程 {request.SessionId} 在 Windows 安全界面{state}");
+            _seeing = see;
+        }
+    }
+
+    private void Leave()
+    {
+        if (_entered is not { } entered) return;
+        _entered = null;
+        Write($"远程 {request.SessionId} 离开 Windows 安全界面，停留 {(Environment.TickCount64 - entered) / 1000} 秒");
+    }
+
+    public void End()
+    {
+        lock (_sync)
+        {
+            if (_ended) return;
+            _ended = true;
+            Leave();
+            Write($"远程 {request.SessionId} 结束");
+        }
+    }
+}

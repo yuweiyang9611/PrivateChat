@@ -448,9 +448,10 @@ export default {
     serviceMode: '系统服务',
     userMode: '只在一个 Windows 账户里运行',
     unknownMode: '未知（远程协助程序版本较旧）',
-    serviceSwitchHint: '弹出管理员确认（UAC）时这边看不到。想让家人能帮着点：在那台电脑右下角的托盘图标上点右键，选「装成系统服务…」。',
+    serviceSwitchHint: '弹出管理员确认（UAC）时这边看不到。想让家人能看到提示：在那台电脑右下角的托盘图标上点右键，选「装成系统服务…」。',
     secureSettings: '锁屏和管理员确认（UAC）时',
     secureFollow: '跟那台电脑的设置（现在：{level}）',
+    secureSeeOnly: '这个版本可以查看管理员确认，需要电脑前的人点击。锁屏时暂停。',
     secureCeilingHint: '要先在那台电脑上打开（右下角托盘菜单）',
     secureLevel: {
       None: '都不允许',
@@ -530,11 +531,15 @@ export default {
       again: '再试一次',
       unsupported: '这个浏览器不能显示远程画面，请用最新的 Chrome、Edge 或 Safari。',
       secureDesktop: '远程画面与操作已暂停',
+      securePrompt: '对方电脑：Windows 安全提示（管理员确认）',
+      securePromptHint: '现在只能看，请告诉对方点哪个',
+      securePromptPrimary: '管理员确认一般在主显示器上：切过去',
       secureDesktopHint: '请对方在电脑上解锁或处理 Windows 安全提示。回到桌面后会自动恢复。',
       userModePaused: '这台电脑的远程协助没装成系统服务，弹出管理员确认（UAC）或锁屏时这边看不到，也点不了。',
       serviceSwitchHint: '可以请对方在托盘图标上点右键 →「装成系统服务…」。',
       // 对方电脑说了为什么停的（装成系统服务的远程协助程序才会说）
       desktopHints: {
+        cannotFollow: '暂时看不到这个 Windows 界面，正在重试。请对方在电脑上处理。',
         localOff: '这台电脑没打开「锁屏和管理员确认时也能远程」，请对方在电脑上处理。',
         serverOff: '电脑的主人在网页上关掉了这个功能。',
         needsUacConsent: '对方同意时没有勾「也允许处理管理员确认（UAC）」，请对方在电脑上点「是」或「否」。',

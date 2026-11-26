@@ -41,6 +41,22 @@ public interface IAdapterAwareSource
 /// </summary>
 internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySet<string> validatedOutputs) : IFrameSource, IAdapterAwareSource
 {
+    internal const string TemporaryGdi = "GDI（Windows 安全界面上）";
+    private int _epoch = -1;
+    private bool _secure;
+    private bool _temporaryGdi;
+    public int ContentEpoch { get; private set; } = -1;
+
+    public void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind)
+    {
+        _epoch = epoch;
+        ContentEpoch = -1;
+        _secure = kind == PrivateChat.Contracts.Remote.RemoteDesktopKind.SecurePrompt;
+        _temporaryGdi = false;
+        _dxgi?.DesktopChanged();
+        _gdi.DesktopChanged(epoch, kind);
+    }
+
     private const string NotValidated = "GDI（探测还没验证过这块显示器的桌面复制）";
 
     private readonly GdiScreenSource _gdi = new();
@@ -56,7 +72,7 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
     public string Name => _name;
 
     /// <summary>用着桌面复制、而且它被拒了（锁屏、UAC）。GDI 看不出来（截到的是黑屏），采集循环另外查输入桌面。</summary>
-    public bool SecureDesktop => _usingDxgi && _dxgi is { } dxgi && dxgi.SecureDesktop;
+    public bool SecureDesktop => _usingDxgi && _dxgi is { } dxgi && (_epoch < 0 ? dxgi.SecureDesktop : dxgi.Denied);
 
     public int AdapterVendorId(ScreenInfo screen)
     {
@@ -87,6 +103,8 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
             {
                 _dxgi ??= new DxgiScreenSource();
                 var frame = _dxgi.Capture(screen, width, height);
+                if (_secure && _dxgi.Denied) throw new CaptureFallbackException("Windows 安全界面上不能复制桌面");
+                if (_dxgi.HasDesktopImage) ContentEpoch = _epoch;
                 _usingDxgi = true;
                 SetName(_dxgi.Name);
                 return frame;
@@ -94,23 +112,34 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
             catch (Exception ex)
             {
                 // 不管是哪种错，桌面复制在这次远程里都不再用了：GDI 总能截
-                _broken = ex is CaptureFallbackException ? ex.Message : $"{ex.GetType().Name}：{ex.Message}";
-                AgentLog.Warn($"桌面复制不能用了，这次远程改用 GDI 截屏：{_broken}");
+                if (_secure) _temporaryGdi = true;
+                else
+                {
+                    _broken = ex is CaptureFallbackException ? ex.Message : $"{ex.GetType().Name}：{ex.Message}";
+                    AgentLog.Warn($"桌面复制不能用了，这次远程改用 GDI 截屏：{_broken}");
+                }
                 try { _dxgi?.Dispose(); }
                 catch (Exception) { }
                 _dxgi = null;
-                reason = Unavailable(_broken);
+                reason = _temporaryGdi ? TemporaryGdi : Unavailable(_broken!);
             }
         }
         _usingDxgi = false;
         SetName(reason ?? GdiScreenSource.GdiName);
-        return _gdi.Capture(screen, width, height);
+        var captured = _gdi.Capture(screen, width, height);
+        ContentEpoch = _gdi.ContentEpoch;
+        return captured;
     }
 
     /// <summary>这块显示器用不用桌面复制；不用时 reason 是要显示的名字（选了 gdi 时 null，就叫"GDI"）。</summary>
     private bool WantDxgi(ScreenInfo screen, out string? reason)
     {
         reason = null;
+        if (_temporaryGdi)
+        {
+            reason = TemporaryGdi;
+            return false;
+        }
         if (mode == ScreenCaptures.CaptureMode.Gdi) return false;
         if (_broken is not null)
         {

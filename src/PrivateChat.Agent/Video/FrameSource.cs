@@ -29,6 +29,9 @@ public sealed class CapturedFrame(byte[] data, int width, int height, int stride
 
 public interface IFrameSource : IDisposable
 {
+    void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind) { }
+    int ContentEpoch => -1;
+
     IReadOnlyList<ScreenInfo> Screens();
 
     /// <summary>采集一块显示器，缩放到 width × height（调用方按 <see cref="FrameGeometry.Fit"/> 算好）。</summary>
