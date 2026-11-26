@@ -1,0 +1,192 @@
+using PrivateChat.Agent.Service;
+using PrivateChat.Agent;
+using PrivateChat.Agent.Telemetry;
+using System.Text.Json;
+using static PrivateChat.Agent.Service.SafeDirectoryRules;
+
+namespace PrivateChat.Api.Tests;
+
+public sealed class InstallRulesTests
+{
+    private const string User = "S-1-5-21-1-2-3-1001";
+    private const string CreatorOwner = "S-1-3-0";
+    private static readonly DirectoryAce Admin = Allow(Admins);
+    private static readonly DirectoryAce Sys = Allow(SafeDirectoryRules.System);
+
+    private static DirectoryAce Allow(string sid) => new(sid, PlainAllow: true, FullControl: true, InheritsToChildren: true);
+
+    [Theory]
+    [InlineData(Admins, false, true, "Ok")]
+    [InlineData(SafeDirectoryRules.System, false, true, "Ok")]
+    [InlineData(TrustedInstaller, false, true, "Ok")]
+    [InlineData(TrustedInstaller, false, false, "MoveAside")]
+    [InlineData(Admins, true, true, "MoveAside")]
+    [InlineData(SafeDirectoryRules.System, true, false, "MoveAside")]
+    [InlineData(User, false, true, "MoveAside")]
+    [InlineData(User, false, false, "MoveAside")]
+    [InlineData(CreatorOwner, false, true, "MoveAside")]
+    [InlineData(null, false, true, "MoveAside")]
+    public void Owner_link_and_protection_determine_verdict(string? owner, bool link, bool protect, string expected)
+        => Assert.Equal(expected, Verdict(owner, link, protect, [Sys, Admin]).ToString());
+
+    [Fact]
+    public void Protected_acl_must_contain_exactly_two_inheritable_full_control_allows()
+    {
+        DirectoryAce[][] repair =
+        [
+            [], [Admin], [Sys, Sys], [Admin, Admin], [Sys, Admin, Allow(User)], [Sys, Admin, Allow(CreatorOwner)],
+            [Sys, Allow(CreatorOwner)], [Sys, Admin with { PlainAllow = false }], [Sys, Admin with { FullControl = false }],
+            [Sys, Admin with { InheritsToChildren = false }], [Sys, default],
+        ];
+        foreach (var acl in repair)
+            Assert.Equal(DirectoryVerdict.MoveAside, Verdict(Admins, false, true, acl));
+        Assert.Equal(DirectoryVerdict.Ok, Verdict(Admins, false, true, [Admin, Sys]));
+    }
+
+    [Theory]
+    [InlineData(null, true, true, false)]
+    [InlineData("somewhere else", true, true, false)]
+    [InlineData("previous --service --extra", true, true, false)]
+    [InlineData("PREVIOUS --service", true, true, true)]
+    [InlineData("previous --service", false, true, false)]
+    [InlineData("previous --service", true, false, false)]
+    public void Carry_requires_independent_registration_and_both_directory_handles(string? image, bool root, bool agent, bool carry)
+        => Assert.Equal(carry, PreviousInstall(image, "previous --service",
+            root ? DirectoryVerdict.Ok : DirectoryVerdict.MoveAside, agent ? DirectoryVerdict.Ok : DirectoryVerdict.MoveAside));
+
+    [Theory]
+    [InlineData("config.json", true)]
+    [InlineData("install.json", true)]
+    [InlineData("update-failed.json", true)]
+    [InlineData("pending-update-status.json", true)]
+    [InlineData("telemetry.json", false)]
+    [InlineData("runtime", false)]
+    [InlineData("logs", false)]
+    [InlineData("config.json.tmp", false)]
+    [InlineData("../config.json", false)]
+    public void Only_durable_records_are_carried(string name, bool expected)
+        => Assert.Equal(expected, CarryFile(name, true, 1, Admins, [new(Admins, false, -1), new(SafeDirectoryRules.System, false, -1)]));
+
+    [Theory]
+    [InlineData(0x2)]
+    [InlineData(0x4)]
+    [InlineData(0x10)]
+    [InlineData(0x40)]
+    [InlineData(0x100)]
+    [InlineData(0x10000)]
+    [InlineData(0x40000)]
+    [InlineData(0x80000)]
+    [InlineData(0x40000000)]
+    [InlineData(0x10000000)]
+    public void Write_grants_to_other_sids_disqualify_files(int mask)
+    {
+        Assert.False(CarryFile("config.json", true, 1, Admins, [new(User, false, mask)]));
+        Assert.False(CarryFile("config.json", true, 1, Admins, [new(CreatorOwner, false, mask)]));
+        Assert.True(CarryFile("config.json", true, 1, Admins, [new(User, true, mask), new(User, false, 0x120089)]));
+    }
+
+    [Fact]
+    public void Personal_owners_multiple_links_special_files_and_unknown_or_null_acl_fail_closed()
+    {
+        Assert.False(CarryFile("config.json", true, 1, User, []));
+        Assert.False(CarryFile("config.json", true, 2, Admins, []));
+        Assert.False(CarryFile("config.json", false, 1, Admins, []));
+        Assert.False(CarryFile("config.json", true, 1, Admins, null));
+        Assert.False(CarryFile("config.json", true, 1, Admins, [default]));
+    }
+
+    [Fact]
+    public void Program_files_allow_helper_reads_and_windows_inheritance()
+    {
+        FileAce[] installed = [new(Admins, false, -1), new(TrustedInstaller, false, -1),
+            new(CreatorOwner, false, -1, InheritOnly: true), new("S-1-5-32-545", false, 0x1200a9)];
+        Assert.True(ProgramAccess(Admins, installed));
+        Assert.False(ProgramAccess(User, installed));
+        Assert.False(ProgramAccess(Admins, [.. installed, new(User, false, 2)]));
+        Assert.False(ProgramAccess(Admins, [new(CreatorOwner, false, -1)]));
+        Assert.False(ProgramAccess(Admins, null));
+    }
+
+    [Theory]
+    [InlineData("null", null)]
+    [InlineData("-1", null)]
+    [InlineData("0", 0)]
+    [InlineData("1", 1)]
+    [InlineData("2", 2)]
+    [InlineData("3", 3)]
+    [InlineData("4", null)]
+    [InlineData("4294967295", null)]
+    [InlineData("\"3\"", null)]
+    public void Saved_policy_is_null_or_a_valid_value(string json, int? expected)
+    {
+        Assert.Equal(expected, InstallRecord.Read("{\"sasOriginal\":" + json + "}").Original);
+        Assert.Equal(expected, InstallRecord.Read(InstallRecord.Write(expected, "0.8.13")).Original);
+    }
+
+    [Fact]
+    public void Rewriting_config_keeps_encrypted_fields_and_drops_old_plaintext_and_unknown_fields()
+    {
+        var config = AgentConfig.Parse("""{"ServerUrl":"https://example.invalid","DeviceTokenProtected":"AQID","DeviceToken":"old","other":true}""");
+        using var fresh = new MemoryStream();
+        config.Save(fresh);
+        fresh.Position = 0;
+        using var doc = JsonDocument.Parse(fresh);
+        var written = doc.RootElement;
+        Assert.Equal("AQID", written.GetProperty("DeviceTokenProtected").GetString());
+        Assert.True(config.HasServer);
+        Assert.False(written.TryGetProperty("DeviceToken", out _));
+        Assert.False(written.TryGetProperty("other", out _));
+        Assert.Throws<JsonException>(() => AgentConfig.Parse("null"));
+    }
+
+    [Fact]
+    public void Update_records_round_trip_only_the_product_fields()
+    {
+        var failure = FailedUpdate.Parse("""{"version":"0.8.13-beta","at":"2026-01-01T00:00:00Z","unknown":1}""");
+        Assert.Equal(failure, FailedUpdate.Parse(JsonSerializer.Serialize(failure)));
+        Assert.DoesNotContain("unknown", JsonSerializer.Serialize(failure));
+        var device = Guid.NewGuid();
+        var pending = new PendingUpdateStatus(device, new string('F', 64),
+            new(Guid.NewGuid(), DateTimeOffset.UtcNow, "manual", "0.8.13", null, "up-to-date", 1, null, null));
+        Assert.Equal(pending, PendingUpdateStatus.Parse(JsonSerializer.Serialize(pending)));
+        Assert.Throws<JsonException>(() => PendingUpdateStatus.Parse(JsonSerializer.Serialize(pending with { OriginHash = "bad" })));
+        Assert.Throws<JsonException>(() => FailedUpdate.Parse("{}"));
+        Assert.Throws<JsonException>(() => InstallRecord.Read("{}"));
+    }
+
+    [Theory]
+    [InlineData("", "logs", true, true)]
+    [InlineData("", "stranger", false, false)]
+    [InlineData("", "telemetry-probe-123.json", true, false)]
+    [InlineData("logs", "worker-123.log.old", true, false)]
+    [InlineData("logs", "other.log", false, false)]
+    [InlineData("runtime", "PrivateChat.Agent", true, true)]
+    [InlineData("runtime", "other", false, false)]
+    [InlineData("runtime/PrivateChat.Agent", "01234567ab-_", true, true)]
+    [InlineData("runtime/PrivateChat.Agent", "1a2b", true, true)]
+    [InlineData("runtime/PrivateChat.Agent", "unrelated", false, false)]
+    [InlineData("update", "PrivateChat.Agent-0.8.13.exe.part", true, false)]
+    public void Uninstall_only_descends_through_product_names(string scope, string name, bool expected, bool folder)
+    {
+        Assert.Equal(expected, InstallFiles.Known(scope, name, out var directory));
+        Assert.Equal(folder, directory);
+    }
+
+    [Theory]
+    [InlineData(InstallerExit.Ok, 0, "操作已完成")]
+    [InlineData(99, 99, "操作没有完成")]
+    [InlineData(InstallerExit.Failed, 1, "操作没有完成")]
+    [InlineData(InstallerExit.Usage, 2, "命令参数不对")]
+    [InlineData(InstallerExit.Signature, 3, "发布签名不对，没有安装")]
+    [InlineData(InstallerExit.Cancelled, 4, "已取消")]
+    [InlineData(InstallerExit.HandoverFailed, 5, "没能把设置交给系统服务")]
+    [InlineData(InstallerExit.ServiceStartFailed, 6, "系统服务没能启动")]
+    [InlineData(InstallerExit.NotElevated, 7, "要管理员同意才能继续")]
+    [InlineData(InstallerExit.OtherDevice, 8, "系统服务已经添加为另一台设备")]
+    [InlineData(InstallerExit.DirectoryUntrusted, 9, "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成")]
+    public void Exit_codes_and_messages_are_stable(int code, int expected, string message)
+    {
+        Assert.Equal(expected, code);
+        Assert.Equal(message, InstallerExit.Message(code));
+    }
+}

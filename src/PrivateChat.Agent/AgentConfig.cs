@@ -28,7 +28,7 @@ public sealed class AgentConfig
         {
             if (!File.Exists(path)) return new();
             var text = File.ReadAllText(path);
-            var config = JsonSerializer.Deserialize<AgentConfig>(text) ?? new();
+            var config = Parse(text);
             // 旧版本把解密后的令牌也写进了文件：读到就立刻重写一遍，去掉明文
             using (var doc = JsonDocument.Parse(text))
                 if (doc.RootElement.TryGetProperty("DeviceToken", out _) || doc.RootElement.TryGetProperty("AccessClientSecret", out _))
@@ -41,6 +41,10 @@ public sealed class AgentConfig
             return new();
         }
     }
+
+    internal static AgentConfig Parse(string text) => JsonSerializer.Deserialize<AgentConfig>(text) ?? throw new JsonException("配置是空的");
+
+    internal void Save(Stream file) => JsonSerializer.Serialize(file, this, Json);
 
     public void Save(string dir)
     {
@@ -193,6 +197,7 @@ public static class AgentLog
     }
 
     public static void Info(string message) => Write("INF", message);
+    internal static void CloseFile() { lock (Gate) _path = null; }
     public static void Warn(string message) => Write("WRN", message);
     public static void Error(string message, Exception? ex = null) => Write("ERR", ex is null ? message : $"{message}：{ex}");
 
@@ -202,7 +207,7 @@ public static class AgentLog
         lock (Gate)
         {
             if (_console) Console.WriteLine(line);
-            if (_path is null) return;
+            if (_path is null) { System.Diagnostics.Trace.WriteLine(line); return; }
             // 写不进日志不能把调用的线程带崩（有些调用来自别的库的线程，异常漏出去整个程序就退了）
             try { File.AppendAllText(_path, line + Environment.NewLine); }
             catch (Exception) { }

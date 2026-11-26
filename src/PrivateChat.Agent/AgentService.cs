@@ -22,7 +22,8 @@ internal sealed record AgentHooks(
     Func<AgentSessionRequest, ServerInfo, ISessionHost>? SessionFactory = null,
     TelemetryEnvironment? Telemetry = null,
     Func<IReadOnlyList<ScreenInfo>>? Screens = null,
-    Action<string, string, string>? ApplyUpdate = null);
+    Action<string, string, string>? ApplyUpdate = null,
+    Action<Guid?>? DeviceChanged = null);
 
 /// <summary>启动参数（Program 解析命令行）。</summary>
 public sealed record AgentOptions(string DataDir, string DeviceName, bool UsePattern, string? DryInputPath, bool Headless, bool BusyPattern = false);
@@ -54,6 +55,13 @@ public sealed class AgentService
     /// <summary>新版本已经启动、自己正要退出：新来的请求不接了（新版本连上服务器时会收到补发的）。</summary>
     private volatile bool _updating;
     private AgentConfig _config;
+    internal Guid? PairedDeviceId => _config.DeviceToken.Length > 0 ? _config.DeviceId : null;
+
+    internal void NotifyDeviceChanged(Guid? id)
+    {
+        try { _hooks.DeviceChanged?.Invoke(id); }
+        catch (Exception ex) { AgentLog.Warn($"没能记录服务的设备编号：{ex.Message}"); }
+    }
     private ServerInfo? _server;
     private ISessionHost? _runner;
     private readonly AgentHooks _hooks;
@@ -161,11 +169,13 @@ public sealed class AgentService
                         continue;
                     }
                     setupError = null;
+                    bool changedServer;
                     await _gate.WaitAsync(ct);
                     try
                     {
                         if (_updating) return;
-                        if (url != _config.ServerUrl) _config = new AgentConfig();
+                        changedServer = url != _config.ServerUrl;
+                        if (changedServer) _config = new AgentConfig();
                         _config.ServerUrl = url;
                         _config.AccessClientId = id ?? "";
                         _config.AccessClientSecret = secret ?? "";
@@ -173,6 +183,7 @@ public sealed class AgentService
                         _updateSettings ??= new CancellationTokenSource();
                     }
                     finally { _gate.Release(); }
+                    if (changedServer) NotifyDeviceChanged(null);
                 }
                 if (_config.DeviceToken.Length == 0)
                 {
@@ -187,6 +198,7 @@ public sealed class AgentService
                     _config.DeviceId = null;
                     _updateStatus?.Forget();
                     _config.Save(_options.DataDir);
+                    NotifyDeviceChanged(null);
                 }
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && reset.IsCancellationRequested)
@@ -512,6 +524,7 @@ public sealed class AgentService
                     _config.DeviceToken = token;
                     _config.DeviceId = poll.DeviceId;
                     _config.Save(_options.DataDir);
+                    NotifyDeviceChanged(poll.DeviceId);
                     _ui.ShowDeviceCode(null, null);
                     if (!_options.Headless) Autostart.EnableOnFirstRegistration(_options.DataDir);
                     AgentLog.Info($"已添加到家庭：设备 {poll.DeviceId}");

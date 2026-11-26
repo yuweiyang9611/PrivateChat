@@ -94,8 +94,10 @@ internal static class AgentServiceHost
                     bridge, logDir),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
-                ApplyUpdate: ServiceUpdate.Begin);
+                ApplyUpdate: ServiceUpdate.Begin,
+                DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null));
             agent = new AgentService(new AgentOptions(dataDir, name, UsePattern: false, DryInputPath: null, Headless: true), bridge, hooks);
+            agent.NotifyDeviceChanged(agent.PairedDeviceId);
             bridge.DisplayChanged += agent.DisplayChanged;
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
             if (dev is not null && !AgentConfig.Load(dataDir).HasServer) bridge.AdminSetup(dev.Server);

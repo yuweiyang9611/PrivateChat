@@ -43,6 +43,13 @@ internal static class ServiceControl
 
     public static bool Exists(string name) => State(name) is not null;
 
+    internal static void SetStartType(string name, uint startType, string? image = null)
+    {
+        using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
+        if (!Native.ChangeServiceConfigW(service.Handle, Native.SERVICE_NO_CHANGE, startType, Native.SERVICE_NO_CHANGE,
+                image, null, IntPtr.Zero, null, null, null, null)) throw Failed($"ChangeServiceConfig({name})");
+    }
+
     /// <summary>服务现在的状态（1 停止、2 正在启动、3 正在停止、4 运行中……）；没有这个服务时 null。普通用户也能查。</summary>
     public static int? State(string name)
     {
@@ -249,7 +256,7 @@ internal static class SasPolicy
     public static int? Read()
     {
         using var key = Registry.LocalMachine.OpenSubKey(KeyPath);
-        return key?.GetValue(ValueName) is int value ? value : null;
+        return Service.InstallRecord.SasOriginal(key?.GetValue(ValueName) as int?);
     }
 
     /// <summary>写回某个值；null = 删掉（回到没设）。要管理员 / SYSTEM。</summary>

@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using PrivateChat.Agent.Platform;
 
 namespace PrivateChat.Agent.Service;
@@ -132,7 +131,7 @@ internal static class ServiceUpdate
             if (File.Exists(bad)) File.Delete(bad);
             File.Move(target, bad);
             File.Move(old, target);
-            File.WriteAllText(FailedPath, JsonSerializer.Serialize(new JsonObject { ["version"] = version, ["at"] = DateTimeOffset.Now.ToString("O") }));
+            File.WriteAllText(FailedPath, JsonSerializer.Serialize(new FailedUpdate(version, DateTimeOffset.Now)));
         }
         catch (Exception ex)
         {
@@ -173,9 +172,9 @@ internal static class ServiceUpdate
         try
         {
             if (!File.Exists(FailedPath)) return null;
-            var failed = JsonNode.Parse(File.ReadAllText(FailedPath));
-            if (failed?["version"]?.GetValue<string>() != version) return null;
-            var at = DateTimeOffset.Parse(failed["at"]!.GetValue<string>());
+            var failed = FailedUpdate.Parse(File.ReadAllText(FailedPath));
+            if (failed.Version != version) return null;
+            var at = failed.At;
             return DateTimeOffset.Now - at < SkipFailedFor ? at : null;
         }
         catch (Exception)

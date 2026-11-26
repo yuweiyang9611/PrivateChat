@@ -93,7 +93,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             else if (_state == AgentState.Registering) _codeForm?.ShowAndActivate();
         };
 
-        _hotkey = new HotkeyWindow(() => DisconnectRequested?.Invoke());
+        _hotkey = new HotkeyWindow(() => DisconnectRequested?.Invoke(), serviceMode);
     }
 
     private static bool SafeAutostart()
@@ -663,17 +663,30 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         private const int WM_HOTKEY = 0x0312, Id = 0x5043;
         private const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
         private readonly Action _pressed;
+        private System.Windows.Forms.Timer? _retry;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint vk);
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
 
-        public HotkeyWindow(Action pressed)
+        public HotkeyWindow(Action pressed, bool retry)
         {
             _pressed = pressed;
             CreateHandle(new CreateParams());
-            if (!RegisterHotKey(Handle, Id, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.Q))
-                AgentLog.Warn("快捷键 Ctrl+Alt+Shift+Q 注册失败（被别的程序占用了），仍可以点红条上的「断开」");
+            if (Register()) return;
+            AgentLog.Warn("快捷键 Ctrl+Alt+Shift+Q 注册失败（被别的程序占用了），仍可以点红条上的「断开」");
+            if (!retry) return;
+            _retry = new System.Windows.Forms.Timer { Interval = 5000 };
+            _retry.Tick += (_, _) =>
+            {
+                if (!Register()) return;
+                _retry?.Dispose();
+                _retry = null;
+                AgentLog.Info("快捷键 Ctrl+Alt+Shift+Q 已经可以用了");
+            };
+            _retry.Start();
         }
+
+        private bool Register() => Handle != IntPtr.Zero && RegisterHotKey(Handle, Id, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.Q);
 
         protected override void WndProc(ref Message m)
         {
@@ -683,7 +696,8 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
 
         public void Dispose()
         {
-            UnregisterHotKey(Handle, Id);
+            _retry?.Dispose();
+            if (Handle != IntPtr.Zero) UnregisterHotKey(Handle, Id);
             DestroyHandle();
         }
     }
