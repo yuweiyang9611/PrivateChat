@@ -108,6 +108,7 @@ function startAgent(dir, consent, source = 'pattern', extraEnv = {}, extraArgs =
   if (source === 'pattern') args.push('--source', 'pattern', '--dry-input', inputLog)
   else args.push('--dry-input', inputLog) // 真实屏幕也不注入真实键鼠
   const env = { ...process.env, PRIVATECHAT_AGENT_TEST: '1' }
+  if (SERVICE_DEV) env.PRIVATECHAT_AGENT_TEST_SERVICE_STATE = path.join(dir, 'service-state')
   // 快速线路：只在 --realtime 时开；开的时候故意丢 2% 的画面包，看重发管不管用
   if (REALTIME) env.PRIVATECHAT_AGENT_TEST_RTP_DROP = '0.02'
   else env.PRIVATECHAT_AGENT_REALTIME = 'off'
@@ -204,7 +205,14 @@ async function moveOnCanvas(page, fx, fy) {
     // 数据目录里有（已吊销的）设备令牌：测完删掉
     for (const d of [dir, dir + '-real']) try { fs.rmSync(d, { recursive: true, force: true }) } catch { /* 进程还占着 */ }
   }
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(signal, () => { cleanup(); process.exit(1) })
+  const switchStop = new AbortController()
+  let switchRun = null
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(signal, async () => {
+    switchStop.abort()
+    if (switchRun) await switchRun.catch(() => {})
+    cleanup()
+    process.exit(1)
+  })
   // 测完把 api 还原成原来的配置（按 .env），并等它重新起来：npm run e2e 里紧接着的下一套测试一上来就要连它，
   // 没等的话被控端第一次申请设备码正好撞上 api 重启（经 --agent-tls13 的入口时表现成 TLS 连接写不进去），那套测试就在第一步失败
   const restoreApi = async () => {
@@ -284,6 +292,8 @@ async function moveOnCanvas(page, fx, fy) {
   const bobCard = bob.locator('[data-testid=device]', { hasText: 'E2E 测试电脑' })
   check('爸爸（主人）不用刷新就看到自己的电脑在线', await bobCard.locator('[data-testid=device-online]', { hasText: '在线' }).waitFor({ timeout: 10000 }).then(() => true, () => false))
   const deviceId = await card.getAttribute('data-device-id')
+  const marker = path.join(dir, 'service-state', 'device-id')
+  if (SERVICE_DEV) check('服务记录的设备编号和网页一致', !!deviceId && await until(() => fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === deviceId))
 
   // ---- 远程控制（Agent 自动同意）----
   // 提醒只显示几秒：发起之前就开始等，不然后面几步稍慢一点就错过了
@@ -1764,8 +1774,10 @@ async function moveOnCanvas(page, fx, fy) {
   // ---- 同意窗口没人点（Agent 设成一直挂着）：误点后取消、改用 PIN，对方电脑上的窗口要马上跟着收起 ----
   agent.proc.kill()
   await until(() => agent.proc.exitCode !== null, 5000)
+  if (SERVICE_DEV) fs.rmSync(marker, { force: true })
   agent = startAgent(dir, 'wait')
   await until(() => agent.out.includes('已连接服务器'), 20000)
+  if (SERVICE_DEV) check('服务重启后重新记录了原来的设备编号', !!deviceId && fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === deviceId)
   await admin.goto(BASE + '/devices')
   await card.locator('[data-testid=device-online]', { hasText: '在线' }).waitFor({ timeout: 10000 })
   /** 从现在起，被控端的输出里出现这句话要多久（毫秒）；超时返回 null */
@@ -1820,6 +1832,7 @@ async function moveOnCanvas(page, fx, fy) {
   check('移除后列表里没有了', await card.waitFor({ state: 'detached', timeout: 10000 }).then(() => true, () => false))
   check('Agent 收到吊销，回到设备码登记', !!(await until(() => /设备已被移除[\s\S]*DEVICE-CODE: \d{8}/.test(agent.out), 15000)), agent.out.slice(-300))
   check('令牌在服务器上已作废', sql(`select revoked_at is not null and token_hash is null from devices where id = '${deviceId}'`) === 't')
+  if (SERVICE_DEV) check('移除设备后服务清除了设备编号', !!(await until(() => !fs.existsSync(marker))))
   agent.proc.kill()
 
   // ---- 可选：真实屏幕（只检查尺寸和非黑屏，不截图）----
@@ -1878,8 +1891,13 @@ async function moveOnCanvas(page, fx, fy) {
   await browser.close()
   await restoreApi()
   cleanup()
-  const failed = results.filter((r) => !r.ok)
-  console.log(`\n${results.length - failed.length}/${results.length} passed`)
+  if (SERVICE_DEV) {
+    switchRun = require('./agent-switch.cjs').run(false, BASE, switchStop.signal)
+    results.push(...await switchRun)
+  }
+  const skipped = results.filter(r => r.skipped).length
+  const failed = results.filter(r => !r.skipped && !r.ok)
+  console.log(`\n${results.length - skipped - failed.length}/${results.length - skipped} passed, ${skipped} skipped`)
   process.exit(failed.length ? 1 : 0)
 })().catch(async (e) => {
   console.error(e)

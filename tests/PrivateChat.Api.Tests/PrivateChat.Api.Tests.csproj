@@ -26,11 +26,20 @@
     <Compile Include="..\..\src\PrivateChat.Agent\UpdateProgress.cs" Link="Agent\UpdateProgress.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\UpdateCheckTrace.cs" Link="Agent\UpdateCheckTrace.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\ReleaseSignature.cs" Link="Agent\ReleaseSignature.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\InstallRules.cs" Link="Agent\InstallRules.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\Handover.cs" Link="Agent\Handover.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\RegistrationPoll.cs" Link="Agent\RegistrationPoll.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\SwitchDecision.cs" Link="Agent\SwitchDecision.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Ui\FirstRunRules.cs" Link="Agent\FirstRunRules.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\AgentConfig.cs" Link="Agent\AgentConfig.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\PendingUpdateStatus.cs" Link="Agent\PendingUpdateStatus.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\CommandLines.cs" Link="Agent\CommandLines.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopPolicy.cs" Link="Agent\DesktopPolicy.cs" />
     <!-- 服务模式挡管理员权限窗口的规矩（Windows 那部分在 WindowsTargetProbe.cs、SendInputSink.cs，不编进来）、控制台换了会话就结束 -->
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputTargetFilter.cs" Link="Agent\InputTargetFilter.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputController.cs" Link="Agent\InputController.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsentReplies.cs" Link="Agent\ConsentReplies.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\RunnerTeardown.cs" Link="Agent\RunnerTeardown.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsoleOwnership.cs" Link="Agent\ConsoleOwnership.cs" />
     <!-- 服务模式的键鼠线程（排队、全部松开、文字分段）和它挂的桌面（假的那个；真切桌面的 DesktopFollower 在 InputDesktop.cs，不编进来） -->
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputPump.cs" Link="Agent\InputPump.cs" />

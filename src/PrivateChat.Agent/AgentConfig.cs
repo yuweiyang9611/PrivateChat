@@ -16,37 +16,78 @@ public sealed class AgentConfig
     public string AccessClientSecretProtected { get; set; } = "";
     public string DeviceTokenProtected { get; set; } = "";
     public Guid? DeviceId { get; set; }
+    public Guid? Adoption { get; set; }
+    public Guid? RetiredSession { get; set; }
+    public HashSet<Guid>? PendingEnds { get; set; }
+
+    internal bool MustEnd(Guid id) => RetiredSession == id || PendingEnds?.Contains(id) == true;
+
+    internal void RememberEnd(Guid id)
+    {
+        if (RetiredSession is { } previous && previous != id) (PendingEnds ??= []).Add(previous);
+        RetiredSession = id;
+    }
+
+    internal void AcknowledgeEnd(Guid id)
+    {
+        if (RetiredSession == id) RetiredSession = null;
+        PendingEnds?.Remove(id);
+    }
+
+    public string? OwnerSid { get; set; }
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
+    internal static string DisplayServer(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) return "";
+        return $"{uri.Scheme}://{(uri.HostNameType == UriHostNameType.IPv6 ? "[" + uri.IdnHost.Trim('[', ']') + "]" : uri.IdnHost)}:{uri.Port}";
+    }
+
     public static string DefaultDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrivateChat", "Agent");
 
-    public static AgentConfig Load(string dir)
+    internal AgentConfig Copy()
+    {
+        var copy = (AgentConfig)MemberwiseClone();
+        copy.PendingEnds = PendingEnds is null ? null : [.. PendingEnds];
+        return copy;
+    }
+
+    public static AgentConfig Load(string dir, bool strict = false)
     {
         var path = Path.Combine(dir, "config.json");
         try
         {
-            if (!File.Exists(path)) return new();
             var text = File.ReadAllText(path);
-            var config = JsonSerializer.Deserialize<AgentConfig>(text) ?? new();
+            var config = Parse(text);
             // 旧版本把解密后的令牌也写进了文件：读到就立刻重写一遍，去掉明文
             using (var doc = JsonDocument.Parse(text))
                 if (doc.RootElement.TryGetProperty("DeviceToken", out _) || doc.RootElement.TryGetProperty("AccessClientSecret", out _))
                     config.Save(dir);
             return config;
         }
-        catch (Exception ex) when (ex is IOException or JsonException)
+        catch (FileNotFoundException) { return new(); }
+        catch (DirectoryNotFoundException) { return new(); }
+        catch (Exception ex) when (!strict && ex is (IOException or JsonException))
         {
             AgentLog.Warn($"配置文件读不出来，重新开始：{ex.Message}");
             return new();
         }
     }
 
+    internal static AgentConfig Parse(string text) => JsonSerializer.Deserialize<AgentConfig>(text) ?? throw new JsonException("配置是空的");
+
+    internal void Save(Stream file) => JsonSerializer.Serialize(file, this, Json);
+
     public void Save(string dir)
     {
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "config.json");
-        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(this, Json));
+        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            Save(file);
+            file.Flush(true);
+        }
         File.Move(path + ".tmp", path, overwrite: true);
     }
 
@@ -193,6 +234,7 @@ public static class AgentLog
     }
 
     public static void Info(string message) => Write("INF", message);
+    internal static void CloseFile() { lock (Gate) _path = null; }
     public static void Warn(string message) => Write("WRN", message);
     public static void Error(string message, Exception? ex = null) => Write("ERR", ex is null ? message : $"{message}：{ex}");
 
@@ -202,7 +244,7 @@ public static class AgentLog
         lock (Gate)
         {
             if (_console) Console.WriteLine(line);
-            if (_path is null) return;
+            if (_path is null) { System.Diagnostics.Trace.WriteLine(line); return; }
             // 写不进日志不能把调用的线程带崩（有些调用来自别的库的线程，异常漏出去整个程序就退了）
             try { File.AppendAllText(_path, line + Environment.NewLine); }
             catch (Exception) { }

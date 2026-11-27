@@ -13,6 +13,9 @@ namespace PrivateChat.Agent.Service;
 ///   每秒再送一次当"租约"，工作进程 4 秒收不到就自己当作暂停（服务卡住、管道堵住也不会一直用着旧的权限）。
 /// - 剪贴板：控制模式、远程还在、带的桌面状态编号是最后报的那次而且是平常桌面上能操作、服务自己看到没锁；放行时取作废编号，跟着请求走。
 /// - 勾选"也允许处理管理员确认"的是哪个人、哪一次登录：起工作进程时控制台换了人就不认。
+/// - 别的账户（不是装服务、切换时记下的那个账户，也不是这次远程开始时同意过的那一次登录）登录在电脑前：先问电脑前的人；
+///   问着的时候这次远程的一切都不放行（画面、声音、锁屏上的操作、Ctrl+Alt+Del 都走 <see cref="LogonMatches"/>），
+///   答"是"才改绑到这一次登录，答"否"或没答这次远程就结束（AgentService.AskNewLoginAsync）。工作进程那边同时暂停键鼠（SessionWorker.LoginProbe）。
 /// </summary>
 internal sealed partial class WorkerSessionHost
 {
@@ -34,6 +37,74 @@ internal sealed partial class WorkerSessionHost
     private int _desktopSequence = -1;
     private (RemoteDesktopKind Kind, bool See, bool Operate)? _desktopState;
     private volatile bool _workerAlive;
+
+    /// <summary>电脑前答应过的那一次登录（别的账户登录时问过、答了"是"）；开始时是请求到达时的那一次登录。拿着 _authority 读写。</summary>
+    private ConsoleLogin? _approvedLogin = approvedLogin;
+    /// <summary>正在问电脑前的哪一次登录、答复。拿着 _authority 读写。</summary>
+    private (ConsoleLogin Login, Task<bool> Answer)? _consoleQuestion;
+
+    /// <summary>
+    /// 拿着 _authority 调：现在登录在电脑前的账户能不能接着看这次远程。没有记下归属账户（开发模式、没切换过的电脑）、没人登录、
+    /// 就是归属账户、就是答应过的那一次登录：能。别的：开始问（同一次登录只问一次），问着、问完之前都不能。
+    /// </summary>
+    private bool ConsoleLoginAllowed()
+    {
+        if (owner is not { Length: > 0 } || consoleIdentity is null || askConsole is null) return true;
+        var login = consoleIdentity(_session);
+        if (login.Sid is not { Length: > 0 }) return true;
+        if (string.Equals(login.Sid, owner, StringComparison.OrdinalIgnoreCase) || (_approvedLogin is { } approved && approved.Authorizes(login))) return true;
+        if (login.Logon is null) return false;
+        if (_consoleQuestion is not { } asking || asking.Login != login) _consoleQuestion = (login, AskConsoleAsync(login));
+        return false;
+    }
+
+    private async Task<bool> AskConsoleAsync(ConsoleLogin login)
+    {
+        await Task.Yield();
+        AgentLog.Info($"远程 {Id}：电脑前换成了别的账户，先问电脑前的人；问着的时候这次远程什么都不放行");
+        bool accepted;
+        try { accepted = await askConsole!(login); }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"远程 {Id}：问电脑前的人出错：{ex.Message}");
+            accepted = false;
+        }
+        var dropUac = false;
+        lock (_authority)
+        {
+            if (accepted && consoleIdentity!(_session) == login && !_closing)
+            {
+                _approvedLogin = login;
+                if (_launchLogon != login.Logon)
+                {
+                    // 改绑到答应的这一次登录：锁屏提示、重新锁屏、Ctrl+Alt+Del 之后都对着这个人；"也允许处理管理员确认"是上一个人勾的，不再算
+                    _launchLogon = login.Logon;
+                    dropUac = _grant.AllowUac;
+                }
+                AgentLog.Info($"远程 {Id}：电脑前的人同意了，接着远程");
+            }
+            else accepted = false;
+        }
+        if (dropUac) await RestrictAsync(_grant with { AllowUac = false }, mayEnd: false);
+        return accepted;
+    }
+
+    /// <summary>
+    /// 工作进程问"电脑前这一次登录能不能接着看"：它说的登录要和服务自己看到的一样；答案和服务自己问的是同一个（不会问两遍）。
+    /// </summary>
+    private async Task<bool> ConsoleLoginApprovedAsync(ConsoleLogin reported)
+    {
+        Task<bool>? answer;
+        lock (_authority)
+        {
+            if (owner is not { Length: > 0 } || consoleIdentity is null || askConsole is null) return false;
+            if (consoleIdentity(_session) != reported) return false;
+            if (ConsoleLoginAllowed()) return true;
+            answer = _consoleQuestion?.Answer;
+        }
+        if (answer is null || !await answer) return false;
+        lock (_authority) return consoleIdentity(_session) == reported && ConsoleLoginAllowed();
+    }
 
     /// <summary>起工作进程之前：点同意的远程勾了"也允许处理管理员确认"，要是控制台现在不是勾的那个人那一次登录，就不认这个勾选。</summary>
     private void CheckConsentBinding(uint session)
@@ -84,6 +155,8 @@ internal sealed partial class WorkerSessionHost
     private bool LogonMatches(DateTime? now)
     {
         if (now is not { } seen) return false;
+        // 别的账户登录在电脑前、还没答应：一律不算（问着的时候什么都不放行）。没答应之前也不绑定这一次登录
+        if (!ConsoleLoginAllowed()) return false;
         if (_launchLogon is null)
         {
             _launchLogon = seen;

@@ -1,0 +1,249 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json.Nodes;
+using PrivateChat.Agent.Platform;
+
+namespace PrivateChat.Agent.Service;
+
+internal static partial class Installer
+{
+    private static int SwitchFromCli(string text, string? devDirectory)
+    {
+        if (!AgentConfig.TryParseSetup(text, out var url, out var id, out var secret)) return InstallerExit.Usage;
+        HandoverPayload payload;
+        try { payload = new HandoverPayload(1, "setup", url, id ?? "", secret ?? "", null, null, null, Environment.MachineName).Validate(); }
+        catch (HandoverException) { return InstallerExit.Usage; }
+        var result = Task.Run(() => ServiceSwitch.RunAsync(() => Task.FromResult(payload), new Progress<string>(Console.WriteLine),
+            0, CancellationToken.None, devDirectory, preview: () => HandoverPreview.From(payload))).GetAwaiter().GetResult();
+        if (result.Code == InstallerExit.Cancelled) MessageBox.Show("要管理员同意才能继续。", Title);
+        if (result.Code == InstallerExit.Failed && result.Message != InstallerExit.Message(result.Code) && devDirectory is null)
+            MessageBox.Show(result.Message, Title);
+        return result.Code;
+    }
+
+    private sealed class InstallerHandover(HandoverPayload payload, Guid id, HandoverApproval approval)
+    {
+        internal Guid Id => id;
+        internal HandoverPayload Payload => payload;
+        internal HandoverResult? Result { get; private set; }
+        internal void Recovered() => Result = HandoverResult.FromCode(0, payload.DeviceId) with { Message = "设置已保存" };
+
+        internal void CheckApproval(AgentConfig? previous, bool registered)
+        {
+            if (registered && previous is null && payload.Kind == "adopt" && ServiceDeviceMarker.Read() == payload.DeviceId)
+                throw new HandoverException(InstallerExit.UnreadablePairing);
+            if (!approval.Covers(HandoverApproval.Describe(previous, payload, registered)))
+                throw new IOException("原有配对刚刚发生了变化，请重新运行安装程序并确认。");
+        }
+
+        internal async Task StartAsync(ServiceControl.Recovery recovery, CancellationToken ct)
+        {
+            if (InstallTransaction.Expired(id)) throw new HandoverException();
+            await using var listener = new HandoverListener(PipeChannel.Security(PipeChannel.LocalSystem), ct);
+            using var installer = Process.GetCurrentProcess();
+            InstallTransaction.Grant(new(id, new(listener.Name, installer.Id), installer.StartTime.ToFileTimeUtc(), approval.Replace));
+            // 在拿到第一次启动的进程句柄之前暂不开故障重启。之后一直核对这个进程。
+            ServiceControl.WriteRecovery(Name, new(0, null, null, [], false));
+            try { ServiceControl.Start(Name, ["--transaction", id.ToString("N"), "--handover-pipe", listener.Name, "--handover-pid", installer.Id.ToString()]); }
+            catch (Win32Exception) { throw new HandoverException(InstallerExit.ServiceStartFailed); }
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(60));
+            int? pid;
+            while ((pid = ServiceControl.ProcessId(Name)) is null)
+            {
+                if (ServiceControl.State(Name) is null or ServiceControl.Stopped || deadline.IsCancellationRequested)
+                    throw new HandoverException(InstallerExit.ServiceStartFailed);
+                await Task.Delay(50, ct);
+            }
+            ObservedProcess first;
+            try { first = new ObservedProcess(pid.Value); }
+            catch (Win32Exception) when (ServiceControl.ProcessId(Name) != pid) { throw new HandoverException(InstallerExit.ServiceStartFailed); }
+            using var service = first;
+            while (!listener.Connection.IsCompleted && !first.HasExited)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                await Task.WhenAny(listener.Connection, Task.Delay(100, deadline.Token));
+            }
+            if (first.HasExited) throw new HandoverException(InstallerExit.ServiceStartFailed);
+            var channel = await listener.Connection;
+            if (channel.RemoteProcessId != pid) throw new HandoverException(InstallerExit.ServiceStartFailed);
+            ServiceControl.WriteRecovery(Name, recovery);
+            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            try { Result = await HandoverPipe.ServeAsync(channel, Provide, null, deadline.Token); }
+            catch (Exception)
+            {
+                var outcome = InstallTransaction.Outcome(id);
+                if (outcome == 0) { Recovered(); return; }
+                throw new HandoverException(outcome ?? (first.HasExited ? InstallerExit.ServiceStartFailed : InstallerExit.HandoverFailed));
+            }
+            if (!Result.Committed) throw new HandoverException(Result.Code, refused: true);
+            if (InstallTransaction.Outcome(id) != 0) throw new HandoverException();
+
+            Task<HandoverPayload> Provide()
+            {
+                bool system = false;
+                channel.RunAsClient(() => { using var client = WindowsIdentity.GetCurrent(true); system = client?.IsSystem == true; });
+                if (!system || first.HasExited) throw new HandoverException();
+                return Task.FromResult(payload);
+            }
+        }
+    }
+
+    private sealed class HandoverForm : Form
+    {
+        private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical };
+        private readonly Button _install = new() { Text = "安装", AutoSize = true, Enabled = false };
+        private readonly Button _cancel = new() { Text = "取消", AutoSize = true };
+        private readonly TaskCompletionSource<bool> _choice = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _reading = new();
+        private readonly System.Windows.Forms.Timer _close = new() { Interval = 10_000 };
+        private bool _started, _finished;
+        internal int ExitCode { get; private set; } = InstallerExit.Cancelled;
+
+        internal HandoverForm(FileStream source, HandoverEndpoint tray)
+        {
+            Text = $"{Title} · 安装";
+            Font = new Font("Microsoft YaHei UI", 10.5f);
+            ClientSize = new Size(570, 290);
+            StartPosition = FormStartPosition.CenterScreen;
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
+            buttons.Controls.AddRange([_cancel, _install]);
+            Controls.Add(_log);
+            Controls.Add(buttons);
+            AcceptButton = CancelButton = _cancel;
+            _cancel.DialogResult = DialogResult.None;
+            _cancel.Click += (_, _) => { if (_finished) Close(); else Cancel(); };
+            _install.Click += (_, _) =>
+            {
+                _started = true;
+                _install.Enabled = _cancel.Enabled = false;
+                _choice.TrySetResult(true);
+            };
+            FormClosing += (_, e) => { if (_finished) return; e.Cancel = true; if (!_started) Cancel(); };
+            _close.Tick += (_, _) => Close();
+            Shown += async (_, _) =>
+            {
+                _cancel.Focus();
+                var result = await Task.Run(() => RunAsync(source, tray));
+                ExitCode = result.Code;
+                _finished = true;
+                if (ExitCode == InstallerExit.Cancelled) { Close(); return; }
+                _log.AppendText(result.Message + "。\r\n");
+                _install.Visible = false;
+                _cancel.Text = "好";
+                _cancel.Enabled = true;
+                _cancel.Focus();
+                if (!result.Committed && result.Code != InstallerExit.RollbackIncomplete) Close();
+                else _close.Start();
+            };
+        }
+
+        private void Cancel() { _choice.TrySetResult(false); _reading.Cancel(); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _close.Dispose(); _reading.Dispose(); }
+            base.Dispose(disposing);
+        }
+
+        private async Task<HandoverResult> RunAsync(FileStream source, HandoverEndpoint tray)
+        {
+            PipeChannel? channel = null;
+            var id = Guid.NewGuid();
+            HandoverResult result;
+            try
+            {
+                using var handshake = CancellationTokenSource.CreateLinkedTokenSource(_reading.Token);
+                handshake.CancelAfter(TimeSpan.FromSeconds(90));
+                channel = await tray.ConnectAsync(handshake.Token);
+                // 调用方以 Identification 回连并发一条消息。从该消息的 Windows 身份读取 SID。
+                var acl = PipeChannel.Security(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+                await channel.SendAsync(new JsonObject { ["cmd"] = "account" }, handshake.Token);
+                var hint = (await channel.ReceiveAsync(handshake.Token))?["sid"]?.GetValue<string>() ?? throw new HandoverException();
+                var expectedSid = new SecurityIdentifier(hint);
+                acl.AddAccessRule(new PipeAccessRule(expectedSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                acl.SetSecurityDescriptorSddlForm("S:(ML;;NW;;;ME)", AccessControlSections.Audit);
+                string? sid = null;
+                await using (var identity = new HandoverListener(acl, handshake.Token, Task.FromResult<int?>(tray.Pid)))
+                {
+                    using var self = Process.GetCurrentProcess();
+                    await channel.SendAsync(new JsonObject { ["created"] = self.StartTime.ToFileTimeUtc(), ["cmd"] = "identify", ["pipe"] = identity.Name, ["transaction"] = id }, handshake.Token);
+                    var client = await identity.Connection;
+                    if ((await client.ReceiveAsync(handshake.Token))?["cmd"]?.GetValue<string>() != "identity") throw new HandoverException();
+                    client.RunAsClient(() => { using var peer = WindowsIdentity.GetCurrent(true); sid = peer?.User?.Value; });
+                }
+                if (expectedSid.Value != sid) throw new HandoverException();
+                var preview = await HandoverPipe.PreviewAsync(channel, handshake.Token);
+                var account = sid;
+                try { account = new SecurityIdentifier(sid!).Translate(typeof(NTAccount)).Value; } catch (IdentityNotMappedException) { }
+                var old = InstalledService.Capture();
+                var unfinished = InstallTransaction.Read();
+                var previous = unfinished is null ? InstallData.ReadConfig(old.Image) : unfinished.Previous?.Config;
+                var approval = HandoverApproval.Describe(previous, preview, old.Registered);
+                var sourceAddress = AgentConfig.DisplayServer(preview.ServerUrl) + new Uri(preview.ServerUrl).AbsolutePath.TrimEnd('/');
+                BeginInvoke(() =>
+                {
+                    _log.Text = (unfinished?.RestoreBlocked == true ? BlockedMessage + "\r\n" : "") + $"这台电脑将连接到：{approval.Address}\r\n发起安装的 Windows 账户：{account}（{sid}）\r\n"
+                        + (sourceAddress == approval.Address ? "" : $"原程序使用的服务器：{sourceAddress}\r\n")
+                        + $"电脑名称：{preview.DeviceName}\r\n设备编号：{preview.DeviceId?.ToString() ?? "尚未配对"}\r\n"
+                        + (approval.Replace ? previous is null ? "如果这台电脑已经配对，继续安装会替换原有配对。\r\n" : "继续安装会替换这台电脑原有的配对或连接凭据。\r\n" : "");
+                    _install.Enabled = true;
+                    _cancel.Focus();
+                });
+                using var confirmation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                using var timeout = confirmation.Token.Register(() => _choice.TrySetResult(false));
+                if (!await _choice.Task) throw new HandoverException(InstallerExit.Cancelled);
+                using var guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+                RecoverPrevious(Progress);
+                var reservation = Capture(InstalledService.Capture(), id, handover: true, uninstall: false);
+                reservation.Begin(new(1, preview.Kind, preview.ServerUrl, "", "", preview.DeviceId, null, sid));
+                try
+                {
+                    var supplied = await HandoverPipe.RequestAsync(channel, TimeSpan.FromSeconds(60), _reading.Token);
+                    var payload = (supplied with { RequesterSid = sid ?? throw new HandoverException() }).Validate();
+                    if (HandoverPreview.From(payload) != preview) throw new HandoverException();
+                    var handover = new InstallerHandover(payload, id, approval);
+                    using var watchdog = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                    await InstallAsync(source, null, Progress, watchdog.Token, handover, reservation: reservation);
+                    result = handover.Result ?? throw new HandoverException();
+                }
+                finally
+                {
+                    if (InstallTransaction.Read() is { } left && left.Id == id && !left.StopAttempted && !left.ChangingImage && !left.ChangingService)
+                        RecoverPrevious(Progress);
+                }
+            }
+            catch (Exception ex)
+            {
+                int code = ex switch
+                {
+                    _ when _reading.IsCancellationRequested => InstallerExit.Cancelled,
+                    HandoverException error => error.Code,
+                    ReleaseSignatureException => InstallerExit.Signature,
+                    DirectoryUntrustedException => InstallerExit.DirectoryUntrusted,
+                    TimeoutException or OperationCanceledException or EndOfStreamException => InstallerExit.HandoverFailed,
+                    _ => _started ? InstallerExit.Failed : InstallerExit.HandoverFailed,
+                };
+                if (ex is IOException && _started) Progress(ex.Message);
+                result = HandoverResult.FromCode(code);
+            }
+            if (channel is not null)
+            {
+                await using (channel) await HandoverPipe.SendResultAsync(channel, result, CancellationToken.None);
+            }
+            return result;
+
+            void Progress(string line)
+            {
+                BeginInvoke(() => _log.AppendText(line + "\r\n"));
+                if (channel is null) return;
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { channel.SendAsync(new JsonObject { ["cmd"] = "progress", ["text"] = line }, deadline.Token).GetAwaiter().GetResult(); }
+                catch (Exception) { }
+            }
+        }
+    }
+}

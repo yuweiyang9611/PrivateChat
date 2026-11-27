@@ -11,7 +11,7 @@ namespace PrivateChat.Agent.Platform;
 /// <summary>
 /// 服务和它起的进程之间的命名管道：一条消息 = 4 字节小端长度 + UTF-8 JSON 对象，最长 <see cref="MaxMessageBytes"/>。
 /// 管道只建一个实例（.NET 这时会带上 FILE_FLAG_FIRST_PIPE_INSTANCE：名字被别人先占了就建不起来，不会连到假的服务上），
-/// 拒绝网络上来的连接（PIPE_REJECT_REMOTE_CLIENTS，.NET 总是带；DACL 里另外拒绝 NETWORK），DACL 只放给指定的账号。
+/// 通过 DACL 拒绝 NETWORK，DACL 只放给指定的账号。
 /// 两头都核对对方的进程号：服务端核对连上来的是不是自己起的那个进程（<see cref="ClientProcessId"/>），客户端核对服务端是不是命令行里给的那个（<see cref="ServerProcessId"/>）。
 /// 发送可以多个线程同时调（排队写）；接收只能一个地方在收。
 /// </summary>
@@ -29,28 +29,23 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
 
     /// <summary>服务端：建管道等对方连上；expectedClientPid 不为 null 时连上来的必须是这个进程，不是就断开接着等（直到 ct）。</summary>
     public static async Task<PipeChannel> ListenAsync(string name, PipeSecurity security, int? expectedClientPid, CancellationToken ct)
+        => await ListenForProcessAsync(name, security, Task.FromResult(expectedClientPid), ct);
+
+    internal static async Task<PipeChannel> ListenForProcessAsync(string name, PipeSecurity security, Task<int?> expectedClientPid, CancellationToken ct)
     {
-        while (true)
+        var server = NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+            64 * 1024, 64 * 1024, security);
+        try
         {
-            var server = NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
-                64 * 1024, 64 * 1024, security);
-            try
+            while (true)
             {
                 await server.WaitForConnectionAsync(ct);
-                if (expectedClientPid is { } pid && ClientProcessId(server) != pid)
-                {
-                    AgentLog.Warn($"管道 {name}：连上来的是进程 {ClientProcessId(server)}，不是 {pid}，断开");
-                    await server.DisposeAsync();
-                    continue;
-                }
-                return new PipeChannel(server);
-            }
-            catch
-            {
-                await server.DisposeAsync();
-                throw;
+                var expected = await expectedClientPid.WaitAsync(ct);
+                if (expected is null || ClientProcessId(server) == expected) return new PipeChannel(server);
+                server.Disconnect();
             }
         }
+        catch { await server.DisposeAsync(); throw; }
     }
 
     /// <summary>
@@ -58,9 +53,11 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     /// level：服务端能拿我们的身份做什么（Identification 只查身份；Impersonation 可以用我们的身份操作）。
     /// 工作进程用 Identification；SendSAS 由会话 0 的服务用自己的身份调用。
     /// </summary>
-    public static async Task<PipeChannel> ConnectAsync(string name, int? expectedServerPid, TokenImpersonationLevel level, int timeoutMs, CancellationToken ct)
+    public static async Task<PipeChannel> ConnectAsync(string name, int? expectedServerPid, TokenImpersonationLevel level, int timeoutMs, CancellationToken ct, bool exactRights = false)
     {
-        var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous, level);
+        var client = exactRights
+            ? new NamedPipeClientStream(".", name, PipeAccessRights.ReadWrite, PipeOptions.Asynchronous, level, HandleInheritability.None)
+            : new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous, level);
         try
         {
             await client.ConnectAsync(timeoutMs, ct);
@@ -85,7 +82,7 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
         return security;
     }
 
-    public static SecurityIdentifier LocalSystem => new(WellKnownSidType.LocalSystemSid, null);
+    public static SecurityIdentifier LocalSystem { get; } = new(WellKnownSidType.LocalSystemSid, null);
 
     public PipeStream Stream => _stream;
 
@@ -207,7 +204,7 @@ internal sealed class PipeRpc(PipeChannel channel)
         }
     }
 
-    public async Task<JsonObject> CallAsync(JsonObject request, int timeoutMs, CancellationToken ct)
+    public async Task<JsonObject> CallAsync(JsonObject request, int timeoutMs, CancellationToken ct, bool exactRights = false)
     {
         var waiter = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         int id;

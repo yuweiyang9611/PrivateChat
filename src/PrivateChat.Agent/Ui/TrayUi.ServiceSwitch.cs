@@ -1,0 +1,109 @@
+using Microsoft.Win32;
+using System.Security.Principal;
+using PrivateChat.Agent.Platform;
+using PrivateChat.Agent.Service;
+
+namespace PrivateChat.Agent.Ui;
+
+public sealed partial class TrayUi
+{
+    private const string ElevatedSession = "这台电脑正以管理员身份运行远程协助，请先结束远程，再装成系统服务。";
+    private bool _switchDialog;
+    private string? _controller;
+    internal event Func<Task>? InstallServiceRequested;
+    internal Func<bool>? HasRemoteSession { private get; set; }
+    internal bool LocalSwitchAvailable => SwitchDecision.CanOffer(Elevation.Current() == ElevationKind.Full,
+        HasRemoteSession?.Invoke() ?? _controller is not null);
+
+    private void AddInstallService(ContextMenuStrip menu, bool serviceMode)
+    {
+        if (serviceMode || !FirstRunInstall.Enabled) return;
+        var installService = new ToolStripMenuItem("装成系统服务…") { Visible = false };
+        menu.Items.Insert(menu.Items.IndexOf(_checkUpdate) + 1, installService);
+        var paused = new ToolStripMenuItem(ElevatedSession) { Enabled = false, Visible = false };
+        menu.Items.Insert(menu.Items.IndexOf(installService) + 1, paused);
+        menu.Opening += async (_, _) =>
+        {
+            installService.Visible = paused.Visible = false;
+            using var offer = new FirstRunInstall(_dataDir, existing: true);
+            var available = await offer.CheckAsync(false, CancellationToken.None) == FirstRunOffer.Offer;
+            if (menu.IsDisposed) return;
+            var localSwitch = LocalSwitchAvailable;
+            installService.Visible = available && localSwitch;
+            paused.Visible = available && !localSwitch;
+            installService.Enabled = !_switchDialog && !SwitchCoordinator.InProgress;
+        };
+        installService.Click += async (_, _) =>
+        {
+            if (_switchDialog || InstallServiceRequested is null) return;
+            _switchDialog = true;
+            installService.Enabled = false;
+            try { await InstallServiceRequested(); }
+            catch (Exception ex) { AgentLog.Error("没能开始安装", ex); SwitchNotice("没能开始安装，请稍后再试。"); }
+            finally { _switchDialog = false; }
+        };
+    }
+
+    internal async Task InstallFromTrayAsync(SwitchCoordinator coordinator, AgentService agent, CancellationToken ct)
+    {
+        using var offer = new FirstRunInstall(_dataDir, existing: true);
+        var availability = await offer.CheckAsync(false, ct);
+        if (availability != FirstRunOffer.Offer) { SwitchNotice(FirstRunRules.Refusal(availability)); return; }
+        var config = AgentConfig.Parse(File.ReadAllText(Path.Combine(_dataDir, "config.json")));
+        var address = FirstRunRules.SetupAddress(config.ServerUrl);
+        var accounts = await Task.Run(OtherAccounts, ct);
+        var elevation = Elevation.Current();
+        // 问"会断开，继续吗？"到切换结束：远程的键鼠先停下（拿着 using，提前返回、出错都会恢复）
+        using var suspended = agent.SuspendRemoteInput();
+        if (!SwitchDecision.CanOffer(elevation == ElevationKind.Full, agent.InSession))
+        {
+            SwitchNotice(ElevatedSession);
+            return;
+        }
+        // 让暂停前已经送进 Windows 队列的键鼠消息先处理完，再创建确认窗口。
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnIdle(object? sender, EventArgs args) => drained.TrySetResult();
+        Application.Idle += OnIdle;
+        try { await drained.Task.WaitAsync(ct); }
+        finally { Application.Idle -= OnIdle; }
+        var prompt = SwitchDecision.InstallPrompt(address, accounts, _controller, FirstRunRules.Choice(elevation).Instructions);
+        if (MessageBox.Show(prompt, "装成系统服务", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var owner = _invoker.Handle;
+        FirstRunOffer? refusal = null;
+        var result = await Task.Run(() => coordinator.SwitchAsync(null, owner, start =>
+        {
+            if (!SwitchDecision.CanOffer(elevation == ElevationKind.Full, agent.InSession)) return null;
+            return offer.Launch(start, ct, out refusal);
+        }, ct), ct);
+        if (!result.Committed && !_invoker.IsDisposed)
+            SwitchNotice(refusal is { } reason ? FirstRunRules.Refusal(reason) : result.Message);
+    }
+
+    internal static IReadOnlyList<string> Features(string dataDir, string? devDirectory = null)
+    {
+        if (!FirstRunInstall.Enabled || SwitchCoordinator.InProgress) return [];
+        using var offer = new FirstRunInstall(dataDir, devDirectory, existing: true);
+        return offer.CheckAsync(false, CancellationToken.None).GetAwaiter().GetResult() == FirstRunOffer.Offer ? ["serviceSwitch"] : [];
+    }
+
+    private static string[] OtherAccounts()
+    {
+        using var me = WindowsIdentity.GetCurrent();
+        using var profiles = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+        if (profiles is null) return [];
+        var names = new List<string>();
+        foreach (var sid in profiles.GetSubKeyNames())
+        {
+            if (!sid.StartsWith("S-1-5-21-", StringComparison.Ordinal) || sid == me.User?.Value) continue;
+            try { names.Add(new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value); }
+            catch (IdentityNotMappedException)
+            {
+                using var profile = profiles.OpenSubKey(sid);
+                if (profile?.GetValue("ProfileImagePath") is string path) names.Add(Path.GetFileName(path));
+            }
+            catch (ArgumentException) { } // Windows 也可能留下 .bak 项。
+        }
+        return names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+}

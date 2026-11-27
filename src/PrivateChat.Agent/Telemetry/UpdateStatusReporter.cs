@@ -9,7 +9,6 @@ namespace PrivateChat.Agent.Telemetry;
 /// <summary>仅保留当前设备最后一条待送达的检查状态。慢网络、离线或服务器尚未升级时不阻塞更新。</summary>
 internal sealed class UpdateStatusReporter(string dataDir)
 {
-    private sealed record Pending(Guid Device, string OriginHash, AgentUpdateStatusReport Status);
 
     private readonly string _path = Path.Combine(dataDir, "pending-update-status.json");
     private readonly Lock _gate = new();
@@ -17,7 +16,7 @@ internal sealed class UpdateStatusReporter(string dataDir)
     private ServerInfo? _server;
     private Guid _device;
     private string _originHash = "";
-    private Pending? _pending;
+    private PendingUpdateStatus? _pending;
     private bool _unsupported;
 
     public void Connected(Guid device, ServerInfo server)
@@ -62,7 +61,7 @@ internal sealed class UpdateStatusReporter(string dataDir)
             {
                 if (File.Exists(_path) && new FileInfo(_path).Length <= 4096)
                 {
-                    var saved = JsonSerializer.Deserialize<Pending>(File.ReadAllText(_path));
+                    var saved = PendingUpdateStatus.Parse(File.ReadAllText(_path));
                     if (saved?.Device == device && saved.OriginHash == _originHash && saved.Status is not null) _pending = saved;
                 }
             }
@@ -102,7 +101,7 @@ internal sealed class UpdateStatusReporter(string dataDir)
                 await _wake.WaitAsync(wait, ct);
                 wait = Timeout.InfiniteTimeSpan;
                 ServerInfo? server;
-                Pending? pending;
+                PendingUpdateStatus? pending;
                 lock (_gate) { server = _server; pending = _unsupported ? null : _pending; }
                 if (server is null || pending is null) continue;
                 try

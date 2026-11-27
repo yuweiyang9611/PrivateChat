@@ -15,6 +15,7 @@ const family = useFamilyStore()
 const session = useSessionStore()
 
 const setup = ref<AgentSetupDto | null>(null)
+const downloadCopyFailed = ref(false)
 const code = ref('')
 const found = ref<string | null>(null)
 const missing = ref(false)
@@ -27,6 +28,7 @@ const owners = computed(() => family.members.filter((m) => !m.disabled))
 
 watch(open, async (v) => {
   lookupSeq++ // 关掉前发出的查询迟到了也不算数
+  downloadCopyFailed.value = false
   if (!v) return
   code.value = ''
   found.value = null
@@ -55,14 +57,15 @@ watch(code, async (raw) => {
   }
 })
 
-async function copySetup(): Promise<void> {
+async function copySetup(showFeedback = true): Promise<void> {
   if (!setup.value) return
   try {
     await navigator.clipboard.writeText(setup.value.setupCode)
-    ElMessage.success(t('remote.copied'))
+    downloadCopyFailed.value = false
+    if (showFeedback) ElMessage.success(t('remote.copied'))
   } catch {
-    // 非安全上下文没有剪贴板接口：选中文本让用户自己复制
-    ElMessage.warning(setup.value.setupCode)
+    if (showFeedback) ElMessage.warning(t('remote.copySetupFailed'))
+    else if (open.value) downloadCopyFailed.value = true
   }
 }
 
@@ -88,7 +91,7 @@ async function confirm(): Promise<void> {
     <ol class="flex flex-col gap-5">
       <li>
         <div class="mb-2 font-medium">1. {{ t('remote.step1') }}</div>
-        <a v-if="setup?.downloadUrl" :href="setup.downloadUrl" download class="inline-block">
+        <a v-if="setup?.downloadUrl" :href="setup.downloadUrl" download class="inline-block" @click="copySetup(false)">
           <el-button type="primary" plain>{{ t('remote.download') }}</el-button>
         </a>
         <div v-else-if="setup" class="text-sm" style="color: var(--pc-text-muted)">{{ t('remote.noDownload') }}</div>
@@ -97,11 +100,21 @@ async function confirm(): Promise<void> {
         <div class="mb-2 font-medium">2. {{ t('remote.step2') }}</div>
         <div class="flex gap-2">
           <el-input :model-value="setup?.setupCode ?? ''" readonly data-testid="setup-code" @focus="($event.target as HTMLInputElement).select()" />
-          <el-button @click="copySetup">{{ t('remote.copy') }}</el-button>
+          <el-button @click="copySetup()">{{ t('remote.copy') }}</el-button>
         </div>
         <div class="mt-1 text-xs" style="color: var(--pc-text-muted)">
           {{ setup?.accessTokenConfigured ? t('remote.setupHint') : t('remote.setupHintNoAccess') }}
         </div>
+        <div v-if="downloadCopyFailed" class="mt-1 text-sm" role="status">{{ t('remote.copySetupFailed') }}</div>
+        <details class="mt-2 text-sm">
+          <summary class="cursor-pointer">{{ t('remote.windowsPrompts') }}</summary>
+          <ul class="mt-2 list-disc space-y-1 pl-5">
+            <li>{{ t('remote.windowsEdge') }}</li>
+            <li>{{ t('remote.windowsSmartScreen') }}</li>
+            <li>{{ t('remote.windowsUac') }}</li>
+            <li>{{ t('remote.windowsSmartAppControl') }}</li>
+          </ul>
+        </details>
       </li>
       <li>
         <div class="mb-2 font-medium">3. {{ t('remote.step3') }}</div>

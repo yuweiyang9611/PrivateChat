@@ -114,7 +114,8 @@ public sealed partial class AgentService
 
     // 已开始的补发请求可能比 HTTP 同意应答先到。同一会话两个来源都只能收紧。
     // generation：问同意应答时是第几代连接（应答回来之前断过线的，按旧的一代算，开始后暂停安全界面、锁屏，等补发）。
-    private async Task ApplyConsentResultAsync(AgentSessionRequest request, SessionInfo info, bool checkedLocally, long generation, CancellationToken ct)
+    private async Task ApplyConsentResultAsync(AgentSessionRequest request, SessionInfo info, bool checkedLocally, long generation, CancellationToken ct,
+        uint? console, Service.ConsoleLogin? principal)
     {
         var level = SecureDesktopGrant.LowerServerLevel(request.SecureDesktopLevel, info.SecureDesktopLevel);
         var allowed = checkedLocally && info.AllowUac;
@@ -129,11 +130,12 @@ public sealed partial class AgentService
                 SecureDesktopLevel = SecureDesktopGrant.LowerServerLevel(running.Request.SecureDesktopLevel, level),
                 AllowUac = running.Request.AllowUac && allowed,
             });
-        else if (!_ended.Contains(request.SessionId) && !ct.IsCancellationRequested)
+        else if (!_updating && _runner is null && _teardown.Drained.IsCompletedSuccessfully && SameConsole(console, principal)
+            && !_ended.Contains(request.SessionId) && !ct.IsCancellationRequested)
         {
             // 服务器刚回的同意结果是那一代连接上的状态：那一代就是现在的才不用等重连后的补发
             _startGeneration = generation;
-            StartRunner(request with { Active = true, SecureDesktopLevel = level, AllowUac = allowed });
+            StartRunner(request with { Active = true, SecureDesktopLevel = level, AllowUac = allowed }, console, principal);
         }
     }
 

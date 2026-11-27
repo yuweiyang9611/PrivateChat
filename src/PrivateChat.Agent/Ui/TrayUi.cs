@@ -26,7 +26,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
     private readonly ToolStripMenuItem _autostart = new("开机自动启动");
     private readonly ToolStripMenuItem _checkUpdate = new("检查更新…") { Name = "CheckForUpdate", AccessibleName = "检查更新…", Enabled = false };
     private readonly Dictionary<AgentState, Icon> _icons = [];
-    private readonly HotkeyWindow _hotkey;
+    private HotkeyWindow? _hotkey;
     private DeviceCodeForm? _codeForm;
     private ProblemForm? _problemForm;
     private ConnectionProblem? _problem;
@@ -75,7 +75,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         var setup = new ToolStripMenuItem("重新设置…");
         setup.Click += (_, _) =>
         {
-            if (MessageBox.Show("重新设置后需要在网页上再输入一次设备码。继续吗？", "PrivateChat 远程协助", MessageBoxButtons.OKCancel) == DialogResult.OK)
+            if (MessageBox.Show("换服务器后需要在网页上再输入设备码。还连原来的服务器就不用。继续吗？", "PrivateChat 远程协助", MessageBoxButtons.OKCancel) == DialogResult.OK)
                 SetupRequested?.Invoke();
         };
         var logs = new ToolStripMenuItem("打开日志目录");
@@ -87,6 +87,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         _checkUpdate.Visible = !serviceMode;
         menu.Items.AddRange([_status, new ToolStripSeparator(), _showCode, _showProblem, _disconnect, _autostart, _checkUpdate, setup, logs, new ToolStripSeparator(), exit]);
 
+        AddInstallService(menu, serviceMode);
         _tray = new NotifyIcon { Icon = _icons[AgentState.Connecting], Text = "PrivateChat 远程协助", ContextMenuStrip = menu, Visible = true };
         _tray.DoubleClick += (_, _) =>
         {
@@ -94,8 +95,19 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             else if (_state == AgentState.Registering) _codeForm?.ShowAndActivate();
         };
 
-        _hotkey = new HotkeyWindow(() => DisconnectRequested?.Invoke());
+        _hotkey = new HotkeyWindow(() => DisconnectRequested?.Invoke(), serviceMode);
     }
+
+    internal Task SwitchVisibilityAsync(bool visible) => UiAsync(() =>
+    {
+        if (visible) _hotkey ??= new HotkeyWindow(() => DisconnectRequested?.Invoke(), true);
+        else { _hotkey?.Dispose(); _hotkey = null; }
+        _tray.Visible = visible;
+        return true;
+    });
+
+    internal void SwitchNotice(string message) => Ui(() =>
+        _tray.ShowBalloonTip(5000, "PrivateChat 远程协助", message, ToolTipIcon.Info));
 
     private static bool SafeAutostart()
     {
@@ -129,32 +141,6 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
     });
 
     // ---- IAgentUi ----
-
-    public Task<string?> AskSetupAsync(string? error, CancellationToken ct)
-    {
-        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Ui(() =>
-        {
-            if (ct.IsCancellationRequested)
-            {
-                tcs.TrySetResult(null);
-                return;
-            }
-            var form = new SetupForm(string.IsNullOrEmpty(error) ? null : error);
-            form.Show();
-            form.Activate();
-            var registration = ct.Register(() => Ui(() =>
-            {
-                if (!form.IsDisposed) form.Close();
-            }));
-            form.FormClosed += (_, _) =>
-            {
-                registration.Dispose();
-                tcs.TrySetResult(form.DialogResult == DialogResult.OK ? form.Value : null);
-            };
-        });
-        return tcs.Task;
-    }
 
     public void ShowDeviceCode(string? code, string? serverUrl) => Ui(() =>
     {
@@ -231,24 +217,27 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
                 return;
             }
             var form = new ConsentForm(request, offerUac);
-            form.Show();
-            form.Activate();
-            SystemSounds.Exclamation.Play();
-            var registration = ct.Register(() => Ui(() =>
-            {
-                if (!form.IsDisposed) form.Close();
-            }));
+            CancellationTokenRegistration registration = default;
             form.FormClosed += (_, _) =>
             {
                 registration.Dispose();
                 tcs.TrySetResult(form.Answer is { } accept ? new(accept, accept && form.AllowUac) : null);
             };
+            form.Show();
+            form.Activate();
+            SystemSounds.Exclamation.Play();
+            registration = ct.Register(() => Ui(() =>
+            {
+                if (!form.IsDisposed) form.Close();
+            }));
+            if (tcs.Task.IsCompleted) registration.Dispose();
         });
         return tcs.Task;
     }
 
     public void ShowBanner(AgentSessionRequest? request) => Ui(() =>
     {
+        _controller = request?.ControllerName;
         _banner?.Close();
         _banner = null;
         if (request is null) return;
@@ -278,7 +267,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
     public void Dispose()
     {
         _updateForm?.Close();
-        _hotkey.Dispose();
+        _hotkey?.Dispose();
         _tray.Dispose();
         foreach (var icon in _icons.Values) icon.Dispose();
         _invoker.Dispose();
@@ -346,44 +335,6 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         var row = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right, Margin = new Padding(0, 10, 0, 0) };
         row.Controls.AddRange(buttons);
         return row;
-    }
-
-    private sealed class SetupForm : Form
-    {
-        private readonly TextBox _input = new() { Font = BodyFont, Width = 460 };
-        public string Value => _input.Text.Trim();
-
-        public SetupForm(string? error)
-        {
-            Text = "PrivateChat 远程协助 · 设置";
-            Font = BodyFont;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Padding = new Padding(24);
-            BackColor = Color.White;
-            TopMost = true;
-
-            var col = Column();
-            col.Controls.Add(TrayUi.Text("连接到家里的 PrivateChat", TitleFont));
-            col.Controls.Add(TrayUi.Text("在 PrivateChat 网页上打开「设备」→「添加电脑」，复制里面的配置串，粘贴到下面："));
-            col.Controls.Add(_input);
-            if (error is not null) col.Controls.Add(TrayUi.Text(error, color: Danger));
-            var ok = Button("下一步", primary: true);
-            var cancel = Button("取消");
-            ok.Click += (_, _) =>
-            {
-                DialogResult = DialogResult.OK;
-                Close();
-            };
-            cancel.Click += (_, _) => Close();
-            AcceptButton = ok;
-            CancelButton = cancel;
-            col.Controls.Add(Buttons(ok, cancel));
-            Controls.Add(col);
-        }
     }
 
     private sealed class DeviceCodeForm : Form
@@ -671,17 +622,30 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         private const int WM_HOTKEY = 0x0312, Id = 0x5043;
         private const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
         private readonly Action _pressed;
+        private System.Windows.Forms.Timer? _retry;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint vk);
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
 
-        public HotkeyWindow(Action pressed)
+        public HotkeyWindow(Action pressed, bool retry)
         {
             _pressed = pressed;
             CreateHandle(new CreateParams());
-            if (!RegisterHotKey(Handle, Id, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.Q))
-                AgentLog.Warn("快捷键 Ctrl+Alt+Shift+Q 注册失败（被别的程序占用了），仍可以点红条上的「断开」");
+            if (Register()) return;
+            AgentLog.Warn("快捷键 Ctrl+Alt+Shift+Q 注册失败（被别的程序占用了），仍可以点红条上的「断开」");
+            if (!retry) return;
+            _retry = new System.Windows.Forms.Timer { Interval = 5000 };
+            _retry.Tick += (_, _) =>
+            {
+                if (!Register()) return;
+                _retry?.Dispose();
+                _retry = null;
+                AgentLog.Info("快捷键 Ctrl+Alt+Shift+Q 已经可以用了");
+            };
+            _retry.Start();
         }
+
+        private bool Register() => Handle != IntPtr.Zero && RegisterHotKey(Handle, Id, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.Q);
 
         protected override void WndProc(ref Message m)
         {
@@ -691,7 +655,8 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
 
         public void Dispose()
         {
-            UnregisterHotKey(Handle, Id);
+            _retry?.Dispose();
+            if (Handle != IntPtr.Zero) UnregisterHotKey(Handle, Id);
             DestroyHandle();
         }
     }

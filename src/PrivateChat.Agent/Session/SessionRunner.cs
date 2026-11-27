@@ -819,11 +819,14 @@ public sealed partial class SessionRunner : ISessionHost
     {
         RefreshElevatedFilter();
         var before = _input.Delivered;
-        // 文字被挡掉了要告诉键鼠线程：剩下的段不发了
-        InputApplied result;
-        if (frame is ControlFrame.Text t)
-            result = !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
-        else result = Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+        // 文字被挡掉了要告诉键鼠线程：剩下的段不发了。电脑前开着要先回答的问题时一律丢掉（和普通方式一样，见 InputController.ApplyRemote）
+        var result = InputApplied.Blocked;
+        _input.ApplyRemote(() =>
+        {
+            if (frame is ControlFrame.Text t)
+                result = !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
+            else result = Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+        });
         // 真往系统里送了的才算"送进去了"（挡掉的、零滚动的不算）
         if (result == InputApplied.Sent) NoteDelivered(frame, _input.Delivered > before);
         return result;
@@ -922,7 +925,7 @@ public sealed partial class SessionRunner : ISessionHost
         });
     }
 
-    private void HandleInput(ControlFrame frame, int generation)
+    private void HandleInput(ControlFrame frame, int generation) => _ = _input.ApplyRemote(() =>
     {
         switch (frame)
         {
@@ -948,7 +951,7 @@ public sealed partial class SessionRunner : ISessionHost
                 _clipboardWrite = WriteClipboardAsync(c.Value, generation);
                 break;
         }
-    }
+    });
 
     /// <summary>
     /// 服务模式：管理员权限的窗口（任务管理器、提权的命令行、PromptOnSecureDesktop=0 时平常桌面上的 UAC 提示）挡掉了一个输入。

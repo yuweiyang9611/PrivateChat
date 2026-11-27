@@ -47,14 +47,14 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
                 next = Listen(false);
                 try
                 {
-                    if (!IsElevatedAdministrator(channel))
+                    if (ElevatedRequester(channel) is not { } requester)
                     {
                         AgentLog.Warn($"管理管道：进程 {channel.RemoteProcessId} 不是提权后的管理员，断开");
                         continue;
                     }
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromMinutes(2));
-                    var peer = new PipePeer(channel, HandleAsync);
+                    var peer = new PipePeer(channel, (cmd, message) => HandleAsync(cmd, message, requester, timeout.Token));
                     await peer.RunAsync(timeout.Token);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -66,23 +66,23 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
         finally { await next.DisposeAsync(); }
     }
 
-    private Task<JsonObject?> HandleAsync(string cmd, JsonObject message)
+    private async Task<JsonObject?> HandleAsync(string cmd, JsonObject message, string requester, CancellationToken ct)
     {
         switch (cmd)
         {
             case "status":
-                return Task.FromResult<JsonObject?>(new JsonObject { ["version"] = AgentService.Version, ["state"] = state(), ["ceiling"] = (int)settings.Read() });
+                return new JsonObject { ["version"] = AgentService.Version, ["state"] = state(), ["ceiling"] = (int)settings.Read() };
             case "getSecureDesktop":
-                return Task.FromResult<JsonObject?>(new JsonObject { ["ceiling"] = (int)settings.Read(), ["sasAllowed"] = SasPolicy.AllowsServices(SasPolicy.Read()) });
+                return new JsonObject { ["ceiling"] = (int)settings.Read(), ["sasAllowed"] = SasPolicy.AllowsServices(SasPolicy.Read()) };
             case "setSecureDesktop":
-                return SetCeilingAsync(message["ceiling"]?.GetValue<int>() ?? -1);
+                return await SetCeilingAsync(message["ceiling"]?.GetValue<int>() ?? -1);
             case "setup":
             {
                 var text = message["text"]?.GetValue<string>() ?? "";
                 if (!AgentConfig.TryParseSetup(text, out _, out _, out _)) throw new InvalidOperationException("配置串或服务器地址不对");
                 AgentLog.Info("管理员给了新的配置串，重新设置");
-                bridge.AdminSetup(text);
-                return Task.FromResult<JsonObject?>([]);
+                await bridge.AdminSetup(text, requester).WaitAsync(ct);
+                return new JsonObject { ["saved"] = true };
             }
             default:
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
@@ -122,15 +122,16 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
     }
 
     /// <summary>以连上来的进程的身份看它的令牌：提权了、而且是管理员组的。</summary>
-    private static bool IsElevatedAdministrator(PipeChannel channel)
+    private static string? ElevatedRequester(PipeChannel channel)
     {
-        var ok = false;
+        string? sid = null;
         channel.RunAsClient(() =>
         {
             using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-            ok = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) || identity.IsSystem;
+            if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) || identity.IsSystem)
+                sid = identity.User?.Value;
         });
-        return ok;
+        return sid;
     }
 
     /// <summary>管理员这边（安装程序、--configure）：连上服务的管理管道（等它起来，最多 timeout）。</summary>

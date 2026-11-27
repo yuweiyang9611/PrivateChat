@@ -18,7 +18,8 @@ internal sealed partial class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
-    string logDir, SecureDesktopGrant initialGrant) : ISessionHost
+    string logDir, SecureDesktopGrant initialGrant, uint? approvedConsole = null, Func<ConsoleLogin, Task<bool>>? askConsole = null,
+    string? owner = null, ConsoleLogin? approvedLogin = null, Func<uint, ConsoleLogin>? consoleIdentity = null) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -40,7 +41,7 @@ internal sealed partial class WorkerSessionHost(
     /// 调低这次远程的上限：服务手里的马上换成新的（批帧、Ctrl+Alt+Del、剪贴板马上按新的），版本号加一并马上告诉工作进程
     /// （它用上的比这个旧就先当暂停），再把新的上限送过去等它确认；没确认就结束这次远程。返回时工作进程已经用上了新的上限，或者这次远程结束了。
     /// </summary>
-    public async Task RestrictAsync(SecureDesktopGrant limit)
+    public async Task RestrictAsync(SecureDesktopGrant limit, bool mayEnd = true)
     {
         PipePeer? peer;
         bool end;
@@ -51,7 +52,7 @@ internal sealed partial class WorkerSessionHost(
         {
             next = _grant.Restrict(limit);
             if (next == _grant) return;
-            end = _grant.EndsWhenChangedTo(next, Request);
+            end = mayEnd && _grant.EndsWhenChangedTo(next, Request);
             _grant = next;
             revision = ++_grantRevision;
             _authoritySeq++;
@@ -91,8 +92,8 @@ internal sealed partial class WorkerSessionHost(
         var ct = _cts.Token;
         try
         {
-            var session = ConsoleSession.ActiveId();
-            if (session == ConsoleSession.None)
+            var session = approvedConsole ?? ConsoleSession.ActiveId();
+            if (session == ConsoleSession.None || session != ConsoleSession.ActiveId())
             {
                 Finish("这台电脑的屏幕正在切换用户，起不来远程");
                 return;
@@ -111,10 +112,11 @@ internal sealed partial class WorkerSessionHost(
             SessionLockNotice.Changed += OnSessionLock;
             RelockAtStart.WorkerStartedSinceServiceStart = true;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
+            ct.ThrowIfCancellationRequested();
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
                 restricted: true,
-                environment: new Dictionary<string, string?> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") });
+                environment: ServicePaths.SystemChildEnvironment());
             AgentLog.Info($"远程 {Id}：工作进程 {process.Id}（会话 {session}）");
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connect.CancelAfter(ConnectTimeout);
@@ -189,6 +191,8 @@ internal sealed partial class WorkerSessionHost(
             case "lockOperated":
                 OnLockOperated(message);
                 return null;
+            case "askConsole":
+                return new JsonObject { ["accepted"] = await ConsoleLoginApprovedAsync(PipePeer.Body<ConsoleLogin>(message)) };
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
@@ -246,6 +250,8 @@ internal sealed partial class WorkerSessionHost(
             catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程停下没回音：{ex.Message}"); }
         }
         await _cts.CancelAsync();
+        try { await _run; }
+        catch (Exception) { }
         if (_process is { } process)
         {
             if (!process.WaitForExit(5000))
@@ -255,8 +261,6 @@ internal sealed partial class WorkerSessionHost(
             }
             process.Dispose();
         }
-        try { await _run; }
-        catch (Exception) { }
         if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
         _audit.End();

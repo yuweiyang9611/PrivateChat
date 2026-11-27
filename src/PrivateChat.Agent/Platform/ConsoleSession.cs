@@ -22,6 +22,18 @@ internal static class ConsoleSession
 
     public static uint ActiveId() => Native.WTSGetActiveConsoleSessionId();
 
+    internal static string? UserSid(uint session)
+    {
+        if (session == None) return "";
+        try
+        {
+            using var identity = SessionLauncher.UserIdentity(session);
+            return identity.User?.Value ?? "";
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1008) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return ""; }
+    }
+
     public static uint CurrentProcessSession() => Native.ProcessIdToSessionId((uint)Environment.ProcessId, out var session) ? session : None;
 
     /// <summary>

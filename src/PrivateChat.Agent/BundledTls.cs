@@ -44,7 +44,7 @@ public static class AgentTransport
 
     private static readonly Lazy<X509Certificate2?> TestRootCertificate = new(() =>
     {
-        if (Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") != "1") return null;
+        if (!Service.SessionWorker.TestSeamsAllowed()) return null;
         var path = Environment.GetEnvironmentVariable(TestRootVariable);
         if (string.IsNullOrWhiteSpace(path)) return null;
         AgentLog.Warn($"测试模式：自带的 TLS 只信任 {path} 里的根证书（{TestRootVariable}），不能用于正常使用");

@@ -9,7 +9,6 @@ using PrivateChat.Contracts.Remote;
 namespace PrivateChat.Agent;
 
 public sealed record DeviceCode(string Code, string PollToken, int ExpiresInSeconds);
-public sealed record DevicePoll(string Status, string? DeviceToken, Guid? DeviceId);
 public sealed record SessionInfo(Guid Id, RemoteSessionState State, RemoteSessionMode Mode, string? EndReason,
     int? SecureDesktopLevel = null, bool AllowUac = false);
 

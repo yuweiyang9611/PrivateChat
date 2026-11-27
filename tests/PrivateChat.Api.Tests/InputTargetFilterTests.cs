@@ -327,6 +327,35 @@ public class InputControllerTests
     }
 
     [Fact]
+    public void Local_question_releases_pressed_keys_and_discards_remote_input_until_closed()
+    {
+        var sink = new RecordingSink();
+        var input = new InputController(sink);
+        input.ApplyRemote(() => input.Key(0x30, true));
+        var question = input.SuspendForLocalQuestion();
+        input.ApplyRemote(() => input.MouseButton(RemoteMouseButton.Left, true));
+        Assert.False(input.ApplyRemote(() => input.Text("blocked")));
+        question.Dispose();
+        Assert.True(input.ApplyRemote(() => input.Text("allowed")));
+        Assert.Equal(["key 30 down", "key 30 up", "text allowed"], sink.Events);
+    }
+
+    [Fact]
+    public void Overlapping_local_questions_resume_only_after_the_last_one_and_disposing_twice_counts_once()
+    {
+        var sink = new RecordingSink();
+        var input = new InputController(sink);
+        var first = input.SuspendForLocalQuestion();
+        var second = input.SuspendForLocalQuestion();
+        first.Dispose();
+        first.Dispose();
+        Assert.False(input.ApplyRemote(() => input.Text("still blocked")));
+        second.Dispose();
+        Assert.True(input.ApplyRemote(() => input.Text("allowed")));
+        Assert.Equal(["text allowed"], sink.Events);
+    }
+
+    [Fact]
     public void Without_a_filter_nothing_changes()
     {
         var sink = new RecordingSink();

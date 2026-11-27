@@ -13,19 +13,19 @@ namespace PrivateChat.Agent.Service;
 /// 服务这边的"界面"（<see cref="IAgentUi"/>）：服务在会话 0，自己没法显示任何东西，托盘、同意窗口、红条、设备码、剪贴板都转给
 /// 控制台会话里以登录用户身份跑的界面进程（<see cref="HelperProcess"/>）。界面进程由 <see cref="HelperSupervisor"/> 起、看着、掉了重起。
 /// - 状态类的（托盘状态、设备码、连不上的原因、红条）记下最后一次的，界面进程（重新）连上时补发——它晚到、重启过都不会漏；
-/// - 同意：没有界面进程（没人登录、刚好在重启）就当没人回答，立刻返回 null（不让控制端白等 30 秒）；有就等它回答，请求取消时叫它收起窗口；
+/// - 同意：只等选中的控制台会话里的界面进程，连上或重启也只用剩下的时间，请求取消时叫它收起窗口；
 /// - 设置：服务的服务器地址决定它装哪个版本（以 SYSTEM 运行），不能让普通用户改——这里不问界面进程，等管理员设置（<see cref="Setup"/>）。
 /// </summary>
 internal sealed partial class HelperBridgeUi : IAgentUi
 {
-    private readonly Lock _gate = new();
-    private PipePeer? _peer;
-    private uint _session = ConsoleSession.None;
+    private readonly Session.ConsoleHelper<PipePeer> _helper = new();
     private (AgentState State, string Detail) _state = (AgentState.Connecting, "正在启动");
     private (string? Code, string? Server) _deviceCode;
     private (ConnectionProblem? Problem, string? Server) _problem;
     private AgentSessionRequest? _banner;
-    private readonly Channel<string> _setup = Channel.CreateUnbounded<string>();
+    private sealed record Setting(string Text, string? Requester, TaskCompletionSource Saved);
+    private readonly Channel<Setting> _setup = Channel.CreateUnbounded<Setting>();
+    private Setting? _activeSetting;
 
     public event Action? DisconnectRequested;
     public event Action? SetupRequested;
@@ -40,22 +40,12 @@ internal sealed partial class HelperBridgeUi : IAgentUi
     public event Action? DisplayChanged;
 
     /// <summary>连着的界面进程在哪个 Windows 会话里（没连着时 <see cref="ConsoleSession.None"/>）。服务转剪贴板之前要对一下（见 WorkerSessionHost）。</summary>
-    public uint AttachedSession
-    {
-        get
-        {
-            lock (_gate) return _session;
-        }
-    }
+    public uint AttachedSession => _helper.Current.Session;
 
     /// <summary>界面进程连上了（peer，在 session 会话里）或断了（null）。连上时把记着的状态补发过去。</summary>
     public void Attach(PipePeer? peer, uint session)
     {
-        lock (_gate)
-        {
-            _peer = peer;
-            _session = peer is null ? ConsoleSession.None : session;
-        }
+        _helper.Attach(session, peer);
         if (peer is null) return;
         Notify("secureDesktop", new JsonObject { ["ceiling"] = Volatile.Read(ref _ceiling) });
         Notify("setState", new JsonObject { ["state"] = _state.State.ToString(), ["detail"] = _state.Detail });
@@ -89,22 +79,18 @@ internal sealed partial class HelperBridgeUi : IAgentUi
     /// 管理员（安装程序、--configure，经管理管道）给的配置串：交给 AskSetupAsync，并叫 AgentService 重新设置（它在等的话直接拿到）。
     /// 界面进程那边的"重新设置"不走这里（普通用户不能改服务器地址），它自己以管理员身份起 --configure。
     /// </summary>
-    public void AdminSetup(string text)
+    public Task AdminSetup(string text, string? requester = null)
     {
         // 先叫"重新设置"再交配置串：AgentService 正在等配置串时"重新设置"什么都不做（同步就判断完了），配置串到了它直接拿去用；
         // 连着服务器时先被打断、回到等配置串，再拿到这一份。反过来的话，等着的那边拿到配置串刚开始登记就被"重新设置"打断，又回去干等
-        while (_setup.Reader.TryRead(out _)) { } // 只留最新的
+        while (_setup.Reader.TryRead(out var old)) old.Saved.TrySetCanceled();
         SetupRequested?.Invoke();
-        _setup.Writer.TryWrite(text);
+        var setting = new Setting(text, requester, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        _setup.Writer.TryWrite(setting);
+        return setting.Saved.Task;
     }
 
-    private PipePeer? Peer
-    {
-        get
-        {
-            lock (_gate) return _peer;
-        }
-    }
+    private PipePeer? Peer => _helper.Current.Peer;
 
     private void Notify(string cmd, JsonObject body)
     {
@@ -122,7 +108,35 @@ internal sealed partial class HelperBridgeUi : IAgentUi
     {
         if (error is { Length: > 0 }) AgentLog.Warn($"配置无效：{error}");
         AgentLog.Info("等管理员设置服务器（安装程序或\"重新设置\"）");
-        return await _setup.Reader.ReadAsync(ct);
+        _activeSetting = await _setup.Reader.ReadAsync(ct);
+        return _activeSetting.Text;
+    }
+
+    internal AgentConfig SaveSetting(AgentConfig existing, HandoverPayload payload, string directory)
+    {
+        var setting = _activeSetting ?? throw new IOException("找不到这次设置。");
+        try
+        {
+            using var guard = setting.Requester is null ? null : SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+            var owner = setting.Requester is null ? existing.OwnerSid : InstallTransaction.ReadOwner();
+            if (setting.Requester is not null && existing.HasServer && !ImportRules.SameServer(existing.ServerUrl, payload.ServerUrl))
+                owner = setting.Requester;
+            var config = ImportRules.Merge(existing, payload with { RequesterSid = setting.Requester }, Dpapi.Protect, replace: true);
+            config.OwnerSid = owner;
+            if (setting.Requester is not null) InstallTransaction.PrepareSetup(config);
+            var path = Path.Combine(directory, "config.json");
+            using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                config.Save(file);
+                file.Flush(true);
+            }
+            SafeDirectory.Replace(path + ".tmp", path);
+            if (setting.Requester is not null) InstallTransaction.CompleteSetup(required: true);
+            setting.Saved.TrySetResult();
+            return config;
+        }
+        catch (Exception ex) { setting.Saved.TrySetException(ex); throw; }
+        finally { _activeSetting = null; }
     }
 
     public void ShowDeviceCode(string? code, string? serverUrl)
@@ -144,46 +158,52 @@ internal sealed partial class HelperBridgeUi : IAgentUi
     }
 
     public async Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)
-        => (await AskConsentAsync(request, false, ct))?.Accept;
+        => (await AskConsentAsync(request, false, ConsoleSession.ActiveId(), ct))?.Accept;
 
-    public async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
+    public Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
+        => AskConsentAsync(request, offerUac, ConsoleSession.ActiveId(), ct);
+
+    /// <summary>
+    /// 只问 session 会话里的界面进程（界面进程重连了接着等，用剩下的时间）。回答回来时控制台已经不是这个会话、
+    /// 或者界面进程换了，这次回答不算（再问换上来的那一个）。勾选"也允许处理管理员确认"只对回答的这个人、这一次登录算。
+    /// </summary>
+    internal async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, uint session, CancellationToken ct)
     {
-        PipePeer? peer;
-        uint session;
-        lock (_gate) (peer, session) = (_peer, _session);
-        if (peer is null)
+        if (session == ConsoleSession.None)
         {
-            AgentLog.Info($"{request.ControllerName} 请求远程，但这台电脑前没有登录的人（或界面进程不在），没人能点同意");
+            AgentLog.Info($"{request.ControllerName} 请求远程，但这台电脑前没有登录的人，没人能点同意");
             return null;
         }
-        try
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds)));
+        ct = deadline.Token;
+        while (!ct.IsCancellationRequested && session == ConsoleSession.ActiveId())
         {
-            var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request), ["offerUac"] = offerUac },
-                TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds) + 10), ct);
-            if (reply["answer"]?.GetValue<bool>() is not { } accept) return null;
-            var allowUac = accept && offerUac && reply["allowUac"]?.GetValue<bool>() == true;
-            // 勾选只对回答的这个人算：记下它在哪个会话、哪一次登录；回答回来时界面进程已经换了（换了用户）就不认这个勾选
-            bool same;
-            lock (_gate) same = _peer == peer && _session == session;
-            if (allowUac && !same)
+            var (peer, changed) = await _helper.WaitAsync(session, ct);
+            if (session != ConsoleSession.ActiveId()) return null;
+            try
             {
-                AgentLog.Warn("同意窗口回答回来时界面进程已经换了，不认\"也允许处理管理员确认\"的勾选");
-                allowUac = false;
+                var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request), ["offerUac"] = offerUac },
+                    TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds)), ct);
+                if (PeerIn(session) != peer || session != ConsoleSession.ActiveId()) continue;
+                if (reply["answer"]?.GetValue<bool?>() is not { } accept) return null;
+                var allowUac = accept && offerUac && reply["allowUac"]?.GetValue<bool>() == true;
+                return new(accept, allowUac, session, allowUac ? ConsoleSession.Info(session).LogonTime : null);
             }
-            return new(accept, allowUac, session, allowUac ? ConsoleSession.Info(session).LogonTime : null);
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 请求取消了（对方取消、超时、改用 PIN）：叫界面进程收起窗口。不能用 ct.Register 发：取消时先跑的是 CallAsync 里等回答的那个回调，
+                // 它让这里接着往下走、把后注册的回调撤掉了，通知就发不出去
+                if (PeerIn(session) == peer) Notify("cancelConsent", new JsonObject { ["sessionId"] = request.SessionId.ToString() });
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException)
+            {
+                AgentLog.Warn($"同意窗口没有回答（{ex.GetType().Name}）");
+                await changed.WaitAsync(ct);
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // 请求取消了（对方取消、超时、改用 PIN）：叫界面进程收起窗口。不能用 ct.Register 发：取消时先跑的是 CallAsync 里等回答的那个回调，
-            // 它让这里接着往下走、把后注册的回调撤掉了，通知就发不出去
-            Notify("cancelConsent", new JsonObject { ["sessionId"] = request.SessionId.ToString() });
-            return null;
-        }
-        catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException)
-        {
-            AgentLog.Warn($"同意窗口没有回答：{ex.Message}");
-            return null;
-        }
+        return null;
     }
 
     private int _ceiling;
@@ -215,7 +235,8 @@ internal sealed partial class HelperBridgeUi : IAgentUi
 
     private PipePeer? PeerIn(uint session)
     {
-        lock (_gate) return _session == session ? _peer : null;
+        var current = _helper.Current;
+        return current.Session == session ? current.Peer : null;
     }
 
     private static async Task<string?> ReadClipboardAsync(PipePeer? peer, int? epoch)

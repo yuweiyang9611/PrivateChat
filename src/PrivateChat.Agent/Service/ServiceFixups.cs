@@ -1,10 +1,14 @@
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
-using PrivateChat.Agent.Platform;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent.Service;
 
+/// <summary>
+/// 服务每次启动时补上的两样（安装程序不写，由新装、升级后第一次启动的服务写）：事件日志的来源、本机上限（没有这个值、也没记过就写成默认，只写一次）。
+/// 安装事务动手之前记下这两样原来的样子（<see cref="InstallTransaction"/> 的 RawCeiling、HadEventSource），
+/// 退回时照原样放回：全新安装退回不留下，升级退回不动管理员设过的上限。卸载时删掉（<see cref="Remove"/>）。
+/// </summary>
 internal static class ServiceFixups
 {
     private const string EventKey = @"SYSTEM\CurrentControlSet\Services\EventLog\Application\PrivateChatAgent";
@@ -24,18 +28,6 @@ internal static class ServiceFixups
             AgentLog.Error($"未能完成{setting}的设置", ex);
         }
     }
-
-    internal static void UpdateInstallRecord(string path) => TryRepair(() =>
-    {
-        var info = File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))?.AsObject() ?? throw new InvalidDataException("安装记录为空") : [];
-        if (!info.ContainsKey("sasOriginal")) info["sasOriginal"] = SasPolicy.Read();
-        info["version"] = AgentService.Version;
-        info["installedAt"] = DateTimeOffset.Now.ToString("O");
-        var original = info["sasOriginal"]?.GetValue<int?>();
-        File.WriteAllText(path + ".tmp", info.ToJsonString());
-        File.Move(path + ".tmp", path, true);
-        SasPolicy.Write(SasPolicy.Allowing(original));
-    }, "安装记录和系统策略");
 
     private static void RegisterEventSource()
     {
@@ -67,5 +59,38 @@ internal static class ServiceFixups
         Registry.LocalMachine.DeleteSubKeyTree(EventKey, false);
         using var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key, writable: true);
         key?.DeleteValue(SecureDesktopSettings.Value, false);
+    }
+
+    internal static bool EventSourceExists()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(EventKey);
+        return key is not null;
+    }
+
+    internal static InstallTransaction.SavedValue? ReadCeiling()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key);
+        return InstallTransaction.SavedValue.Read(key, SecureDesktopSettings.Value);
+    }
+
+    /// <summary>安装事务退回时：上限和事件日志来源放回动手之前的样子（原来没有的删掉，原来有的写回原值）。</summary>
+    internal static void Restore(InstallTransaction.SavedValue? ceiling, bool hadEventSource)
+    {
+        if (!hadEventSource) Registry.LocalMachine.DeleteSubKeyTree(EventKey, false);
+        if (ceiling is not null)
+        {
+            using var key = Registry.LocalMachine.CreateSubKey(SecureDesktopSettings.Key);
+            key.SetValue(SecureDesktopSettings.Value, ceiling.Decode(), ceiling.Kind);
+            key.Flush();
+            return;
+        }
+        using (var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key, writable: true))
+        {
+            if (key is null) return;
+            key.DeleteValue(SecureDesktopSettings.Value, false);
+            key.Flush();
+            if (key.ValueCount > 0 || key.SubKeyCount > 0) return;
+        }
+        Registry.LocalMachine.DeleteSubKey(SecureDesktopSettings.Key, false);
     }
 }

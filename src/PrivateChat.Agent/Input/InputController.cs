@@ -51,6 +51,46 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
         return sent;
     }
 
+    private readonly Lock _localDialog = new();
+    /// <summary>电脑前正开着几个要先回答的问题（托盘的"会断开，继续吗？"）。拿着 _localDialog 读写。</summary>
+    private int _questions;
+
+    /// <summary>
+    /// 电脑前开了一个要先回答的问题：先松开按着的，之后远程的键鼠、文字都丢掉，直到返回的这个被 Dispose（只算一次，
+    /// 几个问题叠着时最后一个关了才恢复）。用 using 拿着，出错、提前返回也不会一直停着。
+    /// </summary>
+    internal IDisposable SuspendForLocalQuestion()
+    {
+        lock (_localDialog)
+        {
+            _questions++;
+            ReleaseHeldInputs();
+        }
+        return new LocalQuestion(this);
+    }
+
+    private sealed class LocalQuestion(InputController owner) : IDisposable
+    {
+        private int _closed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            lock (owner._localDialog) owner._questions--;
+        }
+    }
+
+    /// <summary>远程来的一下：没有问题开着才发（和开问题排成一队）。返回 false = 丢掉了。</summary>
+    internal bool ApplyRemote(Action send)
+    {
+        lock (_localDialog)
+        {
+            if (_questions > 0) return false;
+            send();
+            return true;
+        }
+    }
+
     // 常用扫描码（集合 1；0xE0 前缀的是扩展键）
     private const ushort Ctrl = 0x1D, Shift = 0x2A, Alt = 0x38, Tab = 0x0F, Esc = 0x01, LeftWin = 0xE05B, PrintScreen = 0xE037;
 
@@ -173,6 +213,11 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
 
     /// <summary>松开记着的（真发出去了的）按下；被挡掉的那些本来就没按下去。</summary>
     public void ReleaseAll()
+    {
+        lock (_localDialog) ReleaseHeldInputs();
+    }
+
+    private void ReleaseHeldInputs()
     {
         List<ushort> keys;
         List<RemoteMouseButton> buttons;
