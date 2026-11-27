@@ -32,13 +32,12 @@ internal sealed class FirstRunInstall : IDisposable
 
     internal async Task<FirstRunOffer> CheckAsync(bool isReset, CancellationToken ct)
     {
-        if (isReset) return FirstRunOffer.Reset;
         if (!Enabled) return FirstRunOffer.Disabled;
         try
         {
             return await Task.Run(async () =>
             {
-                var state = CheckState();
+                var state = CheckState(isReset: isReset);
                 if (state != FirstRunOffer.Offer || _devDirectory is not null) return state;
                 if (_source is not { } opening) return FirstRunOffer.Disabled;
                 _verify.TrySetResult(true);
@@ -154,7 +153,8 @@ internal sealed class FirstRunInstall : IDisposable
             check = CheckSource(source, path);
             if (check != FirstRunOffer.Offer) return (check, null);
             if (!await _verify.Task.ConfigureAwait(false)) return (FirstRunOffer.Disabled, null);
-            if (source.Verify().Version != AgentService.Version) return (FirstRunOffer.BadSignature, null);
+            check = CheckState(signed: source.Verify().Version == AgentService.Version);
+            if (check != FirstRunOffer.Offer) return (check, null);
             var verified = source;
             source = null;
             return (FirstRunOffer.Offer, verified);
@@ -168,29 +168,22 @@ internal sealed class FirstRunInstall : IDisposable
         finally { source?.Dispose(); }
     }
 
-    private FirstRunOffer CheckState(bool starting = false)
+    private FirstRunOffer CheckState(bool starting = false, bool signed = true, bool isReset = false)
     {
-        if (!Enabled) return FirstRunOffer.Disabled;
-        if (Switching && !starting) return FirstRunOffer.Busy;
-        if (!AtConsole()) return FirstRunOffer.NotConsole;
-        bool singleFile = _devDirectory is not null || (SingleFile && Environment.ProcessPath is not null);
-        if (!singleFile) return FirstRunOffer.NotSingleFile;
-
-        var (drive, substituted) = _devDirectory is not null
-            ? (DriveType.Fixed, false) : FirstRunSource.PathDrive(Environment.ProcessPath!);
-        var location = FirstRunRules.DriveAvailability(drive, substituted);
-        if (location != FirstRunOffer.Offer) return location;
-        if (ServiceRegistered()) return FirstRunOffer.ServicePresent;
-
-        var absent = _existing ? FirstRunOffer.NotPaired : FirstRunOffer.Offer;
+        var single = _devDirectory is not null || (SingleFile && Environment.ProcessPath is not null);
+        var (drive, substituted) = single && _devDirectory is null
+            ? FirstRunSource.PathDrive(Environment.ProcessPath!) : (DriveType.Fixed, false);
+        var available = FirstRunRules.Availability(Enabled, false, isReset, single, signed, ServiceRegistered(),
+            AtConsole(), drive, substituted, Switching && !starting);
+        if (available != FirstRunOffer.Offer) return available;
         AgentConfig config;
         try { config = AgentConfig.Parse(File.ReadAllText(Path.Combine(_dataDir, "config.json"))); }
-        catch (FileNotFoundException) { return absent; }
-        catch (DirectoryNotFoundException) { return absent; }
+        catch (FileNotFoundException) { config = new(); }
+        catch (DirectoryNotFoundException) { config = new(); }
         if (_existing) return config.HasServer && config.DeviceId.HasValue && config.DeviceTokenProtected.Length > 0
             ? FirstRunOffer.Offer : FirstRunOffer.NotPaired;
-        return config.HasServer || config.DeviceTokenProtected is { Length: > 0 }
-            ? FirstRunOffer.AlreadyConfigured : FirstRunOffer.Offer;
+        return FirstRunRules.Availability(Enabled, config.HasServer || config.DeviceTokenProtected.Length > 0,
+            false, single, true, false, true, drive, substituted, false);
     }
 
     private static FirstRunOffer CheckSource(FirstRunSource source, string path)
@@ -203,7 +196,7 @@ internal sealed class FirstRunInstall : IDisposable
 
     private bool AtConsole()
     {
-        if (_devDirectory is not null) return true;
+        if (_devDirectory is not null) return SessionWorker.TestSeamsAllowed();
         var session = ConsoleSession.CurrentProcessSession();
         return session != ConsoleSession.None && session == ConsoleSession.ActiveId() && !Telemetry.HardwareInfo.RemoteDesktopSession();
     }
@@ -211,7 +204,7 @@ internal sealed class FirstRunInstall : IDisposable
     private bool ServiceRegistered()
     {
 #if DEBUG
-        if (_devDirectory is not null)
+        if (_devDirectory is not null && SessionWorker.TestSeamsAllowed())
             return File.Exists(Path.Combine(ServiceDeviceMarker.TestDirectory ?? Path.Combine(_devDirectory, "service-state"), "installed"));
 #endif
         return ServiceControl.Registered(ServicePaths.ServiceName);

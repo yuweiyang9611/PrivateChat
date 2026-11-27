@@ -37,6 +37,26 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
     private readonly HashSet<RemoteMouseButton> _dropped = [];
     private readonly Lock _gate = new();
 
+    private readonly Lock _localDialog = new();
+    private bool _suspended;
+
+    internal void SuspendForLocalQuestion(bool suspend)
+    {
+        lock (_localDialog)
+        {
+            _suspended = suspend;
+            if (suspend) ReleaseHeldInputs();
+        }
+    }
+
+    internal void ApplyRemote(Action send)
+    {
+        lock (_localDialog)
+        {
+            if (!_suspended) send();
+        }
+    }
+
     // 常用扫描码（集合 1；0xE0 前缀的是扩展键）
     private const ushort Ctrl = 0x1D, Shift = 0x2A, Alt = 0x38, Tab = 0x0F, Esc = 0x01, LeftWin = 0xE05B, PrintScreen = 0xE037;
 
@@ -159,6 +179,11 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
 
     /// <summary>松开记着的（真发出去了的）按下；被挡掉的那些本来就没按下去。</summary>
     public void ReleaseAll()
+    {
+        lock (_localDialog) ReleaseHeldInputs();
+    }
+
+    private void ReleaseHeldInputs()
     {
         List<ushort> keys;
         List<RemoteMouseButton> buttons;

@@ -34,13 +34,14 @@ internal static partial class Installer
         internal void CheckApproval(AgentConfig? previous, bool registered)
         {
             if (registered && previous is null && payload.Kind == "adopt" && ServiceDeviceMarker.Read() == payload.DeviceId)
-                throw new IOException("现有设备编号相同，但无法核对已保存的配对。请先检查原有设置。");
+                throw new HandoverException(InstallerExit.UnreadablePairing);
             if (!approval.Covers(HandoverApproval.Describe(previous, payload, registered)))
                 throw new IOException("原有配对刚刚发生了变化，请重新运行安装程序并确认。");
         }
 
-        internal async Task StartAsync(CancellationToken ct)
+        internal async Task StartAsync(ServiceControl.Recovery recovery, CancellationToken ct)
         {
+            if (InstallTransaction.Expired(id)) throw new HandoverException();
             await using var listener = new HandoverListener(PipeChannel.Security(PipeChannel.LocalSystem), ct);
             using var installer = Process.GetCurrentProcess();
             InstallTransaction.Grant(new(id, new(listener.Name, installer.Id), installer.StartTime.ToFileTimeUtc(), approval.Replace));
@@ -69,7 +70,7 @@ internal static partial class Installer
             if (first.HasExited) throw new HandoverException(InstallerExit.ServiceStartFailed);
             var channel = await listener.Connection;
             if (channel.RemoteProcessId != pid) throw new HandoverException(InstallerExit.ServiceStartFailed);
-            ServiceControl.WriteRecovery(Name, ServiceControl.DefaultRecovery);
+            ServiceControl.WriteRecovery(Name, recovery);
             deadline.CancelAfter(TimeSpan.FromSeconds(30));
             try { Result = await HandoverPipe.ServeAsync(channel, Provide, null, deadline.Token); }
             catch (Exception)
@@ -185,7 +186,7 @@ internal static partial class Installer
                 var sourceAddress = AgentConfig.DisplayServer(preview.ServerUrl) + new Uri(preview.ServerUrl).AbsolutePath.TrimEnd('/');
                 BeginInvoke(() =>
                 {
-                    _log.Text = $"这台电脑将连接到：{approval.Address}\r\n发起安装的 Windows 账户：{account}（{sid}）\r\n"
+                    _log.Text = (unfinished?.RestoreBlocked == true ? BlockedMessage + "\r\n" : "") + $"这台电脑将连接到：{approval.Address}\r\n发起安装的 Windows 账户：{account}（{sid}）\r\n"
                         + (sourceAddress == approval.Address ? "" : $"原程序使用的服务器：{sourceAddress}\r\n")
                         + $"电脑名称：{preview.DeviceName}\r\n设备编号：{preview.DeviceId?.ToString() ?? "尚未配对"}\r\n"
                         + (approval.Replace ? previous is null ? "如果这台电脑已经配对，继续安装会替换原有配对。\r\n" : "继续安装会替换这台电脑原有的配对或连接凭据。\r\n" : "");
@@ -195,13 +196,25 @@ internal static partial class Installer
                 using var confirmation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
                 using var timeout = confirmation.Token.Register(() => _choice.TrySetResult(false));
                 if (!await _choice.Task) throw new HandoverException(InstallerExit.Cancelled);
-                var supplied = await HandoverPipe.RequestAsync(channel, TimeSpan.FromSeconds(60), _reading.Token);
-                var payload = (supplied with { OwnerSid = sid ?? throw new HandoverException() }).Validate();
-                if (HandoverPreview.From(payload) != preview) throw new HandoverException();
-                var handover = new InstallerHandover(payload, id, approval);
-                using var watchdog = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-                await InstallAsync(source, null, Progress, watchdog.Token, handover);
-                result = handover.Result ?? throw new HandoverException();
+                using var guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+                RecoverPrevious(Progress);
+                var reservation = Capture(InstalledService.Capture(), id, handover: true, uninstall: false);
+                reservation.Begin(new(1, preview.Kind, preview.ServerUrl, "", "", preview.DeviceId, null, sid));
+                try
+                {
+                    var supplied = await HandoverPipe.RequestAsync(channel, TimeSpan.FromSeconds(60), _reading.Token);
+                    var payload = (supplied with { RequesterSid = sid ?? throw new HandoverException() }).Validate();
+                    if (HandoverPreview.From(payload) != preview) throw new HandoverException();
+                    var handover = new InstallerHandover(payload, id, approval);
+                    using var watchdog = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                    await InstallAsync(source, null, Progress, watchdog.Token, handover, reservation: reservation);
+                    result = handover.Result ?? throw new HandoverException();
+                }
+                finally
+                {
+                    if (InstallTransaction.Read() is { } left && left.Id == id && !left.StopAttempted && !left.ChangingImage && !left.ChangingService)
+                        RecoverPrevious(Progress);
+                }
             }
             catch (Exception ex)
             {

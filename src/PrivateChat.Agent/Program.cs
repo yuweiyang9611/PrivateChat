@@ -87,7 +87,7 @@ internal static class Program
                     handover is not null && args.Contains("--fixture-auth")));
 #endif
             case ["--service-dev", ..]: return Service.InstallerExit.Usage;
-            case ["--install" or "--uninstall" or "--configure", ..]:
+            case ["--install" or "--uninstall" or "--configure" or "--recover-install", ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Service.Installer.Run(args);
             case ["--apply-update", var staged, var newVersion, var fromVersion, var oldService, ..]:
@@ -172,15 +172,13 @@ internal static class Program
             return 1;
         }
         if (updatedFrom is null) AgentLog.Init(dataDir, console: headless);
-        var checkService = !headless || File.Exists(Path.Combine(dataDir, "switch-pending.json"));
 #if DEBUG
         if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is { } devPath)
         {
-            checkService = true;
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE"))) Environment.SetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE", Path.Combine(Path.GetFullPath(devPath), "service-state"));
         }
 #endif
-        if (checkService && Task.Run(() => new Service.SwitchCoordinator(dataDir, args).RecoverAsync(args.Contains("--autostart"))).GetAwaiter().GetResult()) return 0;
+        if (Task.Run(() => new Service.SwitchCoordinator(dataDir, args).RecoverAsync(args.Contains("--autostart"))).GetAwaiter().GetResult()) return 0;
         string? switchMessage = null;
         if (afterSwitch is not null && int.TryParse(afterSwitch, out var failure))
         {
@@ -190,13 +188,13 @@ internal static class Program
         }
 
         var consent = Value("--consent") ?? "ignore";
-        if (consent == "accept" && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") != "1")
+        if (consent == "accept" && !Service.SessionWorker.TestSeamsAllowed())
         {
             AgentLog.Warn("--consent accept 只在测试环境（PRIVATECHAT_AGENT_TEST=1）下生效");
             consent = "ignore";
         }
         var options = new AgentOptions(dataDir, Value("--name") ?? Environment.MachineName, Value("--source") is "pattern" or "busy", Value("--dry-input"), headless, Value("--source") == "busy");
-        if (Value("--pretend-version") is { } pretend && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1") AgentService.PretendVersion = pretend;
+        if (Value("--pretend-version") is { } pretend && Service.SessionWorker.TestSeamsAllowed()) AgentService.PretendVersion = pretend;
         AgentLog.Info($"PrivateChat Agent {AgentService.Version} 启动（{(headless ? "无界面" : "托盘")}），数据目录 {dataDir}");
         if (updatedFrom is not null) AgentLog.Info($"已从 {updatedFrom} 自动升级到 {AgentService.Version}");
         using var cts = new CancellationTokenSource();
@@ -210,7 +208,7 @@ internal static class Program
                 cts.Cancel();
             };
 #if DEBUG
-            if (checkService && afterSwitch is not null) _ = Service.SwitchTest.StopRelaunchedAsync(dataDir, cts);
+            if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is not null && afterSwitch is not null) _ = Service.SwitchTest.StopRelaunchedAsync(dataDir, cts);
 #endif
             var ui = new HeadlessUi(dataDir, Value("--server"), consent);
 #if DEBUG
@@ -228,7 +226,7 @@ internal static class Program
             {
                 using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
 #if DEBUG
-                if (checkService && afterSwitch is null && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH") == "setup")
+                if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is not null && afterSwitch is null && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH") == "setup")
                 {
                     var setup = Value("--server") ?? "";
                     var setupSwitch = new Service.SwitchCoordinator(dataDir, args);
@@ -240,10 +238,15 @@ internal static class Program
                 var headlessRun = Task.Run(() => service.RunAsync(runCts.Token));
                 var coordinator = new Service.SwitchCoordinator(dataDir, args, service, runCts: runCts, run: headlessRun, exit: cts.Cancel);
 #if DEBUG
-                if (checkService && afterSwitch is null)
+                if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is not null && afterSwitch is null)
                     Service.SwitchTest.RunAsync(coordinator, service, headlessRun, cts.Token).GetAwaiter().GetResult();
 #endif
-                if (!service.RetiredForHandover) headlessRun.GetAwaiter().GetResult();
+                using var watch = WatchService(coordinator, cts);
+                if (!service.RetiredForHandover)
+                {
+                    try { headlessRun.GetAwaiter().GetResult(); }
+                    finally { if (headlessRun.IsCompleted) coordinator.CompleteYield(); }
+                }
             }
             catch (OperationCanceledException) { }
             return 0;
@@ -255,7 +258,9 @@ internal static class Program
         if (switchMessage is not null) tray.SwitchNotice(switchMessage);
         tray.BindFirstRun(firstRun);
         tray.ServiceTookOver += () => { cts.Cancel(); tray.Exit(); };
-        var agent = new AgentService(options, tray, new AgentHooks(Features: () => TrayUi.Features(dataDir)));
+        var agent = new AgentService(options, tray, new AgentHooks(Features: FirstRunInstall.Enabled
+            ? () => tray.LocalSwitchAvailable ? TrayUi.Features(dataDir) : [] : null));
+        if (FirstRunInstall.Enabled) tray.HasRemoteSession = () => agent.InSession;
         tray.BindUpdateCheckWithProgress(agent.CheckForUpdateAsync, cts.Token);
         agent.RestartRequested += cts.Cancel; // 自动升级：新版本已经起来了，下面的 run 结束后托盘跟着退出
         tray.ExitRequested += async () =>
@@ -268,32 +273,28 @@ internal static class Program
         using var agentCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
         var run = Task.Run(() => agent.RunAsync(agentCts.Token));
         Service.SwitchCoordinator.Active = new(dataDir, args, agent, tray, agentCts, run, tray.Exit);
-        tray.InstallServiceRequested += () => tray.InstallFromTrayAsync(Service.SwitchCoordinator.Active, cts.Token);
+        tray.InstallServiceRequested += () => tray.InstallFromTrayAsync(Service.SwitchCoordinator.Active, agent, cts.Token);
         _ = run.ContinueWith(t =>
         {
             if (t.IsFaulted) AgentLog.Error("Agent 异常退出", t.Exception);
             if (!agent.RetiredForHandover) tray.Exit();
         }, TaskScheduler.Default);
-        // 跑着的时候管理员装上了系统服务：这个按用户运行的退出、去掉开机自启（不然两个同时在线，托盘也有两个）
-        using var serviceWatch = new System.Threading.Timer(_ =>
-        {
-            if (cts.IsCancellationRequested || !Service.SwitchCoordinator.TryTakeServiceWatch()) return;
-            try
-            {
-                if (!Service.ServiceSwitch.ServiceInstalled() || Service.SwitchCoordinator.Active.KeepRunning()) return;
-                AgentLog.Info("这台电脑装了远程协助的系统服务，按用户运行的这个退出");
-                try { Autostart.Enabled = false; }
-                catch (Exception) { }
-                cts.Cancel();
-            }
-            finally { Service.SwitchCoordinator.ReleaseServiceWatch(); }
-        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        using var serviceWatch = WatchService(Service.SwitchCoordinator.Active, cts);
         Application.Run(tray.Context);
         cts.Cancel();
         try { run.Wait(TimeSpan.FromSeconds(5)); }
         catch (AggregateException) { }
+        if (run.IsCompleted && !agent.RetiredForHandover) Service.SwitchCoordinator.Active.CompleteYield();
         return 0;
     }
+
+    private static System.Threading.Timer WatchService(Service.SwitchCoordinator coordinator, CancellationTokenSource lifetime) => new(_ =>
+    {
+        if (lifetime.IsCancellationRequested || !Service.SwitchCoordinator.TryTakeServiceWatch()) return;
+        try { if (coordinator.ShouldYield()) lifetime.Cancel(); }
+        catch (Exception ex) { AgentLog.Warn($"核对服务状态失败（{ex.GetType().Name}）"); }
+        finally { Service.SwitchCoordinator.ReleaseServiceWatch(); }
+    }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
 
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint value);
 }

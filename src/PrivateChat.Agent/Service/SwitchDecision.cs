@@ -4,6 +4,8 @@ internal enum SwitchAction { Retry, Clean, Resume, Stuck }
 
 internal static class SwitchDecision
 {
+    internal static bool CanOffer(bool elevated, bool session) => !elevated || !session;
+
     internal static bool AskBeforeActive(string? owner, string? consoleUser) =>
         !string.IsNullOrEmpty(owner) && consoleUser is not null && !string.Equals(owner, consoleUser, StringComparison.OrdinalIgnoreCase);
 
@@ -34,21 +36,22 @@ internal static class SwitchDecision
         var kind = PayloadKind(config.DeviceId, token.Length > 0);
         var adopt = kind == "adopt";
         return new HandoverPayload(1, kind, config.ServerUrl, config.AccessClientId,
-            secret, adopt ? config.DeviceId : null, adopt ? token : null, null).Validate();
+            secret, adopt ? config.DeviceId : null, adopt ? token : null, null,
+            RetiringSession: adopt ? config.RetiredSession : null, PendingEnds: adopt ? config.PendingEnds?.ToArray() : null).Validate();
     }
 
     internal static bool CredentialMatches(AgentConfig saved, HandoverPayload request) =>
         request.DeviceId is { } id && saved.DeviceId == id && ImportRules.SameServer(saved.ServerUrl, request.ServerUrl)
         && HandoverPayload.MatchesDevice(saved.DeviceToken, id);
 
-    internal static SwitchAction Decide(bool failed, int? outcome, bool absent) =>
+    internal static SwitchAction Decide(int? outcome, bool absent) =>
         outcome == InstallerExit.RollbackIncomplete ? SwitchAction.Stuck :
-        !failed && outcome == 0 ? SwitchAction.Clean : absent ? SwitchAction.Resume : SwitchAction.Stuck;
+        outcome == 0 ? SwitchAction.Clean : absent ? SwitchAction.Resume : SwitchAction.Stuck;
 
     internal static SwitchAction Start(bool? installed, bool pending, int? outcome,
-        bool failed, bool setup, Guid? mine, Guid? expected, Guid? service, bool token)
+        bool setup, Guid? mine, Guid? expected, Guid? service, bool token)
     {
-        if (!failed && outcome == 0 && installed == true && !pending
+        if (outcome == 0 && installed == true && !pending
             && (setup || (expected.HasValue && expected == service && (expected == mine || !token))))
             return SwitchAction.Clean;
         if (installed is null) return SwitchAction.Stuck;

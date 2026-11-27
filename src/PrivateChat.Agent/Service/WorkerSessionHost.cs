@@ -18,7 +18,7 @@ internal sealed class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
-    string logDir, uint? approvedConsole = null) : ISessionHost
+    string logDir, uint? approvedConsole = null, Func<ConsoleLogin, Task<bool>>? askConsole = null) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -53,6 +53,7 @@ internal sealed class WorkerSessionHost(
             }
             _session = session;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
+            ct.ThrowIfCancellationRequested();
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
                 environment: ServicePaths.SystemChildEnvironment());
@@ -90,6 +91,8 @@ internal sealed class WorkerSessionHost(
     {
         switch (cmd)
         {
+            case "askConsole":
+                return new JsonObject { ["accepted"] = askConsole is not null && await askConsole(PipePeer.Body<ConsoleLogin>(message)) };
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
@@ -123,6 +126,8 @@ internal sealed class WorkerSessionHost(
             catch (Exception ex) { AgentLog.Warn($"远程 {request.SessionId}：叫工作进程停下没回音：{ex.Message}"); }
         }
         await _cts.CancelAsync();
+        try { await _run; }
+        catch (Exception) { }
         if (_process is { } process)
         {
             if (!process.WaitForExit(5000))
@@ -132,8 +137,6 @@ internal sealed class WorkerSessionHost(
             }
             process.Dispose();
         }
-        try { await _run; }
-        catch (Exception) { }
         if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
         _cts.Dispose();

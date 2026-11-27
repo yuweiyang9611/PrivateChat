@@ -90,7 +90,7 @@ internal static class ServiceUpdate
             acl.SetSecurityDescriptorSddlForm("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)");
             var handle = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, ServicePaths.ReadyEvent, out var created, acl);
             return (handle, created);
-        }, TryStart, ex => AgentLog.Error("没能准备更新，重新启动原来的服务", ex));
+        }, () => RecordFailure(version), TryStart, ex => AgentLog.Error("没能准备更新，重新启动原来的服务", ex));
         if (ready is null) return 1;
         try
         {
@@ -145,7 +145,7 @@ internal static class ServiceUpdate
             if (File.Exists(bad)) File.Delete(bad);
             File.Move(target, bad);
             File.Move(old, target);
-            File.WriteAllText(FailedPath, JsonSerializer.Serialize(new FailedUpdate(version, DateTimeOffset.Now)));
+            RecordFailure(version);
         }
         catch (Exception ex)
         {
@@ -153,6 +153,16 @@ internal static class ServiceUpdate
         }
         TryStart();
         return 1;
+    }
+
+    private static void RecordFailure(string version)
+    {
+        using (var file = new FileStream(FailedPath + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            JsonSerializer.Serialize(file, new FailedUpdate(version, DateTimeOffset.Now));
+            file.Flush(true);
+        }
+        SafeDirectory.Replace(FailedPath + ".tmp", FailedPath);
     }
 
     private static bool StartAndWait(EventWaitHandle ready)

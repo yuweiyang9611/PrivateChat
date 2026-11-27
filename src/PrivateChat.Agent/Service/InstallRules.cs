@@ -151,7 +151,7 @@ internal enum RestoreImage { VerifyCurrent, RestoreBackup, RemoveNew, Missing, R
 
 internal static class UpdateReadiness
 {
-    internal static T? Open<T>(Func<(T Event, bool Created)> create, Action restart, Action<Exception> report) where T : class, IDisposable
+    internal static T? Open<T>(Func<(T Event, bool Created)> create, Action rememberFailure, Action restart, Action<Exception> report) where T : class, IDisposable
     {
         try
         {
@@ -162,6 +162,8 @@ internal static class UpdateReadiness
         }
         catch (Exception ex)
         {
+            try { rememberFailure(); }
+            catch (Exception writeError) { report(writeError); }
             restart();
             report(ex);
             return null;
@@ -196,13 +198,23 @@ internal static class RecoveryRules
     internal static bool Permit(Guid requested, Guid? active, Guid granted, string pipe, string grantedPipe, int pid, int grantedPid, int? outcome) =>
         requested == active && requested == granted && pipe == grantedPipe && pid == grantedPid && outcome is null;
 
-    internal static bool CanBoot(bool importWindow, bool restored, int? outcome) => !importWindow || restored || outcome == 0;
+    internal static bool RegistryAccess(string? owner, IEnumerable<FileAce> rules, bool readable) =>
+        SafeDirectoryRules.Trusted(owner) && rules.All(a => a.Sid is not null && (a.Deny || SafeDirectoryRules.Trusted(a.Sid)
+            || readable && (a.Mask & ~unchecked((int)0x80020019)) == 0));
+
+    internal static bool MayImport(long deadline, long now) => now < deadline;
+
+    internal static bool PublicTree(string? current, string? original, string? stage, string? recovery) =>
+        current is not null && (current == original || current == stage || current == recovery);
+
+    internal static bool CanBoot(bool blocked, bool restored, bool published, bool special, int? outcome) =>
+        !blocked && (restored || published && (!special && outcome is null || outcome == InstallerExit.Ok));
 }
 
 internal static class InstallerExit
 {
     public const int Ok = 0, Failed = 1, Usage = 2, Signature = 3, Cancelled = 4, HandoverFailed = 5,
-        ServiceStartFailed = 6, NotElevated = 7, OtherDevice = 8, DirectoryUntrusted = 9, RollbackIncomplete = 10;
+        ServiceStartFailed = 6, NotElevated = 7, OtherDevice = 8, DirectoryUntrusted = 9, RollbackIncomplete = 10, UnreadablePairing = 11;
 
     public static string Message(int code) => code switch
     {
@@ -214,6 +226,7 @@ internal static class InstallerExit
         ServiceStartFailed => "系统服务没能启动",
         NotElevated => "要管理员同意才能继续",
         OtherDevice => "系统服务已经添加为另一台设备",
+        UnreadablePairing => "系统服务无法使用这台电脑原来的配对，请检查原有设置",
         DirectoryUntrusted => "数据文件夹被占用或无法安全打开，请稍后再试",
         RollbackIncomplete => "上次安装还没有恢复完成，请重新运行安装或卸载程序",
         _ => "操作没有完成",

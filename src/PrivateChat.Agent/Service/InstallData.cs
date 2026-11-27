@@ -61,13 +61,17 @@ internal sealed class InstallData
                 throw new DirectoryUntrustedException();
             using var agent = SafeDirectory.OpenChild(root, "Agent");
             if (agent is null || SafeDirectory.Verdict(agent) != DirectoryVerdict.Ok) throw new DirectoryUntrustedException();
-            using var runtime = SafeDirectory.OpenChild(agent, "runtime");
-            if (runtime is not null) CheckRuntime(runtime, 0);
+            CheckContents(agent, 0);
+            if (SafeDirectory.ReadRecord(agent, "config.json") is { } text)
+            {
+                var config = AgentConfig.Parse(text);
+                if (config.ServerUrl.Length != 0 && !config.HasServer) throw new DirectoryUntrustedException();
+            }
         }
         catch (Exception ex) when (ex is not DirectoryUntrustedException && InstallCarry.ReadError(ex))
         { throw new DirectoryUntrustedException(ex, inUse: true); }
 
-        static void CheckRuntime(SafeFileHandle directory, int depth)
+        static void CheckContents(SafeFileHandle directory, int depth)
         {
             if (depth > 8 || !SafeDirectory.CanRemove(directory) || !File.GetAttributes(directory).HasFlag(FileAttributes.Directory))
                 throw new DirectoryUntrustedException();
@@ -75,8 +79,29 @@ internal sealed class InstallData
             {
                 using var child = SafeDirectory.OpenChild(directory, name);
                 if (child is null || !SafeDirectory.CanRemove(child)) throw new DirectoryUntrustedException();
-                if (File.GetAttributes(child).HasFlag(FileAttributes.Directory)) CheckRuntime(child, depth + 1);
+                if (File.GetAttributes(child).HasFlag(FileAttributes.Directory)) CheckContents(child, depth + 1);
             }
+        }
+    }
+
+    internal static void CopyLogs(string path, string identity, string stage)
+    {
+        using var root = SafeDirectory.OpenRoot(path);
+        if (SafeDirectory.Identity(root) != identity || SafeDirectory.Verdict(root) != DirectoryVerdict.Ok) return;
+        using var agent = SafeDirectory.OpenChild(root, "Agent");
+        if (agent is null || SafeDirectory.Verdict(agent) != DirectoryVerdict.Ok) return;
+        using var logs = SafeDirectory.OpenChild(agent, "logs");
+        if (logs is null || !SafeDirectory.CanRemove(logs)) return;
+        foreach (var name in SafeDirectory.Names(logs))
+        {
+            if (!InstallFiles.Known("logs", name, out var folder) || folder) continue;
+            using var entry = SafeDirectory.OpenChild(logs, name);
+            if (entry is null || !SafeDirectory.CanRemove(entry) || File.GetAttributes(entry).HasFlag(FileAttributes.Directory))
+                throw new DirectoryUntrustedException();
+            using var input = new FileStream(entry, FileAccess.Read);
+            using var output = SafeDirectory.CreateFile(Path.Combine(stage, "Agent", "logs", name));
+            input.CopyTo(output);
+            output.Flush(true);
         }
     }
 

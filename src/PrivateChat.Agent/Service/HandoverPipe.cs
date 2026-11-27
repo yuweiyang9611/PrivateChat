@@ -101,7 +101,7 @@ internal static class HandoverPipe
                     if (message["text"]?.GetValue<string>() is { } line) progress?.Report(line);
                     break;
                 case "result":
-                    if (message["code"]?.GetValue<int>() is not { } code || code is < 0 or > InstallerExit.RollbackIncomplete
+                    if (message["code"]?.GetValue<int>() is not { } code || code is < 0 or > InstallerExit.UnreadablePairing
                         || message["committed"]?.GetValue<bool>() != (code == InstallerExit.Ok) || (!served && code == InstallerExit.Ok))
                         throw new HandoverException();
                     return HandoverResult.FromCode(code, message["deviceId"]?.GetValue<Guid>(), message["serviceRemoved"]?.GetValue<bool>() == true);

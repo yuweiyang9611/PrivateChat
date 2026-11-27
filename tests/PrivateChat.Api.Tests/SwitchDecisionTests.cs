@@ -1,5 +1,6 @@
 using PrivateChat.Agent;
 using PrivateChat.Agent.Service;
+using PrivateChat.Agent.Session;
 
 namespace PrivateChat.Api.Tests;
 
@@ -23,20 +24,136 @@ public sealed class SwitchDecisionTests
         Assert.Equal(expected, SwitchDecision.PayloadKind(id ? Mine : null, token));
 
     [Fact]
-    public async Task Handover_and_update_wait_until_the_registration_reply_is_saved()
+    public async Task Handover_and_update_see_the_persisted_delayed_approval()
     {
+        var directory = Directory.CreateTempSubdirectory();
+        using var settings = new SemaphoreSlim(1);
         var poll = new RegistrationPoll();
-        string? token = null;
-        var reply = await poll.EnterAsync(CancellationToken.None);
-        var waiting = poll.EnterAsync(CancellationToken.None);
-        Assert.False(waiting.IsCompleted);
-        token = "approved";
-        reply.Dispose();
-        using var exclusive = await waiting.WaitAsync(TimeSpan.FromSeconds(1));
-        Assert.Equal("approved", token);
-        using var cancelled = new CancellationTokenSource();
-        cancelled.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => poll.EnterAsync(cancelled.Token));
+        var reply = new TaskCompletionSource<DevicePoll?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var config = new AgentConfig { ServerUrl = "https://example.invalid" };
+            var saving = poll.PollAndSaveAsync(() => reply.Task, () => false, config, directory.FullName,
+                settings, CancellationToken.None, value => "sealed-" + value);
+            var preview = new HandoverPreview("setup", config.ServerUrl, null, "test");
+            var handover = poll.RetireAsync(config, preview, "test", () => false,
+                () => throw new Exception("不能把刚配对的设备当成首次设置"), settings, CancellationToken.None);
+            AgentConfig? replaced = null;
+            var update = poll.ApplyUpdateAsync(() => false,
+                () => replaced = AgentConfig.Load(directory.FullName, strict: true), settings, CancellationToken.None);
+            Assert.False(handover.IsCompleted);
+            Assert.False(update.IsCompleted);
+            reply.SetResult(new("approved", "accepted", Mine));
+            await saving;
+            // 测试密文不能解开。真实移交必须看到新令牌并拒绝，不能交出较早的空配对。
+            await Assert.ThrowsAsync<InvalidDataException>(() => handover);
+            Assert.True(await update);
+            Assert.Equal(Mine, replaced!.DeviceId);
+            Assert.Equal("sealed-accepted", replaced.DeviceTokenProtected);
+        }
+        finally { directory.Delete(true); }
+
+    }
+
+    [Theory]
+    [InlineData(null, false, false)]
+    [InlineData("0", false, false)]
+    [InlineData("1", true, false)]
+    [InlineData("1", false, true)]
+    public void A_local_marker_cannot_enable_test_actions(string? flag, bool system, bool expected) =>
+        Assert.Equal(expected, SwitchRules.TestActions(flag, () => system));
+
+    [Fact]
+    public async Task Retirement_retries_submitted_decline_but_skips_unanswered_dialog()
+    {
+        var replies = new ConsentReplies<string>();
+        using var dialog = new CancellationTokenSource();
+        var closed = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = dialog.Token.Register(() => closed.TrySetResult(null));
+        closed.SetResult(false);
+        await dialog.CancelAsync();
+        var clicked = await closed.Task;
+        var calls = 0;
+        Task<string?> Send(bool answer, CancellationToken ct)
+        {
+            Assert.False(answer);
+            Assert.False(ct.IsCancellationRequested);
+            if (++calls == 1) throw new IOException();
+            return Task.FromResult<string?>("declined");
+        }
+        Assert.Null(await replies.SubmitAsync(Mine, null, Send));
+        await Assert.ThrowsAsync<IOException>(() => replies.SubmitAsync(Mine, clicked, Send));
+        await replies.SettleAsync(CancellationToken.None);
+        await replies.SettleAsync(CancellationToken.None);
+        Assert.Equal(2, calls);
+    }
+
+    private sealed class DelayedWorker(Task finish) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => new(finish);
+    }
+
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public async Task A_replacement_releases_the_session_lock_and_revalidates_after_teardown(bool cancel, bool current, bool start)
+    {
+        var teardown = new RunnerTeardown();
+        using var gate = new SemaphoreSlim(1);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await gate.WaitAsync();
+        _ = teardown.DisposeOutsideGate(new DelayedWorker(finish.Task));
+        var waiting = teardown.WaitForReplacementAsync(Mine, gate, () => current);
+        Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(1)));
+        Assert.Equal(Mine, teardown.Replacement);
+        if (cancel) teardown.Invalidate();
+        gate.Release();
+        finish.SetResult();
+        Assert.Equal(start, await waiting.WaitAsync(TimeSpan.FromSeconds(1)));
+        Assert.Null(teardown.Replacement);
+        gate.Release();
+    }
+
+    [Fact]
+    public void Pending_ends_survive_multiple_refusals_and_individual_acknowledgements()
+    {
+        var config = new AgentConfig { RetiredSession = Mine };
+        config.RememberEnd(Other);
+        var copy = AgentConfig.Parse(System.Text.Json.JsonSerializer.Serialize(config));
+        Assert.True(copy.MustEnd(Mine));
+        Assert.True(copy.MustEnd(Other));
+        copy.AcknowledgeEnd(Mine);
+        Assert.False(copy.MustEnd(Mine));
+        Assert.True(copy.MustEnd(Other));
+    }
+
+    [Fact]
+    public void Approval_is_for_the_same_account_and_logon()
+    {
+        var login = new ConsoleLogin("owner", DateTime.UnixEpoch);
+        Assert.True(login.Authorizes(login));
+        Assert.False(login.Authorizes(login with { Sid = "other" }));
+        Assert.False(login.Authorizes(login with { Logon = DateTime.UnixEpoch.AddMinutes(1) }));
+        Assert.False(new ConsoleLogin("", null).Authorizes(new("", null)));
+        Assert.False(SwitchDecision.CanOffer(true, true));
+        Assert.True(SwitchDecision.CanOffer(false, true));
+        Assert.True(SwitchDecision.CanOffer(true, false));
+    }
+
+    [Fact]
+    public void Service_startup_distinguishes_absence_from_unreadable_config()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Assert.False(AgentConfig.Load(directory.FullName, strict: true).HasServer);
+            var file = Path.Combine(directory.FullName, "config.json");
+            File.WriteAllText(file, "{}");
+            using var held = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Assert.Throws<IOException>(() => AgentConfig.Load(directory.FullName, strict: true));
+        }
+        finally { directory.Delete(true); }
     }
 
     [Theory]
@@ -63,7 +180,7 @@ public sealed class SwitchDecisionTests
 
     [Fact]
     public void Interrupted_first_setup_can_continue_after_installer_has_gone() =>
-        Assert.Equal(SwitchAction.Resume, SwitchDecision.Start(false, true, null, false, true, null, null, null, false));
+        Assert.Equal(SwitchAction.Resume, SwitchDecision.Start(false, true, null, true, null, null, null, false));
 
     [Fact]
     public void Protected_bytes_alone_cannot_authorize_cleanup()
@@ -82,28 +199,26 @@ public sealed class SwitchDecisionTests
     }
 
     [Theory]
-    [InlineData(false, 0, false, "Clean")]
-    [InlineData(true, 0, false, "Stuck")]
-    [InlineData(true, 5, true, "Resume")]
-    [InlineData(true, 10, true, "Stuck")]
-    [InlineData(false, null, false, "Stuck")]
-    [InlineData(false, null, true, "Resume")]
-    public void Completion_requires_durable_success(bool failure, int? outcome, bool absent, string next) =>
-        Assert.Equal(next, SwitchDecision.Decide(failure, outcome, absent).ToString());
+    [InlineData(0, false, "Clean")]
+    [InlineData(5, true, "Resume")]
+    [InlineData(10, true, "Stuck")]
+    [InlineData(null, false, "Stuck")]
+    [InlineData(null, true, "Resume")]
+    public void Completion_requires_durable_success(int? outcome, bool absent, string next) =>
+        Assert.Equal(next, SwitchDecision.Decide(outcome, absent).ToString());
 
     [Theory]
-    [InlineData(true, false, 0, false, 1, true, "Clean")]
-    [InlineData(true, false, null, false, 1, true, "Stuck")]
-    [InlineData(true, false, 0, true, 1, true, "Stuck")]
-    [InlineData(true, false, 0, false, 2, true, "Stuck")]
-    [InlineData(true, false, 5, true, 0, true, "Retry")]
-    [InlineData(true, false, 5, true, 0, false, "Stuck")]
-    [InlineData(false, false, 5, true, 0, true, "Resume")]
-    [InlineData(false, true, null, false, 0, true, "Retry")]
-    [InlineData(null, false, null, false, 0, true, "Stuck")]
-    public void Startup(bool? registered, bool pending, int? outcome, bool failed, int marker, bool token, string action)
+    [InlineData(true, false, 0, 1, true, "Clean")]
+    [InlineData(true, false, null, 1, true, "Stuck")]
+    [InlineData(true, false, 0, 2, true, "Stuck")]
+    [InlineData(true, false, 5, 0, true, "Retry")]
+    [InlineData(true, false, 5, 0, false, "Stuck")]
+    [InlineData(false, false, 5, 0, true, "Resume")]
+    [InlineData(false, true, null, 0, true, "Retry")]
+    [InlineData(null, false, null, 0, true, "Stuck")]
+    public void Startup(bool? registered, bool pending, int? outcome, int marker, bool token, string action)
     {
-        var next = SwitchDecision.Start(registered, pending, outcome, failed, false, Mine, Mine,
+        var next = SwitchDecision.Start(registered, pending, outcome, false, Mine, Mine,
             marker == 1 ? Mine : marker == 2 ? Other : null, token);
         Assert.Equal(action, next.ToString());
     }

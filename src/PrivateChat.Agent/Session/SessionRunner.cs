@@ -850,7 +850,7 @@ public sealed class SessionRunner : ISessionHost
         });
     }
 
-    private void HandleInput(ControlFrame frame, int generation)
+    private void HandleInput(ControlFrame frame, int generation) => _input.ApplyRemote(() =>
     {
         switch (frame)
         {
@@ -876,7 +876,7 @@ public sealed class SessionRunner : ISessionHost
                 _clipboardWrite = WriteClipboardAsync(c.Value, generation);
                 break;
         }
-    }
+    });
 
     /// <summary>
     /// 服务模式：管理员权限的窗口（任务管理器、提权的命令行、PromptOnSecureDesktop=0 时平常桌面上的 UAC 提示）挡掉了一个输入。

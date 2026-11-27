@@ -5,7 +5,8 @@ const path = require('node:path')
 const net = require('node:net')
 const { randomUUID } = require('node:crypto')
 const { once } = require('node:events')
-const { spawn, execFileSync } = require('node:child_process')
+const { spawn, execFile } = require('node:child_process')
+const runFile = require('node:util').promisify(execFile)
 const { setTimeout: sleep } = require('node:timers/promises')
 
 const root = path.resolve(__dirname, '../..')
@@ -62,7 +63,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
     if (!children.has(proc)) return
     const gone = once(proc, 'exit')
     proc.kill()
-    await gone
+    await Promise.race([gone, sleep(8000, null, { ref: false }).then(() => { throw new Error('测试进程没有退出：' + proc.pid) })])
   }
   async function direct(dir, payload, wrongPid = false, fail = '') {
     const name = 'PrivateChat.Agent.Handover.' + randomUUID().replaceAll('-', '')
@@ -189,13 +190,13 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       await stop(same.proc)
       const verified = await direct(adoptDir, { ...payload, accessClientSecret: 'ignored' })
       check('同一服务器同一设备由服务解密确认，原配对和凭据保持原样',
-        verified.result.code === 0 && verified.boundary.config === oldConfig && verified.boundary.outcome === '0')
+        verified.result.code === 0 && Object.entries(JSON.parse(oldConfig)).every(([k, v]) => k === 'Adoption' || JSON.parse(verified.boundary.config)[k] === v) && verified.boundary.outcome === '0')
       await stop(verified.proc)
       const unreadable = { ...JSON.parse(oldConfig), DeviceTokenProtected: 'invalid' }
       fs.writeFileSync(path.join(adoptDir, 'config.json'), JSON.stringify(unreadable))
       const refused = await direct(adoptDir, payload)
       check('服务无法解开已有令牌时拒绝接手，不覆盖原设备凭据',
-        refused.result.code === 8 && JSON.parse(refused.boundary.config).DeviceTokenProtected === 'invalid')
+        refused.result.code === 11 && JSON.parse(refused.boundary.config).DeviceTokenProtected === 'invalid')
       await stop(refused.proc)
       fs.writeFileSync(path.join(adoptDir, 'config.json'), oldConfig)
       const failed = await direct(adoptDir, { ...setup, accessClientId: 'changed' }, false, 'after-publish')
@@ -237,6 +238,15 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       await until(() => fs.existsSync(path.join(malformed, 'config.json')), '无服务时按用户继续')
       check('损坏的用户记录不会挡住原程序启动', normal.exitCode === null && !fs.existsSync(state(missing)))
       await stop(normal)
+      const noSeam = path.join(work, 'marker-without-test-mode')
+      fs.mkdirSync(noSeam)
+      fs.writeFileSync(path.join(noSeam, 'switch-pending.json'), '{')
+      const guarded = start(['--headless', '--server', setup.serverUrl, '--data-dir', noSeam,
+        '--switch-dev', missing, '--after-switch', '5'], missing, '', { PRIVATECHAT_AGENT_TEST: '0' })
+      await until(() => read(path.join(noSeam, 'state.txt')), '测试开关关闭后进入普通运行')
+      check('只有本地标记时不能启动测试重开操作', !fs.existsSync(path.join(noSeam, 'resumed')) &&
+        !fs.existsSync(state(missing)) && guarded.exitCode === null)
+      await stop(guarded)
       // 模拟调用方在收尾前退出。同一设备标记可以早于本次失败。
       const interrupted = path.join(work, 'interrupted'), restartService = path.join(work, 'restart-service')
       const registry = state(restartService), tx = randomUUID()
@@ -261,15 +271,23 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
         Transaction: tx, DeviceId: payload.deviceId, Kind: 'adopt', ServerUrl: setup.serverUrl, Requester: requester }))
       const retryArgs = ['--headless', '--data-dir', interrupted, '--switch-dev', restartService]
       const failedStart = start(retryArgs, restartService)
-      await until(() => failedStart.exitCode !== null, '本次失败后重开')
-      check('旧设备标记相同也服从本次失败，配对和自启保留', oldConfig === read(path.join(interrupted, 'config.json'))
-        && !!read(path.join(interrupted, 'switch-pending.json')) && !!read(path.join(interrupted, 'autostart-enabled')))
-      fs.unlinkSync(path.join(registry, 'device-id'))
-      const retried = start(retryArgs, restartService, '', { PRIVATECHAT_AGENT_TEST_RETRY: 'accept' })
-      await until(() => retried.exitCode !== null, '未完成的交接重试')
+      await until(() => read(path.join(interrupted, 'agent.log')).includes('正在连接') ||
+        read(path.join(interrupted, 'state.txt')), '服务停用时恢复原进程')
+      check('停止的服务和旧标记不能清掉发送方的配对和自启', failedStart.exitCode === null &&
+        oldConfig === read(path.join(interrupted, 'config.json')) && !!read(path.join(interrupted, 'autostart-enabled')))
+      await stop(failedStart)
+      fs.writeFileSync(path.join(registry, 'installed'), String(process.pid))
+      fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.outcome'), '0')
+      const unconfirmed = start(retryArgs, restartService)
+      await until(() => unconfirmed.exitCode !== null, '提交后尚未联网')
+      check('服务已提交但没有连上时原程序退出，保留配对和自启', oldConfig === read(path.join(interrupted, 'config.json')) &&
+        !!read(path.join(interrupted, 'autostart-enabled')) && !!read(path.join(interrupted, 'switch-pending.json')))
+      const proofPath = path.join(registry, tx.replaceAll('-', '') + '.proof')
+      fs.writeFileSync(proofPath, JSON.stringify({ ...JSON.parse(read(proofPath)), Accepted: true }))
+      const confirmed = start(retryArgs, restartService)
+      await until(() => confirmed.exitCode !== null, '已联网确认的事务收尾')
       const cleaned = JSON.parse(read(path.join(interrupted, 'config.json')))
-      check('重开后用原配对重试，本次提交只清发送方的配对和自启', retried.exitCode === 0
-        && marker(restartService) === payload.deviceId && cleaned.DeviceId === null && cleaned.DeviceTokenProtected === ''
+      check('重开后只凭本次服务联网记录清理原配对和自启', cleaned.DeviceId === null && cleaned.DeviceTokenProtected === ''
         && cleaned.AccessClientSecretProtected === JSON.parse(oldConfig).AccessClientSecretProtected
         && !fs.existsSync(path.join(interrupted, 'switch-pending.json')) && !fs.existsSync(path.join(interrupted, 'autostart-enabled'))
         && !fs.existsSync(path.join(interrupted, 'autostart-initialized')))
@@ -313,7 +331,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
         && read(configPath) === previous && marker(paired) === id)
       await stop(other.proc)
       await require('./agent-switch-move.cjs')({ work, base, start, stop, until, check, api, confirm, online, deviceList,
-        read, cliDirs, results, hasMode, signal })
+        read, cliDirs, results, hasMode, signal, cookie })
       const installed = await cli(cliDir, '')
       const cliId = await confirm(await until(() => read(path.join(cliDir, 'device-code.txt')), '命令行设备码'))
       await online(cliId)
@@ -358,14 +376,16 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
     for (const server of servers) if (server.listening) await clean(() => server.close())
     await Promise.all([...children].map(proc => clean(() => stop(proc))))
     // CLI 和首次设置的开发服务是孙进程，按路径和启动时间核对后等待退出。
-    for (const dir of cliDirs) await clean(() => {
+    for (const dir of cliDirs) await clean(async () => {
       const installedFile = path.join(state(dir), 'installed')
       const pid = Number(read(installedFile))
       if (pid > 0 && Number.isSafeInteger(pid)) {
         const script = '$p = Get-Process -Id $env:SWITCH_TEST_PID -ErrorAction SilentlyContinue; ' +
-          'if ($p -and $p.Path -eq $env:SWITCH_TEST_EXE -and $p.StartTime.ToUniversalTime() -le (Get-Item -LiteralPath $env:SWITCH_TEST_MARKER).LastWriteTimeUtc) { $p.Kill(); $p.WaitForExit() }'
-        execFileSync('powershell', ['-NoProfile', '-Command', script], { windowsHide: true,
-          env: { ...process.env, SWITCH_TEST_PID: String(pid), SWITCH_TEST_MARKER: installedFile, SWITCH_TEST_EXE: exe } })
+          'if ($p -and $p.Path -eq $env:SWITCH_TEST_EXE -and $p.StartTime.ToUniversalTime() -le (Get-Item -LiteralPath $env:SWITCH_TEST_MARKER).LastWriteTimeUtc) { $p.Kill(); if (!$p.WaitForExit(5000)) { throw "测试进程没有退出：$env:SWITCH_TEST_MARKER" } }'
+        try {
+          await runFile('powershell', ['-NoProfile', '-Command', script], { windowsHide: true, timeout: 12000,
+            env: { ...process.env, SWITCH_TEST_PID: String(pid), SWITCH_TEST_MARKER: installedFile, SWITCH_TEST_EXE: exe } })
+        } catch (cause) { throw new Error('未能收起测试进程 ' + dir + '（' + pid + '）', { cause }) }
       }
     })
     for (const id of devices) await clean(() => api('DELETE', '/api/devices/' + id))

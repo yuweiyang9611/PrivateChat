@@ -71,6 +71,14 @@ public class AgentFirstRunTests
         Assert.Equal((FirstRunOutcome)outcome,
             FirstRunRules.Outcome(HandoverResult.FromCode(code), noService, payloadRequested, receipt, transactionOutcome, noTransaction));
 
+    [Fact]
+    public void First_setup_resumes_after_verified_rollback_when_the_receipt_was_lost()
+    {
+        var result = HandoverResult.FromCode(InstallerExit.HandoverFailed) with { RolledBack = true };
+        Assert.Equal(FirstRunOutcome.Resume, FirstRunRules.Outcome(result, true, true, null, 5, false));
+        Assert.Equal(FirstRunOutcome.Stuck, FirstRunRules.Outcome(result, false, true, null, 5, false));
+    }
+
     [Theory]
     [InlineData("https://example.org/", "https://example.org:443")]
     [InlineData("HTTPS://Example.ORG:8443/tenant/a?key=value", "https://example.org:8443/tenant/a")]

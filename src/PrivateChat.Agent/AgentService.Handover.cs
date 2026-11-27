@@ -20,6 +20,8 @@ public sealed partial class AgentService
         }
     }
 
+    internal bool InSession => Volatile.Read(ref _runner) is not null;
+    internal void SuspendRemoteInput(bool suspend) => _input.SuspendForLocalQuestion(suspend);
     internal string? OwnerSid => _config.OwnerSid;
     internal string SwitchDeviceName => _options.DeviceName;
     internal bool RetiredForHandover { get; private set; }
@@ -27,21 +29,16 @@ public sealed partial class AgentService
     internal async Task<(HandoverPayload? Payload, string? Refusal)> RetireForHandoverAsync(HandoverPreview? shown, CancellationToken ct)
     {
         if (!await _updateGate.WaitAsync(0, ct)) return (null, SwitchDecision.Refusal(false, false));
-        ISessionHost? runner;
-        ServerInfo? server;
+        ISessionHost? runner = null;
+        ServerInfo? server = null;
         HandoverPayload payload;
-        Task cancel;
+        Task cancel = Task.CompletedTask;
         try
         {
-            using var registration = await _registrationPoll.EnterAsync(ct);
-            await _gate.WaitAsync(ct);
-            try
+            var result = await _registrationPoll.RetireAsync(_config, shown, _options.DeviceName, () => _updating, () =>
             {
-                if (SwitchDecision.Refusal(true, _updating) is { } reason) return (null, reason);
-                payload = SwitchDecision.Snapshot(_config);
-                if (shown != HandoverPreview.From(payload with { DeviceName = _options.DeviceName }))
-                    return (null, "配对刚刚变了，请重新开始安装。");
                 AgentLog.Info("开始断开原来的远程连接");
+                if (_runner is { } active) SavePendingEnd(active.Id);
                 RetiredForHandover = true;
                 _updating = true;
                 cancel = _consent?.CancelAsync() ?? Task.CompletedTask;
@@ -49,8 +46,9 @@ public sealed partial class AgentService
                 runner = _runner;
                 _runner = null;
                 if (runner is not null) MarkEnded(runner.Id);
-            }
-            finally { _gate.Release(); }
+            }, _gate, ct);
+            if (result.Payload is null) return result;
+            payload = result.Payload;
         }
         finally { _updateGate.Release(); }
         Task[] requests;
@@ -63,14 +61,11 @@ public sealed partial class AgentService
             _telemetry?.SessionEnded();
             if (server is not null)
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                deadline.CancelAfter(TimeSpan.FromSeconds(10));
-                using var api = new ServerApi(server);
-                try { await api.EndAsync(runner.Id, deadline.Token); }
-                catch (Exception ex) { AgentLog.Warn($"通知服务器结束会话失败（{(ex is ServerException http ? ((int)http.Status).ToString() : ex.GetType().Name)}）"); }
+                await EndRetiredSessionAsync(server, runner.Id).WaitAsync(ct);
             }
         }
-        await settling.WaitAsync(ct);
-        return (payload with { RetiringSession = runner?.Id }, null);
+        await Task.WhenAll(settling, _teardown.Drained).WaitAsync(ct);
+        await _submitted.SettleAsync(ct);
+        return (payload with { RetiringSession = runner?.Id ?? payload.RetiringSession, PendingEnds = _config.PendingEnds?.ToArray() }, null);
     }
 }

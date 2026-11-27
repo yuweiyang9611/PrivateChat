@@ -39,6 +39,14 @@ internal static class ServiceSwitch
         return InstallTransaction.Outcome(id);
     }
 
+    internal static bool RollbackCompleted(Guid id)
+    {
+#if DEBUG
+        if (ServiceDeviceMarker.TestDirectory is not null) return Outcome(id) is > 0 && !Pending();
+#endif
+        return InstallTransaction.RollbackCompleted(id);
+    }
+
     internal static bool Running()
     {
 #if DEBUG
@@ -70,7 +78,7 @@ internal static class ServiceSwitch
         return InstallTransaction.Proof(id);
     }
 
-    internal static bool ServiceInstalled() => !Pending() && SwitchRules.Retire(Registered() == true && Running(), Pending());
+    internal static bool ServiceInstalled() => SwitchRules.Retire(Registered() == true, Pending());
 
     internal static async Task<HandoverResult> RunAsync(Func<Task<HandoverPayload>> provide, IProgress<string> progress,
         nint ownerHwnd, CancellationToken ct, string? devDirectory = null, Action<Attempt>? identified = null, Func<HandoverPreview>? preview = null,
@@ -82,6 +90,7 @@ internal static class ServiceSwitch
         int startCode = InstallerExit.Failed;
         string launchError = "没有打开管理员安装窗口，请从本机重新运行安装程序。";
         Guid? transaction = null;
+        Stopwatch? confirmationWait = null;
         HandoverResult? result = null;
         Process? child;
         string? stateDir = null;
@@ -112,8 +121,14 @@ internal static class ServiceSwitch
                 if (await Task.WhenAny(listener.Connection, exited) == listener.Connection || listener.Connection.IsCompletedSuccessfully)
                 {
                     var channel = await listener.Connection;
-                    limit.CancelAfter(Timeout.InfiniteTimeSpan);
-                    result = await HandoverPipe.ServeAsync(channel, provide, progress, limit.Token, stateDir is not null ? null : async (name, id, created) =>
+                    limit.CancelAfter(TimeSpan.FromMinutes(3));
+                    bool requested = false;
+                    var serving = HandoverPipe.ServeAsync(channel, () =>
+                    {
+                        Volatile.Write(ref requested, true);
+                        limit.CancelAfter(TimeSpan.FromMinutes(5));
+                        return provide();
+                    }, progress, limit.Token, stateDir is not null ? null : async (name, id, created) =>
                     {
                         var peer = HandoverEndpoint.Parse(name, child.Id.ToString()) ?? throw new HandoverException();
                         await using var reverse = await PipeChannel.ConnectAsync(peer.Name, peer.Pid, TokenImpersonationLevel.Identification, 30_000, limit.Token, exactRights: true);
@@ -121,28 +136,45 @@ internal static class ServiceSwitch
                         transaction = id;
                         identified?.Invoke(new(id, child.Id, created));
                     }, preview);
+                    while (!serving.IsCompleted && !limit.IsCancellationRequested)
+                    {
+                        if (Volatile.Read(ref requested) && transaction is { } active && Terminal(active)) break;
+                        await Task.WhenAny(serving, Task.Delay(200, limit.Token));
+                    }
+                    if (!serving.IsCompleted) await limit.CancelAsync();
+                    result = await serving;
                 }
             }
             catch (Exception ex) { AgentLog.Warn($"安装交接中断（{ex.GetType().Name}）"); }
         }
         using var childHandle = child;
-        if (stateDir is null) await child.WaitForExitAsync();
         int? outcome = null;
-        if (transaction is { } attempt && stateDir is null)
+        if (transaction is { } attempt)
         {
-            // 安装进程意外退出时，已经取到配置的服务仍可能正在同步落盘。
             var wait = Stopwatch.StartNew();
-            while (wait.Elapsed < TimeSpan.FromSeconds(60) && (outcome = InstallTransaction.Outcome(attempt)) is null && InstallTransaction.Importing(attempt))
-                await Task.Delay(200);
+            while (wait.Elapsed < TimeSpan.FromSeconds(30) && !ct.IsCancellationRequested)
+            {
+                if (Terminal(attempt)) break;
+                outcome = Outcome(attempt);
+                if (outcome != InstallerExit.Ok && child.HasExited && (stateDir is not null || !InstallTransaction.Importing(attempt))) break;
+                if (stateDir is not null && result is not null && outcome != InstallerExit.Ok) break;
+                if (result is { Committed: false } && !Pending()) break;
+                await Task.Delay(200, ct);
+            }
+            outcome = Outcome(attempt);
         }
-#if DEBUG
-        else if (stateDir is not null && transaction is { } testId)
+        bool Terminal(Guid id)
         {
-            var file = Path.Combine(stateDir, testId.ToString("N") + ".outcome");
-            if (File.Exists(file)) outcome = int.Parse(File.ReadAllText(file));
-            if (result is null && outcome is null) await child.WaitForExitAsync();
+            var code = Outcome(id);
+            if (!code.HasValue) return false;
+            if (code == InstallerExit.Ok)
+            {
+                confirmationWait ??= Stopwatch.StartNew();
+                if (confirmationWait.Elapsed >= TimeSpan.FromSeconds(30)) return true;
+            }
+            return SwitchRules.Terminal(code, code == InstallerExit.Ok ? Proof(id) : null,
+                code != InstallerExit.Ok && !RollbackCompleted(id));
         }
-#endif
         int code = SwitchRules.FinalCode(result?.Code, outcome, child.HasExited ? child.ExitCode : null);
         bool removed = false;
         try { removed = stateDir is null ? !ServiceControl.Registered(ServicePaths.ServiceName) : !File.Exists(Path.Combine(stateDir, "installed")); }
@@ -154,7 +186,7 @@ internal static class ServiceSwitch
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas", ErrorDialogParentHandle = ownerHwnd };
             string[] args = ["--install", "--handover", pipe, Environment.ProcessId.ToString()];
 #if DEBUG
-            if (devDirectory is not null)
+            if (devDirectory is not null && SessionWorker.TestSeamsAllowed())
             {
                 start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
                 start.Environment["PRIVATECHAT_AGENT_TEST_SERVICE_STATE"] = stateDir;
@@ -169,7 +201,7 @@ internal static class ServiceSwitch
                 {
                     if (launch is not null) return launch(start);
 #if DEBUG
-                    if (devDirectory is not null) return Process.Start(start);
+                    if (devDirectory is not null && SessionWorker.TestSeamsAllowed()) return Process.Start(start);
 #endif
                     // 托盘也可能从下载目录启动。提权窗口打开期间固定已核对的启动文件。
                     using var source = new FileStream(start.FileName, FileMode.Open, FileAccess.Read, FileShare.Read);

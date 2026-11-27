@@ -30,6 +30,7 @@ internal static class AgentServiceHost
 #if DEBUG
     public static int RunDev(DevOptions dev)
     {
+        if (!SessionWorker.TestSeamsAllowed()) return InstallerExit.Usage;
         if (dev.Handover is not null && SessionWorker.TestSeamsAllowed()
             && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") == "before-payload") return InstallerExit.HandoverFailed;
         SessionLauncher.CurrentUserOnly = true;
@@ -73,33 +74,31 @@ internal static class AgentServiceHost
                 // 锁屏、UAC：这一步什么都不给（只有平常的桌面，和 0.8.13 一样；暂停时告诉控制端原因）
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
                     () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated,
-                        SecureDesktopGrant.None, dev?.TestDesktop),
-                    bridge, logDir, agent!.SessionConsole),
+                        SecureDesktopGrant.None, dev?.TestDesktop, dev is null ? InstallTransaction.ReadOwner() : null, agent.SessionLogin),
+                    bridge, logDir, agent!.SessionConsole, login => agent.AskNewLoginAsync(request, login)),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
                 ApplyUpdate: ServiceUpdate.Begin,
                 DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null),
-                AskBeforeActive: AskBeforeActive);
-            bool AskBeforeActive()
+                AskBeforeActive: login => SwitchDecision.AskBeforeActive(dev is null ? InstallTransaction.ReadOwner() : agent!.OwnerSid, login?.Sid),
+                ConsoleIdentity: Identity,
+                Authenticated: (config, server) => HandoverImport.ConfirmConnection(config, server, dev));
+            ConsoleLogin Identity(uint session)
             {
 #if DEBUG
-                if (dev is not null)
-                {
-                    if (!SessionWorker.TestSeamsAllowed()) return true;
-                    var fake = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_CONSOLE_SID");
-                    return SwitchDecision.AskBeforeActive(agent!.OwnerSid, fake ?? agent.OwnerSid);
-                }
+                if (dev is not null && SessionWorker.TestSeamsAllowed())
+                    return new(Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_CONSOLE_SID") ?? agent!.OwnerSid, DateTime.UnixEpoch);
 #endif
-                return SwitchDecision.AskBeforeActive(InstallTransaction.ReadOwner(), ConsoleSession.UserSid(ConsoleSession.ActiveId()));
+                return new(ConsoleSession.UserSid(session), ConsoleSession.Info(session).LogonTime);
             }
             agent = new AgentService(new AgentOptions(dataDir, name, UsePattern: false, DryInputPath: null, Headless: true), bridge, hooks);
-            agent.NotifyDeviceChanged(agent.PairedDeviceId);
             bridge.DisplayChanged += agent.DisplayChanged;
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
             if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) _ = bridge.AdminSetup(dev.Server);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             agent.RestartRequested += stop.Cancel; // 新版本由 --apply-update 换上、重启服务：这个进程结束
             ServiceUpdate.SignalReady();
+            agent.NotifyDeviceChanged(agent.PairedDeviceId);
             var run = agent.RunAsync(stop.Token);
             var ui = helpers.RunAsync(changes, stop.Token);
             var admin = dev is null ? new AdminPipe(bridge, () => bridge.State).RunAsync(stop.Token) : Task.CompletedTask;

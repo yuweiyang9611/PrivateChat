@@ -12,7 +12,7 @@ internal sealed class HandoverException(int code = InstallerExit.HandoverFailed,
 }
 
 internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, string AccessClientId, string AccessClientSecret,
-    Guid? DeviceId, string? DeviceToken, string? OwnerSid, string? DeviceName = null, Guid? RetiringSession = null)
+    Guid? DeviceId, string? DeviceToken, [property: System.Text.Json.Serialization.JsonPropertyName("ownerSid")] string? RequesterSid, string? DeviceName = null, Guid? RetiringSession = null, Guid[]? PendingEnds = null)
 {
     internal static HandoverPayload Parse(JsonNode? node)
     {
@@ -27,8 +27,9 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
     {
         if (!Field(DeviceName ?? "", 256) || V != 1 || !Field(ServerUrl, 2048) || !Uri.TryCreate(ServerUrl, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")
             || string.IsNullOrEmpty(url.Host) || url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0
-            || !Field(AccessClientId, 512) || !Field(AccessClientSecret, 1024) || !ValidOwner(OwnerSid))
+            || !Field(AccessClientId, 512) || !Field(AccessClientSecret, 1024) || !ValidOwner(RequesterSid))
             throw new HandoverException();
+        if (PendingEnds is { } ends && (ends.Length > 128 || ends.Contains(Guid.Empty))) throw new HandoverException();
         if (Kind switch
         {
             "setup" => DeviceId is not null || !string.IsNullOrEmpty(DeviceToken),
@@ -71,6 +72,7 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
 
 internal sealed record HandoverResult(int Code, bool Committed, bool ServiceRemoved, Guid? DeviceId, string Message)
 {
+    internal bool RolledBack { get; init; }
     internal int? ReceiptCode { get; init; }
     internal int? TransactionOutcome { get; init; }
     internal bool PayloadRequested { get; init; }
@@ -80,16 +82,27 @@ internal sealed record HandoverResult(int Code, bool Committed, bool ServiceRemo
 
 internal static class SwitchRules
 {
-    // 调用方已经等到安装进程退出。只认这一笔的回执、持久结果和真正的子进程退出码。
+    // 只认本次回执和持久结果；已经退出时再看安装进程的退出码。
     internal static int FinalCode(int? receipt, int? outcome, int? exit)
     {
-        if (receipt == InstallerExit.RollbackIncomplete || exit == InstallerExit.RollbackIncomplete) return InstallerExit.RollbackIncomplete;
         if (receipt is > 0) return receipt.Value;
+        if (outcome == InstallerExit.Ok) return InstallerExit.Ok;
+        if (exit == InstallerExit.RollbackIncomplete) return InstallerExit.RollbackIncomplete;
         if (outcome is > 0) return outcome.Value;
-        if (exit is > 0 and <= InstallerExit.RollbackIncomplete) return exit.Value;
-        if (receipt == 0 || outcome == 0) return 0;
+        if (exit is > 0 and <= InstallerExit.UnreadablePairing) return exit.Value;
+        if (receipt == 0) return 0;
         return exit is >= 0 and <= InstallerExit.RollbackIncomplete ? exit.Value : InstallerExit.HandoverFailed;
     }
+
+    internal static bool TestActions(string? flag, Func<bool> system) => flag == "1" && !system();
+
+    internal static bool Terminal(int? code, TransferProof? proof, bool pending) => code switch
+    {
+        null => false,
+        InstallerExit.Ok => proof?.PermitsCleanup == true,
+        InstallerExit.RollbackIncomplete => true,
+        _ => !pending,
+    };
 
     internal static bool Retire(bool registered, bool pending) =>
         registered && !pending;
@@ -109,8 +122,16 @@ internal sealed record HandoverPreview(string Kind, string ServerUrl, Guid? Devi
     }
 }
 
-internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Kind, string ServerUrl, string Requester, bool AlreadyPresent = false)
+internal sealed record ConsoleLogin(string? Sid, DateTime? Logon)
 {
+    internal bool Authorizes(ConsoleLogin? current) =>
+        Sid is { Length: > 0 } && Logon.HasValue && this == current;
+}
+
+internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Kind, string ServerUrl, string Requester, bool AlreadyPresent = false, bool Accepted = false)
+{
+    internal bool PermitsCleanup => Kind == "setup" || (Kind == "adopt" && Accepted);
+
     internal bool Covers(Guid id, Guid? device, string kind, string? server, string sid) =>
         Transaction == id && DeviceId == device && Kind == kind && Requester == sid
         && server is not null && ImportRules.SameServer(ServerUrl, server);
@@ -144,6 +165,19 @@ internal static class ImportRules
         Uri.TryCreate(first, UriKind.Absolute, out var a) && Uri.TryCreate(second, UriKind.Absolute, out var b)
         && a.AbsoluteUri.TrimEnd('/') == b.AbsoluteUri.TrimEnd('/');
 
+    internal static AgentConfig RecordAdoption(AgentConfig previous, AgentConfig config, HandoverPayload payload, Guid id, string? priorOwner)
+    {
+        if (ReferenceEquals(config, previous))
+        {
+            config = previous.Copy();
+            config.OwnerSid = priorOwner;
+        }
+        config.Adoption = id;
+        foreach (var ended in payload.PendingEnds ?? []) config.RememberEnd(ended);
+        if (payload.RetiringSession is { } retired) config.RememberEnd(retired);
+        return config;
+    }
+
     internal static AgentConfig Merge(AgentConfig existing, HandoverPayload incoming, Func<string, string> protect, bool replace = false)
     {
         var payload = incoming.Validate();
@@ -157,8 +191,9 @@ internal static class ImportRules
             AccessClientSecretProtected = protect(payload.AccessClientSecret),
             DeviceId = keep ? existing.DeviceId : payload.DeviceId,
             DeviceTokenProtected = keep ? existing.DeviceTokenProtected : protect(payload.DeviceToken ?? ""),
+            PendingEnds = keep ? existing.PendingEnds : null,
             RetiredSession = keep ? existing.RetiredSession : null,
-            OwnerSid = keep ? existing.OwnerSid ?? payload.OwnerSid : payload.OwnerSid,
+            OwnerSid = keep ? existing.OwnerSid : payload.RequesterSid,
         };
         using var serialized = new MemoryStream();
         merged.Save(serialized);

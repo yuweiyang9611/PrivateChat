@@ -5,10 +5,12 @@ const { setTimeout: sleep } = require('node:timers/promises')
 const { startEntry } = require('./agent-update.cjs')
 
 module.exports = async function moving({ work, base, start, stop, until, check, api, confirm, online, deviceList,
-  read, cliDirs, results, hasMode, signal }) {
+  read, cliDirs, results, hasMode, signal, cookie }) {
   const proxy = await startEntry(base)
   const resumeDirs = []
-  let releaseManifest
+  let browser, releaseManifest
+  const closeViewer = () => { void browser?.close().catch(() => {}) }
+  signal?.addEventListener('abort', closeViewer, { once: true })
   const config = dir => JSON.parse(read(path.join(dir, 'config.json')))
   const txt = (dir, file) => read(path.join(dir, file))
   const log = dir => txt(dir, 'agent.log')
@@ -42,7 +44,7 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
     const held = await fixture('hold', '', { PRIVATECHAT_AGENT_TEST_SWITCH_HOLD: release, PRIVATECHAT_AGENT_TEST_SWITCH_PREVIEW: approve })
     held.go()
     await until(() => txt(held.service, 'preview.json'), '安装窗口取得预览')
-    check('等待管理员确认时原设备一直在线，配对和托盘还没有移交', (await online(held.id)).online
+    check('等待管理员确认时无界面原设备仍在线，尚未开始交接', (await online(held.id)).online
       && !log(held.user).includes('开始断开原来的远程连接') && !fs.existsSync(path.join(held.user, 'switch-pending.json')))
     touch(approve)
     await until(() => txt(held.service, 'payload-received'), 'B 等待提交')
@@ -59,16 +61,28 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
     const first = await session(f.id, '246810')
     await until(() => log(f.user).includes('远程会话开始：' + first.id), 'A 已经开始远程')
     const ids = (await deviceList()).map(d => d.id).sort().join()
+    browser = await require('playwright').chromium.launch({ channel: 'msedge' })
+    const viewer = await browser.newPage()
+    await viewer.context().addCookies(cookie.split('; ').map(pair => {
+      const equal = pair.indexOf('=')
+      return { name: pair.slice(0, equal), value: pair.slice(equal + 1), url: base }
+    }))
+    const began = performance.now()
     f.go()
     await done(f)
     await until(() => txt(f.service, 'service.log').includes('已连接服务器'), 'B 的连接')
     const row = await online(f.id)
     const old = await api('GET', '/api/remote/sessions/' + first.id)
     const next = await session(f.id, '246810')
-    await until(() => txt(f.service, 'service.log').includes('远程会话开始：' + next.id), 'B 开始 PIN 远程')
+    await viewer.goto(base + '/remote/' + next.id, { timeout: 10000 })
+    await viewer.waitForFunction(() => {
+      const canvas = document.querySelector('[data-testid=remote-canvas]')
+      if (!canvas?.width) return false
+      const [r, g, b] = canvas.getContext('2d').getImageData(canvas.width / 4, canvas.height / 5, 1, 1).data
+      return r > 215 && g < 40 && b < 40
+    }, undefined, { timeout: 10000 })
+    const elapsed = performance.now() - began
     const stamp = (s, msg) => s.split(/\r?\n/).find(l => l.includes(msg))?.slice(0, 23)
-    const elapsed = Date.parse(stamp(txt(f.service, 'service.log'), '远程会话开始：' + next.id))
-      - Date.parse(stamp(log(f.user), '开始断开原来的远程连接'))
     check('A 结束原会话，B 十秒内用原 PIN 开始新的远程', elapsed >= 0 && elapsed <= 10000
       && old.state === 'Ended' && next.state === 'Active' && next.consent === 'Unattended')
     await end(next.id)
@@ -138,17 +152,23 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
       && !fs.existsSync(path.join(rolled.user, 'switch-pending.json')))
 
     const stuck = await fixture('stuck', 'stuck')
+    resumeDirs.push(stuck.user)
     stuck.go()
     await done(stuck)
-    check('服务仍在时 A 退出并保留配对、自启和待处理记录', config(stuck.user).DeviceTokenProtected === stuck.sealed
+    const stoppedPid = Number(txt(path.join(stuck.service, 'service-state'), 'installed'))
+    await until(() => {
+      try { process.kill(stoppedPid, 0); return false } catch (error) { return error.code === 'ESRCH' }
+    }, '开发服务进程结束')
+    const restarted = stuck.launch('', { PRIVATECHAT_AGENT_TEST_SWITCH: '' })
+    await until(() => log(stuck.user).split('已连接服务器').length >= 3, '已停止的开发服务让原设备上线')
+    check('服务停止后原设备恢复上线，仍保留配对和自启', config(stuck.user).DeviceTokenProtected === stuck.sealed
       && fs.existsSync(path.join(stuck.user, 'autostart-enabled')) && !!txt(stuck.user, 'switch-pending.json'))
-    const retry = stuck.launch('', { PRIVATECHAT_AGENT_TEST_RETRY: 'accept' })
-    await until(() => retry.exitCode !== null, '下次启动重试')
-    check('重试后同一设备上线并清理原配对', saved(stuck) && (await online(stuck.id)).online)
+
+    await stop(restarted)
 
     const lost = await fixture('lost', 'after-save-no-result', { PRIVATECHAT_AGENT_TEST_SWITCH_UPDATE: 'after' }, proxy.url)
     const beforeUpdate = proxy.state.manifestHits
-    const newer = await (await fetch(proxy.url + '/downloads/PrivateChat.Agent.json')).json()
+    const newer = await (await fetch(proxy.url + '/downloads/PrivateChat.Agent.json', { signal: AbortSignal.any([AbortSignal.timeout(10000), ...(signal ? [signal] : [])]) })).json()
     lost.go()
     await done(lost)
     check('回执丢失，从本次提交恢复并清理', saved(lost) && (await online(lost.id)).online)
@@ -169,6 +189,8 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
       && !fs.existsSync(path.join(busy.user, 'switch-pending.json')))
   } finally {
     releaseManifest?.()
+    signal?.removeEventListener('abort', closeViewer)
+    await browser?.close()
     proxy.close()
     for (const dir of resumeDirs) {
       touch(path.join(dir, 'stop-resumed'))

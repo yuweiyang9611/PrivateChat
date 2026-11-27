@@ -6,6 +6,7 @@ internal static class SwitchTest
 {
     internal static async Task StopRelaunchedAsync(string dir, CancellationTokenSource lifetime)
     {
+        if (!SessionWorker.TestSeamsAllowed()) return;
         File.WriteAllText(Path.Combine(dir, "resumed"), Environment.ProcessId.ToString());
         while (!lifetime.IsCancellationRequested && !File.Exists(Path.Combine(dir, "stop-resumed"))) await Task.Delay(100);
         await lifetime.CancelAsync();
@@ -13,6 +14,7 @@ internal static class SwitchTest
 
     internal static async Task RunAsync(SwitchCoordinator coordinator, AgentService agent, Task run, CancellationToken ct)
     {
+        if (!SessionWorker.TestSeamsAllowed()) return;
         var kind = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH");
         if (kind != "adopt") return;
         var trigger = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_TRIGGER");

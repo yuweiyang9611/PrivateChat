@@ -31,7 +31,7 @@ internal sealed record WorkerStart(
     string? DryInputPath = null,
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
-    string? TestDesktopPath = null);
+    string? TestDesktopPath = null, string? Owner = null, ConsoleLogin? Approved = null);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -65,7 +65,7 @@ internal static class SessionWorker
                         try
                         {
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
-                            runner = Create(start, new WorkerUi(peer!));
+                            runner = Create(start, new WorkerUi(peer!), peer!, stop.Token);
                             runner.Start();
                         }
                         finally
@@ -119,7 +119,7 @@ internal static class SessionWorker
         }
     }
 
-    private static SessionRunner Create(WorkerStart start, IAgentUi ui)
+    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer, CancellationToken stop)
     {
         var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
@@ -134,6 +134,8 @@ internal static class SessionWorker
         var desktopFile = test && start.TestDesktopPath is { Length: > 0 } path ? new FileDesktopProbe(path, own) : null;
         if (desktopFile is not null) AgentLog.Info($"测试：输入桌面按文件 {start.TestDesktopPath} 来（--test-desktop）");
         IDesktopProbe probe = desktopFile is not null ? desktopFile : pattern ? new ConstantProbe(own) : new SystemDesktopProbe(own);
+        if (start.Owner is { Length: > 0 } owner)
+            probe = new LoginProbe(probe, own, owner, start.Approved, peer, stop);
         // 键鼠线程挂在哪个桌面上：真注入时是 DesktopFollower（这一步只认 Default，不切桌面）；键鼠只写日志、测试画面时用假的，不碰 SetThreadDesktop
         // （有假的输入桌面时，假的 attacher 也按它说现在的输入桌面叫什么）
         Func<IDesktopAttacher> attacher = dryInput is not null || pattern
@@ -150,12 +152,11 @@ internal static class SessionWorker
     /// 而且这个进程不是以 SYSTEM 跑的时候认：真服务起的工作进程都是 SYSTEM，机器级的环境变量漏进 SYSTEM 的环境里也打不开它们；
     /// 开发模式（--service-dev）的工作进程以当前用户跑。
     /// </summary>
-    internal static bool TestSeamsAllowed()
+    internal static bool TestSeamsAllowed() => SwitchRules.TestActions(Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST"), () =>
     {
-        if (Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") != "1") return false;
         using var self = WindowsIdentity.GetCurrent();
-        return !self.IsSystem;
-    }
+        return self.IsSystem;
+    });
 
     /// <summary>键鼠落到哪个窗口上：真电脑上问 Windows；键鼠只写日志时一律当平常的窗口；测试钩子 right 时右半边是假的管理员窗口。</summary>
     private static IInputTargetProbe TargetProbe(string? elevated, bool dryInput, bool pattern)
@@ -213,6 +214,36 @@ internal static class SessionWorker
         public void ShowConnectionProblem(ConnectionProblem? problem, string? serverUrl) { }
         public Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct) => Task.FromResult<bool?>(null);
         public void ShowBanner(AgentSessionRequest? request) { }
+    }
+
+    // 在同一 Windows 会话登录的下一位用户也是一次新同意。等答复时沿用暂停画面。
+    private sealed class LoginProbe(IDesktopProbe desktop, uint session, string owner, ConsoleLogin? approved,
+        PipePeer peer, CancellationToken stop) : IDesktopProbe
+    {
+        private ConsoleLogin? _approved = approved;
+        private Task<ConsoleLogin?>? _answer;
+
+        public DesktopSnapshot Snapshot()
+        {
+            var snapshot = desktop.Snapshot();
+            if (!snapshot.LoggedOn || !snapshot.OwnSessionIsConsole) return snapshot;
+            var login = new ConsoleLogin(ConsoleSession.UserSid(session), ConsoleSession.Info(session).LogonTime);
+            if (_answer is { IsCompletedSuccessfully: true })
+            {
+                _approved = _answer.Result;
+                _answer = null;
+            }
+            if (login.Sid == owner || login.Authorizes(_approved)) return snapshot;
+            if (login.Sid is { Length: > 0 } && login.Logon.HasValue)
+                _answer ??= Ask(login);
+            return snapshot with { Name = null, Locked = null, ConnectActive = null };
+        }
+
+        private async Task<ConsoleLogin?> Ask(ConsoleLogin login)
+        {
+            var reply = await peer.CallAsync("askConsole", PipePeer.With(login), TimeSpan.FromSeconds(35), stop);
+            return reply["accepted"]?.GetValue<bool>() == true ? login : null;
+        }
     }
 
     private static class Native

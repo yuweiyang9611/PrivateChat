@@ -37,3 +37,39 @@ internal sealed class ConsoleOwnership(uint ownSession)
     public static bool OwnsClipboard(uint helperSession, uint workerSession, uint activeConsole)
         => workerSession != NoSession && helperSession == workerSession && workerSession == activeConsole;
 }
+
+// 会话号和对端一起读取。每次连接或断开都唤醒等待者，再核对是不是当时选中的会话。
+internal sealed class ConsoleHelper<T> where T : class
+{
+    private readonly Lock _gate = new();
+    private uint _session = ConsoleOwnership.NoSession;
+    private T? _peer;
+    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal (uint Session, T? Peer, Task Changed) Current
+    {
+        get { lock (_gate) return (_session, _peer, _changed.Task); }
+    }
+
+    internal void Attach(uint session, T? peer)
+    {
+        lock (_gate)
+        {
+            _session = peer is null ? ConsoleOwnership.NoSession : session;
+            _peer = peer;
+            _changed.TrySetResult();
+            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+    }
+
+    internal async Task<(T Peer, Task Changed)> WaitAsync(uint session, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var current = Current;
+            if (current.Session == session && current.Peer is { } peer) return (peer, current.Changed);
+            await current.Changed.WaitAsync(ct);
+        }
+    }
+}

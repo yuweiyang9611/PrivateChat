@@ -22,14 +22,17 @@ internal sealed class InstallTransaction
     public Dictionary<string, SavedValue>? Apps { get; init; }
     public Guid? Marker { get; init; }
     public string? Owner { get; init; }
+    public DateTimeOffset? PayloadDeadline { get; init; }
     public bool Handover { get; init; }
     public bool Uninstall { get; init; }
     public bool Deleting { get; set; }
     public bool StopAttempted { get; set; }
     public bool MachineSettings { get; set; }
     public bool ChangingService { get; set; }
-    public bool? ImportWindow { get; set; }
     public bool ChangingImage { get; set; }
+    public bool PublishedForStart { get; set; }
+    public string? RestoredData { get; set; }
+    public bool RestoreBlocked { get; set; }
     public bool ReadyToResume { get; set; }
     public bool UnsafeImageRestored { get; set; }
     public bool UnsafeImageSaved { get; set; }
@@ -74,6 +77,31 @@ internal sealed class InstallTransaction
 
     internal sealed record Permit(Guid Transaction, HandoverEndpoint Endpoint, long InstallerCreated, bool Replace);
 
+    private static void CheckAccess(RegistryKey key, bool readable)
+    {
+        var security = key.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+        var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+        if (descriptor.DiscretionaryAcl is null || !RecoveryRules.RegistryAccess(descriptor.Owner?.Value,
+            descriptor.DiscretionaryAcl.Cast<GenericAce>().Select(a => a is CommonAce ace &&
+                ace.AceType is AceType.AccessAllowed or AceType.AccessDenied
+                    ? new FileAce(ace.SecurityIdentifier.Value, ace.AceType == AceType.AccessDenied, ace.AccessMask)
+                    : default), readable)) throw new IOException("安装记录的权限不安全，请让管理员检查。");
+    }
+
+    private static RegistryKey? OpenRead(string path)
+    {
+        using var parent = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\PrivateChat");
+        if (parent is null) return null;
+        CheckAccess(parent, readable: true);
+        var key = parent.OpenSubKey(Path.GetFileName(path));
+        try
+        {
+            if (key is not null) CheckAccess(key, path == Public);
+            return key;
+        }
+        catch { key?.Dispose(); throw; }
+    }
+
     private static RegistryKey OpenWritable(string path, bool readable)
     {
         var security = new RegistrySecurity();
@@ -82,13 +110,16 @@ internal sealed class InstallTransaction
         var parentSecurity = new RegistrySecurity();
         parentSecurity.SetSecurityDescriptorSddlForm(Access + "(A;CI;KR;;;BU)");
         using var parent = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\PrivateChat", RegistryKeyPermissionCheck.ReadWriteSubTree, parentSecurity);
-        return Registry.LocalMachine.CreateSubKey(path, RegistryKeyPermissionCheck.ReadWriteSubTree, security);
+        CheckAccess(parent, readable: true);
+        var key = parent.CreateSubKey(Path.GetFileName(path), RegistryKeyPermissionCheck.ReadWriteSubTree, security);
+        try { CheckAccess(key, readable); return key; }
+        catch { key.Dispose(); throw; }
     }
 
     internal void Save() => Set(Private, "Recovery", JsonSerializer.Serialize(this));
     internal static InstallTransaction? Read()
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Private);
+        using var key = OpenRead(Private);
         return key?.GetValue("Recovery") is string json
             ? JsonSerializer.Deserialize<InstallTransaction>(json) ?? throw new InvalidDataException("恢复记录读不出来") : null;
     }
@@ -96,7 +127,8 @@ internal sealed class InstallTransaction
     internal void Begin(HandoverPayload? payload = null, bool alreadyPresent = false)
     {
         Save();
-        if (payload?.OwnerSid is { } requester)
+        if (PayloadDeadline is { } until) Set(Public, Id.ToString("N") + ".until", until.ToUnixTimeSeconds(), RegistryValueKind.QWord);
+        if (payload?.RequesterSid is { } requester)
             Set(Public, Id.ToString("N") + ".proof", JsonSerializer.Serialize(new TransferProof(Id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester, alreadyPresent)));
         using var installer = System.Diagnostics.Process.GetCurrentProcess();
         Set(Public, Id.ToString("N") + ".installer", $"{installer.Id}/{installer.StartTime.ToFileTimeUtc()}");
@@ -106,30 +138,37 @@ internal sealed class InstallTransaction
 
     internal static Guid? Current()
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        using var key = OpenRead(Public);
         if (key?.GetValue("Pending") is string id) return RecoveryRules.Pending(id, key.GetValue(id) as int?) ? Guid.ParseExact(id, "N") : null;
         return key?.GetValue("Current") is string prior && key.GetValue(prior) is null ? Guid.ParseExact(prior, "N") : null;
     }
 
     internal static int? Outcome(Guid id)
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        using var key = OpenRead(Public);
         return key?.GetValue(id.ToString("N")) as int?;
     }
 
     internal static TransferProof? Proof(Guid id)
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        using var key = OpenRead(Public);
         var name = id.ToString("N");
         if (key is null || (key.GetValue("Latest") as string != name && key.GetValue("Pending") as string != name)) return null;
         return key.GetValue(name + ".proof") is string text ? JsonSerializer.Deserialize<TransferProof>(text) : null;
     }
 
+    internal static void Confirm(TransferProof proof) => Locked(proof.Transaction, () =>
+    {
+        if (Proof(proof.Transaction) == proof && Outcome(proof.Transaction) == InstallerExit.Ok)
+            Set(Public, proof.Transaction.ToString("N") + ".proof", JsonSerializer.Serialize(proof with { Accepted = true }));
+        return true;
+    });
+
     internal static void Finish(Guid id, int code, HandoverPayload? payload = null)
     {
         using var key = OpenWritable(Public, true);
         var name = id.ToString("N");
-        if (payload?.OwnerSid is { } requester && key.GetValue(name + ".proof") is null)
+        if (payload?.RequesterSid is { } requester && key.GetValue(name + ".proof") is null)
             key.SetValue(name + ".proof", JsonSerializer.Serialize(new TransferProof(id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester)));
         key.SetValue("Latest", name);
         key.SetValue(name, code);
@@ -146,11 +185,28 @@ internal sealed class InstallTransaction
         }
         key.Flush();
     }
-    internal static void Clear()
+    internal static bool RollbackCompleted(Guid id)
+    {
+        using var key = OpenRead(Public);
+        return key?.GetValue(id.ToString("N") + ".rolledBack") as int? == 1;
+    }
+
+    internal static void CompleteRollback(Guid id)
+    {
+        Set(Public, id.ToString("N") + ".rolledBack", 1);
+        Clear();
+    }
+
+    internal static void ClosePending()
     {
         Set(Private, "Permit", null);
         Set(Public, "Pending", null);
         Set(Public, "Current", null);
+    }
+
+    internal static void Clear()
+    {
+        ClosePending();
         Set(Private, "Recovery", null);
     }
 
@@ -167,15 +223,31 @@ internal sealed class InstallTransaction
         Set(Public, id.ToString("N") + ".process", $"{process.Id}/{process.StartTime.ToFileTimeUtc()}");
     }
 
+    internal static bool Expired(Guid id)
+    {
+        using var key = OpenRead(Public);
+        return key?.GetValue(id.ToString("N") + ".until") is long until &&
+            !RecoveryRules.MayImport(until, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    }
+
+    internal static ServiceSwitch.Attempt? Reservation()
+    {
+        if (Current() is not { } id) return null;
+        using var key = OpenRead(Public);
+        var parts = (key?.GetValue(id.ToString("N") + ".installer") as string)?.Split('/');
+        return parts is [var process, var birth] && int.TryParse(process, out var pid) && long.TryParse(birth, out var created)
+            ? new(id, pid, created) : null;
+    }
+
     internal static bool MatchesInstaller(Guid id, int pid, long created)
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        using var key = OpenRead(Public);
         return key?.GetValue(id.ToString("N") + ".installer") as string == $"{pid}/{created}";
     }
 
     internal static bool Importing(Guid id)
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        using var key = OpenRead(Public);
         if (key?.GetValue(id.ToString("N") + ".process") is not string claim) return false;
         var parts = claim.Split('/');
         if (parts.Length != 2 || !int.TryParse(parts[0], out var pid) || !long.TryParse(parts[1], out var created)) return false;
@@ -192,7 +264,7 @@ internal sealed class InstallTransaction
     internal static Permit Consume(Guid id, HandoverEndpoint endpoint) => Locked(id, () =>
     {
         using var key = Registry.LocalMachine.OpenSubKey(Private, writable: true);
-        if (key?.GetValue("Permit") is not string json || JsonSerializer.Deserialize<Permit>(json) is not { } permit
+        if (Expired(id) || key?.GetValue("Permit") is not string json || JsonSerializer.Deserialize<Permit>(json) is not { } permit
             || !RecoveryRules.Permit(id, Current(), permit.Transaction, endpoint.Name, permit.Endpoint.Name, endpoint.Pid, permit.Endpoint.Pid, Outcome(id)))
             throw new HandoverException();
         key.DeleteValue("Permit");
@@ -210,7 +282,7 @@ internal sealed class InstallTransaction
 
     internal static void CompleteSetup(bool required = false)
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Private);
+        using var key = OpenRead(Private);
         if (key?.GetValue("Configure") is not string text)
         {
             if (required) throw new IOException("找不到这次设置的记录。");
@@ -232,17 +304,17 @@ internal sealed class InstallTransaction
 
     internal static string? ReadOwner()
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Private);
+        using var key = OpenRead(Private);
         return key?.GetValue("OwnerSid") as string;
     }
 
     internal static void WriteOwner(string? sid) => Set(Private, "OwnerSid", sid);
 
-    private static void Set(string path, string name, object? value)
+    private static void Set(string path, string name, object? value, RegistryValueKind kind = RegistryValueKind.Unknown)
     {
         using var key = OpenWritable(path, path == Public);
         if (value is null) key.DeleteValue(name, false);
-        else key.SetValue(name, value);
+        else key.SetValue(name, value, kind);
         key.Flush();
     }
 

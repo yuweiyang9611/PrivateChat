@@ -9,7 +9,6 @@ using PrivateChat.Contracts.Remote;
 namespace PrivateChat.Agent;
 
 public sealed record DeviceCode(string Code, string PollToken, int ExpiresInSeconds);
-public sealed record DevicePoll(string Status, string? DeviceToken, Guid? DeviceId);
 public sealed record SessionInfo(Guid Id, RemoteSessionState State, RemoteSessionMode Mode, string? EndReason);
 
 /// <summary>服务器连接参数：每个请求都带 Access 服务令牌头（过 Cloudflare Access 门禁），有设备令牌时再带 Bearer。</summary>

@@ -25,6 +25,14 @@ public sealed class AgentHandoverTests
     {
         var id = Guid.NewGuid();
         var proof = new TransferProof(id, Device, "adopt", "https://EXAMPLE.invalid:443/path/", Sid);
+        Assert.False(SwitchRules.Terminal(0, proof, false));
+        Assert.True(SwitchRules.Terminal(0, proof with { Accepted = true }, false));
+        Assert.False(SwitchRules.Terminal(5, proof, true));
+        Assert.True(SwitchRules.Terminal(5, proof, false));
+        Assert.True(SwitchRules.Terminal(10, proof, true));
+        Assert.False(proof.PermitsCleanup);
+        Assert.True((proof with { Accepted = true }).PermitsCleanup);
+        Assert.True((proof with { Kind = "setup" }).PermitsCleanup);
         Assert.True(proof.Covers(id, Device, "adopt", "https://example.invalid/path", Sid));
         Assert.False(proof.Covers(Guid.NewGuid(), Device, "adopt", proof.ServerUrl, Sid));
         Assert.False(proof.Covers(id, null, "setup", proof.ServerUrl, Sid));
@@ -71,7 +79,7 @@ public sealed class AgentHandoverTests
     {
         foreach (var p in new[] { Setup, Adopt })
         {
-            var valid = p with { AccessClientSecret = new string('é', 512), OwnerSid = null };
+            var valid = p with { AccessClientSecret = new string('é', 512), RequesterSid = null };
             Assert.Equal(valid with { ServerUrl = "https://example.invalid/path" },
                 HandoverPayload.Parse(JsonSerializer.SerializeToNode(valid, JsonSerializerOptions.Web)));
             Assert.Throws<HandoverException>(() => (valid with { AccessClientSecret = valid.AccessClientSecret + "a" }).Validate());
@@ -108,6 +116,8 @@ public sealed class AgentHandoverTests
     [InlineData(null, 0, 254, 0)]
     [InlineData(0, 5, 0, 5)]
     [InlineData(5, 0, 0, 5)]
+    [InlineData(0, 0, 1, 0)]
+    [InlineData(null, 0, 1, 0)]
     [InlineData(null, null, 4, 4)]
     [InlineData(null, null, 254, 5)]
     [InlineData(null, null, null, 5)]
@@ -150,7 +160,7 @@ public sealed class AgentHandoverTests
     {
         var old = new AgentConfig { ServerUrl = "https://old.invalid", OwnerSid = "S-1-5-21-4-5-6-1002" };
         Assert.Equal(Sid, ImportRules.Merge(old, Setup, Protect, true).OwnerSid);
-        Assert.Equal("S-1-12-1-1-2-3-4", (Setup with { OwnerSid = "S-1-12-1-1-2-3-4" }).Validate().OwnerSid);
+        Assert.Equal("S-1-12-1-1-2-3-4", (Setup with { RequesterSid = "S-1-12-1-1-2-3-4" }).Validate().RequesterSid);
     }
 
     [Fact]
@@ -178,7 +188,7 @@ public sealed class AgentHandoverTests
         Assert.Equal(same ? ended : (Guid?)null, config.RetiredSession);
         Assert.Equal("protected-secret", config.AccessClientSecretProtected);
         Assert.Equal("client", config.AccessClientId);
-        Assert.Equal(Sid, config.OwnerSid);
+        Assert.Equal(same ? null : Sid, config.OwnerSid);
         Assert.Equal("sealed", existing.DeviceTokenProtected);
     }
 
@@ -191,6 +201,25 @@ public sealed class AgentHandoverTests
         Assert.True(ImportRules.AlreadySaved(existing, payload));
         Assert.False(ImportRules.Replaces(existing, payload));
         Assert.Same(existing, ImportRules.Merge(existing, payload, _ => throw new InvalidOperationException(), true));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("S-1-5-21-4-5-6-1002")]
+    public void Same_device_with_a_retiring_session_keeps_the_protected_owner(string? owner)
+    {
+        var retained = new AgentConfig { DeviceId = Device, DeviceTokenProtected = "sealed", OwnerSid = "old-json" };
+        var old = Guid.NewGuid();
+        var retired = Guid.NewGuid();
+        var transaction = Guid.NewGuid();
+        var payload = Adopt with { PendingEnds = [old], RetiringSession = retired };
+        var saved = ImportRules.RecordAdoption(retained, ImportRules.Merge(retained, payload, Protect), payload, transaction, owner);
+        Assert.Equal(owner, saved.OwnerSid);
+        Assert.Equal(transaction, saved.Adoption);
+        Assert.Equal("sealed", saved.DeviceTokenProtected);
+        Assert.True(saved.MustEnd(old));
+        Assert.True(saved.MustEnd(retired));
+        Assert.Equal("old-json", retained.OwnerSid);
     }
 
     [Fact]

@@ -45,8 +45,9 @@ public sealed class InstallRulesTests
     {
         using var handle = new MemoryStream();
         int restarts = 0, errors = 0;
+        bool recorded = false;
         var ready = UpdateReadiness.Open(() => denied ? throw new UnauthorizedAccessException() : (handle, created),
-            () => restarts++, _ => errors++);
+            () => recorded = true, () => { Assert.True(recorded); restarts++; }, _ => errors++);
         Assert.Equal(created, ready == handle);
         Assert.Equal(created ? 0 : 1, restarts);
         Assert.Equal(restarts, errors);
@@ -193,13 +194,16 @@ public sealed class InstallRulesTests
         => Assert.Equal(expected, RecoveryRules.Tree(registered, parked, current, "old", "stage", "repair").ToString());
 
     [Theory]
-    [InlineData(true, false, null, false)]
-    [InlineData(true, false, 5, false)]
-    [InlineData(true, false, 0, true)]
-    [InlineData(true, true, 5, true)]
-    [InlineData(false, false, null, true)]
-    public void Network_start_requires_commit_or_restoration(bool handover, bool restored, int? outcome, bool expected)
-        => Assert.Equal(expected, RecoveryRules.CanBoot(handover, restored, outcome));
+    [InlineData(true, true, true, false, 0, false)]
+    [InlineData(false, false, false, false, null, false)]
+    [InlineData(false, false, true, true, null, false)]
+    [InlineData(false, false, true, false, null, true)]
+    [InlineData(false, true, false, true, 5, true)]
+    [InlineData(false, false, true, true, 0, true)]
+    [InlineData(false, false, true, false, 5, false)]
+    public void Boot_while_installer_holds_lock_needs_a_verified_ready_tree(bool blocked, bool restored,
+        bool published, bool special, int? outcome, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.CanBoot(blocked, restored, published, special, outcome));
 
     [Fact]
     public void Service_requires_a_matching_unconsumed_permit_for_this_transaction()
@@ -308,5 +312,27 @@ public sealed class InstallRulesTests
     {
         Assert.Equal(expected, code);
         Assert.Equal(message, InstallerExit.Message(code));
+    }
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("foreign", false)]
+    [InlineData("original", true)]
+    [InlineData("stage", true)]
+    [InlineData("restored", true)]
+    public void Boot_checks_the_journaled_directory_identity(string? current, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.PublicTree(current, "original", "stage", "restored"));
+    [Theory]
+    [InlineData(99, true)]
+    [InlineData(100, false)]
+    [InlineData(101, false)]
+    public void A_delayed_importer_cannot_commit_after_the_sender_can_resume(long now, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.MayImport(100, now));
+    [Fact]
+    public void Delegated_registry_writes_cannot_supply_owner_or_transfer_proof()
+    {
+        Assert.True(RecoveryRules.RegistryAccess(Admins, [new(User, false, 0x20019)], true));
+        Assert.False(RecoveryRules.RegistryAccess(Admins, [new(User, false, 0x20019)], false));
+        Assert.False(RecoveryRules.RegistryAccess(Admins, [new(User, false, 2)], true));
+        Assert.False(RecoveryRules.RegistryAccess(User, [], true));
     }
 }

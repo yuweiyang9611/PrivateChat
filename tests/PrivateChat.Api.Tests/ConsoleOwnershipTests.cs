@@ -13,6 +13,24 @@ public class ConsoleOwnershipTests
     private const int Active = 0, Disconnected = 4, Unknown = -1;
 
     [Fact]
+    public async Task Consent_waits_for_the_selected_session_after_each_detach()
+    {
+        var bridge = new ConsoleHelper<object>();
+        var peer = new object();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var first = bridge.WaitAsync(Own, deadline.Token);
+        bridge.Attach(Other, new());
+        Assert.False(first.IsCompleted);
+        bridge.Attach(Own, peer);
+        Assert.Same(peer, (await first).Peer);
+        bridge.Attach(Own, null);
+        var replacement = bridge.WaitAsync(Own, deadline.Token);
+        Assert.False(replacement.IsCompleted);
+        await deadline.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => replacement);
+    }
+
+    [Fact]
     public void The_console_staying_in_the_worker_session_never_ends_the_session()
     {
         var rule = new ConsoleOwnership(Own);

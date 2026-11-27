@@ -16,7 +16,24 @@ public sealed class AgentConfig
     public string AccessClientSecretProtected { get; set; } = "";
     public string DeviceTokenProtected { get; set; } = "";
     public Guid? DeviceId { get; set; }
+    public Guid? Adoption { get; set; }
     public Guid? RetiredSession { get; set; }
+    public HashSet<Guid>? PendingEnds { get; set; }
+
+    internal bool MustEnd(Guid id) => RetiredSession == id || PendingEnds?.Contains(id) == true;
+
+    internal void RememberEnd(Guid id)
+    {
+        if (RetiredSession is { } previous && previous != id) (PendingEnds ??= []).Add(previous);
+        RetiredSession = id;
+    }
+
+    internal void AcknowledgeEnd(Guid id)
+    {
+        if (RetiredSession == id) RetiredSession = null;
+        PendingEnds?.Remove(id);
+    }
+
     public string? OwnerSid { get; set; }
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
@@ -29,12 +46,18 @@ public sealed class AgentConfig
 
     public static string DefaultDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrivateChat", "Agent");
 
-    public static AgentConfig Load(string dir)
+    internal AgentConfig Copy()
+    {
+        var copy = (AgentConfig)MemberwiseClone();
+        copy.PendingEnds = PendingEnds is null ? null : [.. PendingEnds];
+        return copy;
+    }
+
+    public static AgentConfig Load(string dir, bool strict = false)
     {
         var path = Path.Combine(dir, "config.json");
         try
         {
-            if (!File.Exists(path)) return new();
             var text = File.ReadAllText(path);
             var config = Parse(text);
             // 旧版本把解密后的令牌也写进了文件：读到就立刻重写一遍，去掉明文
@@ -43,7 +66,9 @@ public sealed class AgentConfig
                     config.Save(dir);
             return config;
         }
-        catch (Exception ex) when (ex is IOException or JsonException)
+        catch (FileNotFoundException) { return new(); }
+        catch (DirectoryNotFoundException) { return new(); }
+        catch (Exception ex) when (!strict && ex is (IOException or JsonException))
         {
             AgentLog.Warn($"配置文件读不出来，重新开始：{ex.Message}");
             return new();
@@ -58,7 +83,11 @@ public sealed class AgentConfig
     {
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "config.json");
-        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(this, Json));
+        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            Save(file);
+            file.Flush(true);
+        }
         File.Move(path + ".tmp", path, overwrite: true);
     }
 

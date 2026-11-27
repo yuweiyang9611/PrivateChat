@@ -63,7 +63,7 @@ internal static class FirstRunRules
     {
         if (result.Committed) return FirstRunOutcome.Committed;
         if (!noService || result.Code == InstallerExit.RollbackIncomplete) return FirstRunOutcome.Stuck;
-        if (!payloadRequested || receipt == InstallerExit.Cancelled) return FirstRunOutcome.Resume;
+        if (result.RolledBack || !payloadRequested || receipt == InstallerExit.Cancelled) return FirstRunOutcome.Resume;
         // 失败记录可能先于恢复写下，安装程序返回结果后才算恢复结束。
         bool confirmed = receipt is > InstallerExit.Ok and < InstallerExit.RollbackIncomplete
             && (transactionOutcome is > InstallerExit.Ok and < InstallerExit.RollbackIncomplete

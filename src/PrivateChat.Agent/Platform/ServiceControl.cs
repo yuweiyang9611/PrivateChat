@@ -82,13 +82,13 @@ internal static class ServiceControl
     /// <summary>
     /// 改成开机自动启动、换成这个命令行；崩了（或者非正常退出）5 秒、30 秒、2 分钟后自动重启，一天没再出事就从头计。
     /// </summary>
-    public static void Configure(string name, string commandLine)
+    public static void Configure(string name, string commandLine, Recovery recovery)
     {
         using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
         if (!Native.ChangeServiceConfigW(service.Handle, Native.SERVICE_NO_CHANGE, Native.SERVICE_AUTO_START, Native.SERVICE_NO_CHANGE, commandLine,
                 null, IntPtr.Zero, null, null, null, null))
             throw Failed($"ChangeServiceConfig({name})");
-        WriteRecovery(name, DefaultRecovery);
+        WriteRecovery(name, recovery);
     }
 
     internal static readonly Recovery DefaultRecovery = new(86400, null, null, [1, 5000, 1, 30000, 1, 120000], true);
@@ -233,7 +233,7 @@ internal static class ServiceControl
     }
 
     /// <summary>删掉（还在跑的话要等它停了才真的没了）。</summary>
-    public static void Delete(string name, Action? accepted = null)
+    public static void Delete(string name, Action? accepted = null, bool wait = true)
     {
         try
         {
@@ -243,6 +243,7 @@ internal static class ServiceControl
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { accepted?.Invoke(); return; }
         catch (Win32Exception ex) when (ex.NativeErrorCode == Native.ERROR_SERVICE_MARKED_FOR_DELETE) { }
         accepted?.Invoke();
+        if (!wait) return;
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < TimeSpan.FromSeconds(30))
         {

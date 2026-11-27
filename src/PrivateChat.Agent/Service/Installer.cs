@@ -23,7 +23,7 @@ namespace PrivateChat.Agent.Service;
 internal static partial class Installer
 {
     private const string Title = "PrivateChat 远程协助";
-    private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PrivateChatAgent";
+    internal const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PrivateChatAgent";
     private const string Name = ServicePaths.ServiceName;
 
     public static int Run(string[] args)
@@ -47,6 +47,14 @@ internal static partial class Installer
     {
         var command = args[0];
         var elevated = ServiceControl.IsElevatedAdministrator();
+        if (args is ["--recover-install", var attempt] && Guid.TryParseExact(attempt, "N", out var id))
+        {
+            if (!elevated) return InstallerExit.NotElevated;
+            using var guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+            if (InstallTransaction.Read() is { Handover: true, Service.Registered: false } abandoned &&
+                abandoned.Id == id && InstallTransaction.Outcome(id) != InstallerExit.Ok) RecoverPrevious(AgentLog.Info);
+            return ServiceControl.Registered(Name) ? InstallerExit.HandoverFailed : InstallerExit.Ok;
+        }
         if (args is ["--install", "--handover", ..])
         {
             if (!elevated) return InstallerExit.NotElevated;
@@ -122,14 +130,14 @@ internal static partial class Installer
     }
 
     /// <summary>安装的全过程（在后台线程上跑），每一步 progress 一句。setup：配置串（null = 服务已经设置过的话不改）。</summary>
-    private static async Task InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct, InstallerHandover? handover = null, HandoverApproval? directApproval = null)
+    private static async Task InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct, InstallerHandover? handover = null, HandoverApproval? directApproval = null, InstallTransaction? reservation = null)
     {
         if (setup is not null && !AgentConfig.TryParseSetup(setup, out _, out _, out _))
             throw new InvalidOperationException("配置串或服务器地址不对，请从网页「添加电脑」里复制");
 
-        using var installLock = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
-        RecoverPrevious(progress);
-        var previous = InstalledService.Capture();
+        using var installLock = reservation is null ? SafeDirectory.TransactionLock(Guid.Empty, wait: false) : null;
+        if (reservation is null) RecoverPrevious(progress);
+        var previous = reservation?.Service ?? InstalledService.Capture();
         if (setup is not null && directApproval is not null)
         {
             using var admin = WindowsIdentity.GetCurrent();
@@ -137,8 +145,8 @@ internal static partial class Installer
             var payload = new HandoverPayload(1, "setup", url, client ?? "", secret ?? "", null, null, admin.User!.Value).Validate();
             handover = new InstallerHandover(payload, Guid.NewGuid(), directApproval);
         }
-        var journal = Capture(previous, handover?.Id ?? Guid.NewGuid(), handover is not null, uninstall: false);
-        if (previous.WasRunning && string.Equals(previous.Image, InstalledService.Command, StringComparison.OrdinalIgnoreCase))
+        var journal = reservation ?? Capture(previous, handover?.Id ?? Guid.NewGuid(), handover is not null, uninstall: false);
+        if (previous.Registered && string.Equals(previous.Image, InstalledService.Command, StringComparison.OrdinalIgnoreCase))
             InstallData.CheckRollbackRoot(ServicePaths.Root, journal.OriginalIdentity ?? throw new DirectoryUntrustedException());
         var pairing = journal.Previous?.Config ?? InstallData.ReadConfig(previous.Image);
         CheckDirectApproval(pairing);
@@ -162,31 +170,29 @@ internal static partial class Installer
             previous.Stop(() => { journal.StopAttempted = true; journal.Save(); });
             if (journal.UnsafeProgram is { } unsafeDir)
             {
+                if (journal.UnsafeImageSaved)
+                {
+                    // 原程序目录暂时不在时，开机仍有签过名的旧程序和原配对可用。
+                    journal.ChangingService = true;
+                    journal.Save();
+                    ServiceControl.SetStartType(Name, previous.Start, $"{SessionLauncher.Quote(journal.UnsafeBackup)} --service");
+                }
                 SafeDirectory.Park(unsafeDir, destination: journal.ProgramAside);
                 progress($"旧程序目录的权限不安全，已保留在 {journal.ProgramAside}。");
                 await StageProgram();
             }
             var root = ServicePaths.Root;
-            journal.Previous = InstallData.ReadPrevious(root, previous.Image, journal.OriginalIdentity);
-            journal.Installation = InstallData.ReadInstallation(previous.Image, root, journal.OriginalIdentity);
+            if (SafeDirectory.Identity(root) != journal.OriginalIdentity) throw new DirectoryUntrustedException();
+            journal.Previous = journal.OriginalIdentity is null ? null : InstallData.ReadPrevious(root, previous.Image, journal.OriginalIdentity);
+            journal.Installation = journal.OriginalIdentity is null ? null : InstallData.ReadInstallation(previous.Image, root, journal.OriginalIdentity);
             CheckDirectApproval(journal.Previous?.Config);
             handover?.CheckApproval(journal.Previous?.Config, previous.Registered);
             InstallData.Prepare(journal.Stage, identity => { journal.StageIdentity = identity; journal.Save(); });
-            journal.Aside = journal.PlannedAside;
-            journal.Save();
-            var aside = InstallData.Swap(journal.Stage, journal.Aside!, progress);
-            if (SafeDirectory.Identity(root) != journal.StageIdentity) throw new DirectoryUntrustedException();
-            journal.Parked = aside is not null;
-            journal.Save();
-            var carried = aside is not null && journal.OriginalIdentity is not null
-                ? InstallData.ReadPrevious(aside, previous.Image, journal.OriginalIdentity) : null;
-            if (System.Text.Json.JsonSerializer.Serialize(carried) != System.Text.Json.JsonSerializer.Serialize(journal.Previous))
-                throw new DirectoryUntrustedException();
-            var installation = aside is not null && journal.OriginalIdentity is not null
-                ? InstallData.ReadInstallation(previous.Image, aside, journal.OriginalIdentity) : null;
-            if (installation != journal.Installation) throw new DirectoryUntrustedException();
+            var installation = journal.Installation;
             var sasKnown = installation?.SasKnown ?? (!previous.Registered && (journal.RawSas is null || journal.Sas.HasValue));
-            InstallData.WriteRecords(root, carried, installation is null ? journal.Sas : installation.Original, sasKnown, false);
+            InstallData.WriteRecords(journal.Stage, journal.Previous, installation is null ? journal.Sas : installation.Original, sasKnown, false);
+            if (previous.Registered && journal.OriginalIdentity is { } original)
+                InstallData.CopyLogs(root, original, journal.Stage);
             ct.ThrowIfCancellationRequested();
             var exe = ServicePaths.ProgramExe;
             if (File.Exists(exe))
@@ -205,6 +211,21 @@ internal static partial class Installer
             SafeDirectory.Replace(journal.Copy, exe);
             RemoveDownloadMark(exe);
             VerifyVersion(exe);
+            if (previous.Registered)
+            {
+                // 换目录前，SCM 先指向认识恢复记录的版本。原生库也不能从正在换名的目录加载。
+                journal.ChangingService = true;
+                journal.Save();
+                SetInstallRuntime();
+                ServiceControl.SetStartType(Name, previous.Start, InstalledService.Command);
+            }
+            journal.Aside = journal.PlannedAside;
+            journal.Save();
+            var aside = InstallData.Swap(journal.Stage, journal.Aside!, progress);
+            if (SafeDirectory.Identity(root) != journal.StageIdentity ||
+                (aside is null ? journal.OriginalIdentity is not null : SafeDirectory.Identity(aside) != journal.OriginalIdentity))
+                throw new DirectoryUntrustedException();
+            journal.Parked = aside is not null;
             journal.MachineSettings = true;
             journal.Save();
             progress("登记应用，设置远程 Ctrl+Alt+Del……");
@@ -216,14 +237,14 @@ internal static partial class Installer
             if (!previous.Registered)
                 ServiceControl.Create(Name, "PrivateChat 远程协助", InstalledService.Command, autoStart: false, "家人远程协助这台电脑（PrivateChat）。");
             ServiceControl.Secure(Name);
-            SetRuntimeEnvironment();
-            ServiceControl.Configure(Name, InstalledService.Command);
+            SetInstallRuntime();
+            ServiceControl.Configure(Name, InstalledService.Command, previous.Recovery ?? ServiceControl.DefaultRecovery);
+            journal.PublishedForStart = true;
+            journal.Save();
             progress("启动系统服务……");
             if (handover is not null)
             {
-                journal.ImportWindow = true;
-                journal.Save();
-                await handover.StartAsync(ct);
+                await handover.StartAsync(previous.Recovery ?? ServiceControl.DefaultRecovery, ct);
             }
             else
             {
@@ -239,7 +260,6 @@ internal static partial class Installer
                 await using var channel = peer.Channel;
                 await peer.CallAsync("status", [], TimeSpan.FromSeconds(10), ct);
                 InstallTransaction.Finish(journal.Id, InstallerExit.Ok);
-                try { Autostart.Enabled = false; } catch (Exception) { }
             }
         }
         catch (Exception ex)
@@ -265,8 +285,9 @@ internal static partial class Installer
         if (journal.Previous is null && (previous.Registered || journal.Parked)) progress("旧设置的来源无法确认，请在网页上重新添加这台电脑。");
         progress("装好了。");
 
-        static void SetRuntimeEnvironment() => ServiceControl.SetEnvironment(Name,
-            new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = ServicePaths.RuntimeDir });
+        static void SetInstallRuntime() => ServiceControl.SetEnvironment(Name,
+            new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] =
+                Path.Combine(Environment.SystemDirectory, @"config\systemprofile\AppData\Local\.net") });
 
         void CheckDirectApproval(AgentConfig? previousConfig)
         {
@@ -498,6 +519,7 @@ internal static partial class Installer
                 catch (DirectoryUntrustedException ex) { endpoint.Text = ex.Message; _install.Enabled = false; }
                 catch (Exception) { endpoint.Text = "无法核对配置串或现有配对。"; _install.Enabled = false; }
             }
+            if (InstallTransaction.Read()?.RestoreBlocked == true) _log.AppendText(BlockedMessage + "\r\n");
             _setup.TextChanged += (_, _) => Preview();
             _setup.Text = setup ?? "";
             column.Controls.Add(_setup);
@@ -560,7 +582,7 @@ internal static partial class Installer
             var input = new TextBox { Width = 520 };
             var status = new Label { AutoSize = true, MaximumSize = new Size(520, 0) };
             var ok = new Button { Text = "确定", AutoSize = true };
-            column.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(520, 0), Text = "在 PrivateChat 网页上打开「设备」→「添加电脑」，复制配置串粘贴到下面。之后托盘会弹出设备码。" });
+            column.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(520, 0), Text = "在 PrivateChat 网页上打开「设备」→「添加电脑」，复制配置串粘贴到下面。如果托盘显示设备码，请到网页上输入。" });
             column.Controls.Add(input);
             column.Controls.Add(ok);
             column.Controls.Add(status);
@@ -581,7 +603,7 @@ internal static partial class Installer
                     var reply = await peer.CallAsync("setup", new JsonObject { ["text"] = text }, TimeSpan.FromSeconds(30), CancellationToken.None);
                     if (reply["saved"]?.GetValue<bool>() != true) throw new IOException("服务收到了设置，但还没确认保存。");
                     ExitCode = InstallerExit.Ok;
-                    status.Text = "好了，托盘里会弹出设备码。这个窗口可以关了。";
+                    status.Text = "好了。如果托盘显示设备码，请到网页上输入。这个窗口可以关了。";
                 }
                 catch (Exception ex)
                 {
