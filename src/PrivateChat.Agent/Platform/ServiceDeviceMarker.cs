@@ -11,16 +11,20 @@ internal static class ServiceDeviceMarker
     {
         if (!developmentService) return Publish;
 #if DEBUG
-        if (SessionWorker.TestSeamsAllowed() && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE") is { Length: > 0 } dir)
+        if (TestDirectory is { } dir)
             return id => PublishTestFile(Path.Combine(dir, "device-id"), id);
 #endif
         return null;
     }
 
-    public static Guid? Read()
+    public static Guid? Read(string? developmentDirectory = null)
     {
         try
         {
+#if DEBUG
+            if (developmentDirectory is { } dir && SessionWorker.TestSeamsAllowed())
+                return Guid.TryParse(File.ReadAllText(Path.Combine(dir, "device-id")), out var testId) ? testId : null;
+#endif
             using var key = Registry.LocalMachine.OpenSubKey(Key);
             return Guid.TryParse(key?.GetValue("DeviceId") as string, out var value) ? value : null;
         }
@@ -28,6 +32,9 @@ internal static class ServiceDeviceMarker
     }
 
 #if DEBUG
+    internal static string? TestDirectory => SessionWorker.TestSeamsAllowed()
+        && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE") is { Length: > 0 } dir ? dir : null;
+
     private static void PublishTestFile(string file, Guid? id)
     {
         if (id is null)
@@ -41,7 +48,7 @@ internal static class ServiceDeviceMarker
     }
 #endif
 
-    private static void Publish(Guid? id)
+    internal static void Publish(Guid? id)
     {
         if (id is null)
         {
@@ -53,15 +60,11 @@ internal static class ServiceDeviceMarker
         key.SetValue("DeviceId", id.Value.ToString("D"), RegistryValueKind.String);
     }
 
-    public static void Remove()
+    internal static void ClearRegistration()
     {
-        try
-        {
-            Registry.LocalMachine.DeleteSubKeyTree(Key, throwOnMissingSubKey: false);
-            using var parent = Registry.LocalMachine.OpenSubKey(Parent);
-            if (parent is { SubKeyCount: 0, ValueCount: 0 })
-                Registry.LocalMachine.DeleteSubKey(Parent, throwOnMissingSubKey: false);
-        }
-        catch (Exception ex) { AgentLog.Warn($"没能清除服务的设备编号：{ex.Message}"); }
+        Registry.LocalMachine.DeleteSubKeyTree(Key, throwOnMissingSubKey: false);
+        using var parent = Registry.LocalMachine.OpenSubKey(Parent);
+        if (parent is { SubKeyCount: 0, ValueCount: 0 })
+            Registry.LocalMachine.DeleteSubKey(Parent, throwOnMissingSubKey: false);
     }
 }

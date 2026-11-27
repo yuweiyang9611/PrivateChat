@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Win32;
 using PrivateChat.Agent.Platform;
 
@@ -18,7 +20,7 @@ namespace PrivateChat.Agent.Service;
 /// - ProgramData 下的目录可能是普通用户先建好的（他是所有者，能改权限）或者是个目录联接：这种的挪开、重建，所有者设成管理员组；
 /// - 原来的 SoftwareSASGeneration 记在 install.json 里，卸载时还原（原来没设就删掉）。
 /// </summary>
-internal static class Installer
+internal static partial class Installer
 {
     private const string Title = "PrivateChat 远程协助";
     private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PrivateChatAgent";
@@ -44,7 +46,26 @@ internal static class Installer
     private static int Run(string[] args, FileStream? source)
     {
         var command = args[0];
-        if (!ServiceControl.IsElevatedAdministrator())
+        var elevated = ServiceControl.IsElevatedAdministrator();
+        if (args is ["--install", "--handover", ..])
+        {
+            if (!elevated) return InstallerExit.NotElevated;
+            if (args is not [_, _, var pipe, var pid] || HandoverEndpoint.Parse(pipe, pid) is not { } endpoint) return InstallerExit.Usage;
+            ApplicationConfiguration.Initialize();
+            using var form = new HandoverForm(source!, endpoint);
+            Application.Run(form);
+            return form.ExitCode;
+        }
+        if (command == "--install" && args.Length > 1)
+        {
+            string? devDirectory = null;
+#if DEBUG
+            if (args is [_, _, "--switch-dev", var dir] && SessionWorker.TestSeamsAllowed()) devDirectory = Path.GetFullPath(dir);
+#endif
+            if ((args.Length != 2 && devDirectory is null) || args[1].StartsWith("--", StringComparison.Ordinal)) return InstallerExit.Usage;
+            if (!elevated || devDirectory is not null) return SwitchFromCli(args[1], devDirectory);
+        }
+        if (!elevated)
         {
             try
             {
@@ -87,7 +108,7 @@ internal static class Installer
                 {
                     AgentLog.Error("卸载出错", ex);
                     MessageBox.Show($"卸载没有完成：{ex.Message}", Title);
-                    return InstallerExit.Failed;
+                    return ex is HandoverException error ? error.Code : InstallerExit.Failed;
                 }
             case "--configure":
                 using (var form = new ConfigureForm())
@@ -101,175 +122,132 @@ internal static class Installer
     }
 
     /// <summary>安装的全过程（在后台线程上跑），每一步 progress 一句。setup：配置串（null = 服务已经设置过的话不改）。</summary>
-    private static async Task InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct)
+    private static async Task InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct, InstallerHandover? handover = null)
     {
         if (setup is not null && !AgentConfig.TryParseSetup(setup, out _, out _, out _))
             throw new InvalidOperationException("配置串或服务器地址不对，请从网页「添加电脑」里复制");
 
-        var dir = ServicePaths.ProgramDir;
-        var exe = ServicePaths.ProgramExe;
-        var parent = Path.GetDirectoryName(dir)!;
         using var installLock = LockInstaller();
-        var old = new InstalledService();
-        var unsafeProgram = UnsafeProgramFolder(parent, dir);
-        bool newParent = false, newProgramDir = false;
+        RecoverPrevious(progress);
+        var previous = InstalledService.Capture();
+        var journal = Capture(previous, handover?.Id ?? Guid.NewGuid(), handover is not null, uninstall: false);
+        var pairing = journal.Previous?.Config ?? InstallData.ReadConfig(previous.Image);
+        handover?.CheckApproval(pairing, previous.Registered);
+        if (handover?.AlreadySaved(pairing) == true) { progress("这台电脑已经保存了这个配对。"); return; }
+        source.Position = 0;
+        VerifyVersion(source);
+        ct.ThrowIfCancellationRequested();
+        journal.Begin();
         try
         {
-            if (unsafeProgram is not null)
+            if (journal.UnsafeProgram is not null && string.Equals(previous.Image, InstalledService.Command, StringComparison.OrdinalIgnoreCase))
+                BackupUnsafeImage(journal);
+            if (journal.UnsafeProgram is null) await StageProgram();
+            previous.Stop(() => { journal.StopAttempted = true; journal.Save(); });
+            if (journal.UnsafeProgram is { } unsafeDir)
             {
-                // 老安装在特殊所有者策略下可能把程序目录留给了个人账户。核对手里的程序后停服，
-                // 把整个不可信对象改名；不在里面写日志、暂存、备份或删除文件。
-                source.Position = 0;
-                VerifyVersion(source);
-                old.Stop();
-                var parked = SafeDirectory.Park(unsafeProgram, parent);
-                progress($"旧程序目录的权限不安全，已移到 {parked}。");
+                SafeDirectory.Park(unsafeDir, destination: journal.ProgramAside);
+                progress($"旧程序目录的权限不安全，已保留在 {journal.ProgramAside}。");
+                await StageProgram();
             }
-            newParent = EnsureProgramFolder(parent);
-            newProgramDir = EnsureProgramFolder(dir);
-            var log = Path.Combine(dir, "install.log");
-            bool newLog = !File.Exists(log);
-            InitLog(dir);
-            try { await InstallLocked(); }
-            catch
+            // 服务已经停止，最后一次从原名读取。登记旁置路径之后，恢复只使用持久记录里的旧数据。
+            journal.Previous = InstallData.ReadPrevious(InstallData.Root, previous.Image);
+            handover?.CheckApproval(journal.Previous?.Config, previous.Registered);
+            journal.OriginalIdentity = SafeDirectory.Identity(InstallData.Root);
+            journal.Save();
+            InstallData.Prepare(journal.Stage, identity => { journal.StageIdentity = identity; journal.Save(); });
+            journal.Aside = journal.PlannedAside;
+            journal.Save();
+            var aside = SafeDirectory.Park(InstallData.Root, destination: journal.Aside);
+            journal.Parked = aside is not null;
+            journal.Save();
+            var carried = aside is not null && journal.OriginalIdentity is not null
+                ? InstallData.ReadPrevious(aside, previous.Image, journal.OriginalIdentity) : null;
+            // 旁置目录和停服后核对的快照必须相符；退回仍用快照，不从正式名字重新读取。
+            if (System.Text.Json.JsonSerializer.Serialize(carried) != System.Text.Json.JsonSerializer.Serialize(journal.Previous))
+                throw new DirectoryUntrustedException();
+            var sasKnown = carried?.Installation.SasKnown ?? (!previous.Registered && (journal.RawSas is null || journal.Sas.HasValue));
+            var original = carried is { } saved ? saved.Installation.Original : journal.Sas;
+            InstallData.WriteRecords(journal.Stage, carried, original, sasKnown, false);
+            InstallData.Publish(journal.Stage, progress);
+            ct.ThrowIfCancellationRequested();
+            journal.ChangingImage = true;
+            journal.Save();
+            var exe = ServicePaths.ProgramExe;
+            if (File.Exists(exe)) File.Move(exe, journal.Backup);
+            File.Move(journal.Copy, exe);
+            RemoveDownloadMark(exe);
+            VerifyVersion(exe);
+            journal.MachineSettings = true;
+            journal.Save();
+            progress("登记应用，设置远程 Ctrl+Alt+Del……");
+            SasPolicy.Write(SasPolicy.Allowing(journal.Sas));
+            RegisterApp();
+            ct.ThrowIfCancellationRequested();
+            journal.ChangingService = true;
+            journal.Save();
+            if (!previous.Registered)
+                ServiceControl.Create(Name, "PrivateChat 远程协助", InstalledService.Command, autoStart: true, "家人远程协助这台电脑（PrivateChat）。");
+            ServiceControl.Secure(Name);
+            ServiceControl.Configure(Name, InstalledService.Command);
+            ServiceControl.SetEnvironment(Name, new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = ServicePaths.RuntimeDir });
+            progress("启动系统服务……");
+            if (handover is not null) await handover.StartAsync(ct);
+            else
             {
-                if (newLog && newProgramDir) TryCleanup(() => File.Delete(log));
-                throw;
-            }
-        }
-        finally
-        {
-            if (newProgramDir) TryCleanup(() => RemoveIfEmpty(dir));
-            if (newParent) TryCleanup(() => RemoveIfEmpty(parent));
-        }
-
-        async Task InstallLocked()
-        {
-            using var apps = Registry.LocalMachine.OpenSubKey(UninstallKey);
-            var previousApps = apps?.GetValueNames().ToDictionary(name => name,
-                name => (Value: apps.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames)!, Kind: apps.GetValueKind(name)));
-            var data = new InstallData();
-            var staged = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp");
-            string? backup = null;
-            bool installedExe = false, createdService = false, enabledService = false, wroteSas = false, wroteApps = false;
-            bool swapping = false;
-            int? currentSas = SasPolicy.Read();
-            try
-            {
-                progress("核对安装程序……");
-                using (var copy = SafeDirectory.CreateFile(staged, SafeDirectory.ProgramFileSecurity))
-                {
-                    source.Position = 0;
-                    source.CopyTo(copy);
-                }
-                VerifyVersion(staged);
-                data.Prepare();
-                progress("停下服务，准备新的数据目录……");
-                if (unsafeProgram is null) old.Stop();
-                swapping = true;
-                var carried = data.Swap(old.Image, InstalledService.Command, currentSas);
-                if (File.Exists(exe))
-                {
-                    var candidate = $"{exe}.{Guid.NewGuid():N}.old";
-                    File.Move(exe, candidate);
-                    backup = candidate;
-                }
-                File.Move(staged, exe);
-                installedExe = true;
-                RemoveDownloadMark(exe);
-                VerifyVersion(exe);
-                if (SafeDirectory.ProgramDirectory(parent) != true || SafeDirectory.ProgramDirectory(dir) != true)
-                    throw new IOException("Program Files 里的程序目录没有通过核对。");
-
-                progress("打开远程 Ctrl+Alt+Del 的系统策略……");
-                SasPolicy.Write(SasPolicy.Allowing(data.OriginalSas));
-                wroteSas = true;
-                progress("安装服务……");
-                if (!old.Registered)
-                {
-                    ServiceControl.Create(Name, "PrivateChat 远程协助", InstalledService.Command, autoStart: true,
-                        "家人远程协助这台电脑（PrivateChat）。锁屏、管理员确认（UAC）时也能远程。");
-                    createdService = true;
-                }
-                enabledService = true;
-                ServiceControl.Configure(Name, InstalledService.Command);
-                ServiceControl.SetEnvironment(Name, new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = ServicePaths.RuntimeDir });
                 ServiceControl.Start(Name);
                 var wait = Stopwatch.StartNew();
-                while (ServiceControl.ProcessId(Name) is null && wait.Elapsed < TimeSpan.FromSeconds(30))
+                while (ServiceControl.ProcessId(Name) is null)
                 {
-                    if (ServiceControl.State(Name) is null or ServiceControl.Stopped) throw new IOException("服务没有启动成功");
+                    if (ServiceControl.State(Name) is null or ServiceControl.Stopped || wait.Elapsed >= TimeSpan.FromSeconds(30))
+                        throw new HandoverException(InstallerExit.ServiceStartFailed);
                     await Task.Delay(100, ct);
                 }
-                {
-                    var peer = await AdminPipe.ConnectAsync(TimeSpan.FromSeconds(30), ct);
-                    await using var channel = peer.Channel;
-                    if (setup is null) await peer.CallAsync("status", [], TimeSpan.FromSeconds(10), ct);
-                    else
-                    {
-                        progress("把配置串交给服务……");
-                        await peer.CallAsync("setup", new JsonObject { ["text"] = setup }, TimeSpan.FromSeconds(10), ct);
-                    }
-                }
-                progress("登记到「设置 → 应用」……");
-                wroteApps = true;
-                RegisterApp();
+                var peer = await AdminPipe.ConnectAsync(TimeSpan.FromSeconds(30), ct);
+                await using var channel = peer.Channel;
+                if (setup is null) await peer.CallAsync("status", [], TimeSpan.FromSeconds(10), ct);
+                else await peer.CallAsync("setup", new JsonObject { ["text"] = setup }, TimeSpan.FromSeconds(10), ct);
+                InstallTransaction.Finish(journal.Id, InstallerExit.Ok);
                 try { Autostart.Enabled = false; } catch (Exception) { }
-                progress("装好了。");
-                if (!carried && (old.Registered || data.Aside is not null))
-                    progress("旧设置的来源无法确认，请在网页上重新添加这台电脑。");
-                if (backup is not null) TryCleanup(() => DeleteOrDefer(backup));
-            }
-            catch
-            {
-                bool quiet = !enabledService || TryCleanup(() => new InstalledService().Stop());
-                if (quiet)
-                {
-                    if (createdService) TryCleanup(() => ServiceControl.Delete(Name));
-                    if (wroteSas) TryCleanup(() => SasPolicy.Write(currentSas));
-                    if (wroteApps || (enabledService && previousApps is not null)) TryCleanup(() =>
-                    {
-                        if (previousApps is null) Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false);
-                        else
-                        {
-                            using var key = Registry.LocalMachine.CreateSubKey(UninstallKey);
-                            foreach (var name in key.GetValueNames().Except(previousApps.Keys)) key.DeleteValue(name, false);
-                            foreach (var (name, value) in previousApps) key.SetValue(name, value.Value, value.Kind);
-                        }
-                    });
-                    if (createdService) ServiceDeviceMarker.Remove();
-                    bool restored = !installedExe || TryCleanup(() =>
-                    {
-                        var removed = $"{exe}.{Guid.NewGuid():N}.old";
-                        File.Move(exe, removed);
-                        TryCleanup(() => DeleteOrDefer(removed));
-                    });
-                    if (backup is not null) restored = TryCleanup(() => File.Move(backup, exe));
-                    if (!old.Registered) TryCleanup(() => data.Cleanup(removePublished: true));
-                    else if (restored && data.CanStart) restored = TryCleanup(data.RestoreRecords);
-                    // 绝不在名字被抢的目录上启动旧程序。换好新树后，旧版也能用里面重写的配置。
-                    if (restored && unsafeProgram is null && (!swapping || data.CanStart))
-                        TryCleanup(() => old.Resume(mayStart: data.CanStart, restoreConfiguration: enabledService));
-                    else if (old.Disabled) progress("数据目录或旧程序还没准备好，服务已停用，请重新运行安装程序。");
-                }
-                throw;
-            }
-            finally
-            {
-                TryCleanup(() => DeleteOrDefer(staged));
-                TryCleanup(() => data.Cleanup(removePublished: false));
             }
         }
-        bool TryCleanup(Action action)
+        catch (Exception ex)
         {
-            try { action(); return true; }
-            catch (Exception ex)
+            var failure = ex switch
             {
-                AgentLog.Warn($"安装收尾没有完成：{ex.Message}");
-                try { progress($"安装收尾没有完成：{ex.Message}"); }
-                catch (InvalidOperationException) { }
-                return false;
+                HandoverException error => error.Code,
+                ReleaseSignatureException => InstallerExit.Signature,
+                DirectoryUntrustedException => InstallerExit.DirectoryUntrusted,
+                TimeoutException or OperationCanceledException or EndOfStreamException when handover is not null => InstallerExit.HandoverFailed,
+                _ => InstallerExit.Failed,
+            };
+            // 与服务的最后一次写入串行。超时只是没等到回执，不能撤销已经提交的事务。
+            var code = AbortUnlessCommitted(journal, failure, ex is HandoverException { Refused: true });
+            if (code != InstallerExit.Ok)
+            {
+                Rollback(journal, progress);
+                throw;
             }
+            handover?.Recovered();
+        }
+        FinishCommitted(journal, progress);
+        if (journal.Previous is null && (previous.Registered || journal.Parked)) progress("旧设置的来源无法确认，请在网页上重新添加这台电脑。");
+        progress("装好了。");
+
+        async Task StageProgram()
+        {
+            var dir = ServicePaths.ProgramDir;
+            EnsureProgramFolder(Path.GetDirectoryName(dir)!);
+            EnsureProgramFolder(dir);
+            InitLog(dir);
+            progress("核对安装程序……");
+            using (var copy = SafeDirectory.CreateFile(journal.Copy, SafeDirectory.ProgramFileSecurity))
+            {
+                source.Position = 0;
+                await source.CopyToAsync(copy, ct);
+                copy.Flush(true);
+            }
+            VerifyVersion(journal.Copy);
         }
     }
 
@@ -291,11 +269,21 @@ internal static class Installer
 
     private static EventWaitHandle LockInstaller()
     {
-        // 只用内核对象的存在表示正在安装，不等待、不发信号。预先占名只会让操作停下来。
-        var guard = new EventWaitHandle(false, EventResetMode.ManualReset, @"Global\PrivateChat.Agent.Installer", out var created);
-        if (created) return guard;
-        guard.Dispose();
-        throw new IOException("另一个安装或卸载程序正在运行，请稍后再试。");
+        var acl = new EventWaitHandleSecurity();
+        acl.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        try
+        {
+            var guard = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, @"Global\PrivateChat.Agent.Installer", out var created, acl);
+            if (created) return guard;
+            using (guard)
+            {
+                if (guard.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != SafeDirectoryRules.Admins)
+                    throw new InstallBusyException(true);
+            }
+            throw new InstallBusyException(false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        { throw new InstallBusyException(true); }
     }
 
     private static string? UnsafeProgramFolder(string parent, string dir) => SafeDirectory.ProgramDirectory(parent) switch
@@ -371,57 +359,33 @@ internal static class Installer
 
     private static string Uninstall()
     {
-        var errors = new List<string>();
-        var parent = Path.GetDirectoryName(ServicePaths.ProgramDir)!;
-        bool leftovers = false;
-        string? aside = null, programAside = null;
         using var installLock = LockInstaller();
+        var messages = new List<string>();
+        if (RecoverPrevious(messages.Add)) return string.Join(Environment.NewLine, messages.Append("已卸载。"));
+        var journal = Capture(InstalledService.Capture(), Guid.NewGuid(), false, uninstall: true);
+        journal.Begin();
+        bool deletionAccepted = false;
+        try
         {
-            var old = new InstalledService();
-            var unsafeProgram = UnsafeProgramFolder(parent, ServicePaths.ProgramDir);
-            if (unsafeProgram is null && Directory.Exists(ServicePaths.ProgramDir))
-                InitLog(ServicePaths.ProgramDir);
-            try
+            journal.Service.Stop(() => { journal.StopAttempted = true; journal.Save(); });
+            journal.Deleting = true;
+            journal.Save();
+            if (journal.Service.Registered) ServiceControl.Delete(Name, () => deletionAccepted = true);
+        }
+        catch
+        {
+            if (!deletionAccepted)
             {
-                old.Stop();
-                if (old.Registered) ServiceControl.Delete(Name);
-            }
-            catch
-            {
-                try { old.Resume(mayStart: false); }
-                catch (Exception ex) { AgentLog.Warn($"恢复服务失败：{ex.Message}"); }
+                journal.Deleting = false;
+                journal.Save();
+                AbortUnlessCommitted(journal, InstallerExit.Failed);
+                Rollback(journal, messages.Add);
                 throw;
             }
-            try
-            {
-                aside = InstallData.Uninstall(string.Equals(old.Image, InstalledService.Command, StringComparison.OrdinalIgnoreCase), value =>
-                {
-                    try { SasPolicy.Write(value); }
-                    catch (Exception ex) { errors.Add($"还原 Ctrl+Alt+Del 的系统策略失败：{ex.Message}"); }
-                });
-            }
-            catch (Exception ex) { errors.Add($"整理旧目录失败：{ex.Message}"); }
-            ServiceDeviceMarker.Remove();
-            Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false);
-            if (unsafeProgram is not null) programAside = SafeDirectory.Park(unsafeProgram, parent);
-            else if (Directory.Exists(ServicePaths.ProgramDir))
-            {
-                foreach (var file in Directory.EnumerateFiles(ServicePaths.ProgramDir).Where(IsProgramFile))
-                {
-                    try { leftovers |= DeleteOrDefer(file); }
-                    catch (Exception ex) { errors.Add($"删除程序文件失败：{ex.Message}"); }
-                }
-                try { RemoveIfEmpty(ServicePaths.ProgramDir); }
-                catch (IOException ex) { errors.Add(ex.Message); }
-                if (leftovers) Native.MoveFileExW(ServicePaths.ProgramDir, null, Native.MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+            throw new HandoverException(InstallerExit.RollbackIncomplete);
         }
-        RemoveIfEmpty(parent);
-        if (leftovers) Native.MoveFileExW(parent, null, Native.MOVEFILE_DELAY_UNTIL_REBOOT);
-        if (errors.Count > 0) throw new IOException(string.Join("；", errors) + (aside is null ? "" : $"。旧目录保留在 {aside}"));
-        return "已卸载。" + (aside is null ? "" : $"有些旧文件无法确认来源，已保留在 {aside}。")
-            + (programAside is null ? "" : $"旧程序目录的权限不安全，已保留在 {programAside}。")
-            + (leftovers ? "还有几个程序文件正被占用，重启后会自动删掉。" : "");
+        FinishUninstall(journal, messages.Add);
+        return string.Join(Environment.NewLine, messages.Append("已卸载。"));
     }
 
     private static bool IsProgramFile(string path)
@@ -510,6 +474,7 @@ internal static class Installer
                     AgentLog.Error("安装出错", ex);
                     ExitCode = ex switch
                     {
+                        HandoverException error => error.Code,
                         ReleaseSignatureException => InstallerExit.Signature,
                         DirectoryUntrustedException => InstallerExit.DirectoryUntrusted,
                         _ => InstallerExit.Failed,

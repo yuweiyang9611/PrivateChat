@@ -1,0 +1,210 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PrivateChat.Agent;
+using PrivateChat.Agent.Service;
+
+namespace PrivateChat.Api.Tests;
+
+public sealed class AgentHandoverTests
+{
+    private static readonly Guid Device = Guid.NewGuid();
+    private const string Sid = "S-1-5-21-1-2-3-1001";
+    private static HandoverPayload Setup => new(1, "setup", "https://example.invalid/path/", "client", "secret", null, null, Sid);
+    private static string Token(string fields) => Convert.ToBase64String(Encoding.ASCII.GetBytes(fields)).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".signature";
+    private static HandoverPayload Adopt => Setup with { Kind = "adopt", DeviceId = Device, DeviceToken = Token($"{Device:N}.{Guid.NewGuid():N}.123") };
+
+    [Theory]
+    [InlineData("v", "0")]
+    [InlineData("v", "2")]
+    [InlineData("v", "null")]
+    [InlineData("kind", "\"move\"")]
+    [InlineData("kind", "\"adopt\"")]
+    [InlineData("serverUrl", "\"file:///tmp\"")]
+    [InlineData("serverUrl", "\"/relative\"")]
+    [InlineData("serverUrl", "null")]
+    [InlineData("serverUrl", "\"https://u:p@example.invalid/\"")]
+    [InlineData("serverUrl", "\"https://example.invalid/?secret=x\"")]
+    [InlineData("serverUrl", "\"https://example.invalid/#x\"")]
+    [InlineData("serverUrl", "\"https://example.invalid/\\n\"")]
+    [InlineData("accessClientId", "\"client\\r\\nfoo\"")]
+    [InlineData("accessClientSecret", "\"secret\\u0000\"")]
+    [InlineData("accessClientId", "null")]
+    [InlineData("accessClientSecret", "null")]
+    [InlineData("ownerSid", "\"S-1-5-18\"")]
+    [InlineData("ownerSid", "\"S-1-5-21-1-2-3-123\\u0000\"")]
+    [InlineData("ownerSid", "\"S-1-5-21-1-2-3-x\"")]
+    [InlineData("ownerSid", "\"S-1-5-21-1-2-3-999999999999\"")]
+    [InlineData("deviceToken", "\"secret\"")]
+    [InlineData("deviceId", "\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"")]
+    public void Invalid_payload_is_a_handover_failure(string field, string value)
+    {
+        var json = JsonSerializer.SerializeToNode(Setup, JsonSerializerOptions.Web)!;
+        json[field] = JsonNode.Parse(value);
+        Assert.Equal(InstallerExit.HandoverFailed, Assert.Throws<HandoverException>(() => HandoverPayload.Parse(json)).Code);
+    }
+
+    [Fact]
+    public void Round_trip_limits_and_redaction()
+    {
+        foreach (var p in new[] { Setup, Adopt })
+        {
+            var valid = p with { AccessClientSecret = new string('é', 512), OwnerSid = null };
+            Assert.Equal(valid with { ServerUrl = "https://example.invalid/path" },
+                HandoverPayload.Parse(JsonSerializer.SerializeToNode(valid, JsonSerializerOptions.Web)));
+            Assert.Throws<HandoverException>(() => (valid with { AccessClientSecret = valid.AccessClientSecret + "a" }).Validate());
+            Assert.DoesNotContain(p.AccessClientSecret, p.ToString());
+            if (p.DeviceToken is { } token) Assert.DoesNotContain(token, p.ToString());
+        }
+        var boundary = Adopt;
+        var token4k = boundary.DeviceToken!.PadRight(4096, 'A');
+        (boundary with { DeviceToken = token4k }).Validate();
+        Assert.Throws<HandoverException>(() => (boundary with { DeviceToken = token4k + "A" }).Validate());
+        Assert.Throws<HandoverException>(() => (boundary with { DeviceId = Guid.NewGuid() }).Validate());
+        Assert.Throws<HandoverException>(() => (boundary with { DeviceId = null }).Validate());
+    }
+
+    [Theory]
+    [InlineData("not-a-token")]
+    [InlineData("A.sig")]
+    [InlineData("$$$.sig")]
+    [InlineData("eA.")]
+    [InlineData("extra.dot.sig")]
+    [InlineData(null)]
+    public void Invalid_token_envelope(string? token) =>
+        Assert.Throws<HandoverException>(() => (Adopt with { DeviceToken = token }).Validate());
+
+    [Theory]
+    [InlineData("x", "1")]
+    [InlineData("00000000000000000000000000000001", "x")]
+    [InlineData("00000000000000000000000000000001", "1.extra")]
+    public void Invalid_token_fields(string user, string unix) =>
+        Assert.Throws<HandoverException>(() => (Adopt with { DeviceToken = Token($"{Device:N}.{user}.{unix}") }).Validate());
+
+    [Theory]
+    [InlineData(null, null, 0, 0)]
+    [InlineData(null, 0, 254, 0)]
+    [InlineData(0, 5, 0, 5)]
+    [InlineData(5, 0, 0, 5)]
+    [InlineData(null, null, 4, 4)]
+    [InlineData(null, null, 254, 5)]
+    [InlineData(null, null, null, 5)]
+    [InlineData(null, 5, 10, 10)]
+    [InlineData(10, 5, 10, 10)]
+    public void Only_this_attempt_decides(int? receipt, int? outcome, int? exit, int expected) =>
+        Assert.Equal(expected, SwitchRules.FinalCode(receipt, outcome, exit));
+
+    [Theory]
+    [InlineData(false, false, null, false)]
+    [InlineData(false, true, 0, false)]
+    [InlineData(true, false, null, true)]
+    [InlineData(true, true, null, false)]
+    [InlineData(true, true, 5, false)]
+    [InlineData(true, true, 10, false)]
+    [InlineData(true, true, 0, true)]
+    public void Tray_waits_for_commit(bool registered, bool hasTransaction, int? outcome, bool retire) =>
+        Assert.Equal(retire, SwitchRules.Retire(registered, hasTransaction, outcome));
+
+    [Theory]
+    [InlineData("HTTPS://User:Secret@Example.Invalid/private?token=x", "https://example.invalid:443")]
+    [InlineData("http://[::1]:8000/a", "http://[::1]:8000")]
+    [InlineData("relative", "")]
+    public void Display_contains_only_the_origin(string url, string expected) => Assert.Equal(expected, AgentConfig.DisplayServer(url));
+
+    [Fact]
+    public void Approval_uses_effective_server_and_detects_new_replacement()
+    {
+        var paired = new AgentConfig { ServerUrl = "http://old.invalid/path", DeviceId = Device, DeviceTokenProtected = "old" };
+        var same = HandoverApproval.Describe(paired, Adopt, true);
+        Assert.Equal(new HandoverApproval("http://old.invalid:80", false), same);
+        var fresh = HandoverApproval.Describe(null, Setup, false);
+        var replacement = HandoverApproval.Describe(paired, Setup, true);
+        Assert.Equal(new HandoverApproval("https://example.invalid:443", true), replacement);
+        Assert.False(fresh.Covers(replacement));
+        Assert.True(replacement.Covers(fresh));
+        Assert.False(replacement.Covers(same));
+        Assert.Equal(replacement, HandoverApproval.Describe(null, Setup, true));
+    }
+
+    [Fact]
+    public void Service_owner_survives_setup_on_another_server()
+    {
+        var old = new AgentConfig { ServerUrl = "https://old.invalid", OwnerSid = "S-1-5-21-4-5-6-1002" };
+        Assert.Equal("S-1-5-21-4-5-6-1002", ImportRules.Merge(old, Setup, Protect, true).OwnerSid);
+        Assert.Equal("S-1-12-1-1-2-3-4", (Setup with { OwnerSid = "S-1-12-1-1-2-3-4" }).Validate().OwnerSid);
+    }
+
+    [Fact]
+    public void Header_address_and_serialized_config_have_limits()
+    {
+        (Setup with { AccessClientId = new string('a', 512) }).Validate();
+        Assert.Throws<HandoverException>(() => (Setup with { AccessClientId = new string('a', 513) }).Validate());
+        Assert.Throws<HandoverException>(() => (Setup with { ServerUrl = Setup.ServerUrl + new string('a', 2048) }).Validate());
+        Assert.Throws<HandoverException>(() => ImportRules.Merge(new(), Setup, _ => new string('A', 65536)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Setup_updates_access_and_only_keeps_pairing_on_same_server(bool same)
+    {
+        var existing = new AgentConfig { ServerUrl = same ? Setup.ServerUrl.TrimEnd('/') : "http://other.invalid", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        Assert.Equal(!same, ImportRules.Replaces(existing, Setup.Validate()));
+        var config = ImportRules.Merge(existing, Setup, Protect, replace: !same);
+        Assert.Equal(Setup.ServerUrl.TrimEnd('/'), config.ServerUrl);
+        Assert.Equal(same ? Device : null, config.DeviceId);
+        Assert.Equal(same ? "sealed" : "", config.DeviceTokenProtected);
+        Assert.Equal("protected-secret", config.AccessClientSecretProtected);
+        Assert.Equal("client", config.AccessClientId);
+        Assert.Equal(Sid, config.OwnerSid);
+        Assert.Equal("sealed", existing.DeviceTokenProtected);
+    }
+
+    [Fact]
+    public void Same_device_is_already_saved_even_on_a_different_server()
+    {
+        var existing = new AgentConfig { ServerUrl = "https://old.invalid", DeviceId = Device, DeviceTokenProtected = "old",
+            AccessClientId = "old-client", AccessClientSecretProtected = "old-secret", OwnerSid = "old-owner" };
+        var payload = Adopt;
+        Assert.True(ImportRules.AlreadySaved(existing, payload));
+        Assert.False(ImportRules.Replaces(existing, payload));
+        Assert.Same(existing, ImportRules.Merge(existing, payload, _ => throw new InvalidOperationException(), true));
+    }
+
+    [Fact]
+    public void Fresh_adoption_and_confirmed_replacement_save_the_supplied_pairing()
+    {
+        var payload = Adopt;
+        var existing = new AgentConfig { DeviceId = Guid.NewGuid(), DeviceTokenProtected = "old" };
+        Assert.True(ImportRules.Replaces(existing, payload));
+        Assert.Equal(8, Assert.Throws<HandoverException>(() => ImportRules.Merge(existing, payload, Protect)).Code);
+        foreach (var config in new[] { ImportRules.Merge(new(), payload, Protect), ImportRules.Merge(existing, payload, Protect, true) })
+        {
+            Assert.Equal(Device, config.DeviceId);
+            Assert.Equal("protected-" + payload.DeviceToken, config.DeviceTokenProtected);
+            Assert.Equal(Sid, config.OwnerSid);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, true, "设置已保存")]
+    [InlineData(1, false, "操作没有完成")]
+    [InlineData(2, false, "命令参数不对")]
+    [InlineData(3, false, "发布签名不对，没有安装")]
+    [InlineData(4, false, "已取消")]
+    [InlineData(5, false, "没能把设置交给系统服务")]
+    [InlineData(6, false, "系统服务没能启动")]
+    [InlineData(7, false, "要管理员同意才能继续")]
+    [InlineData(8, false, "系统服务已经添加为另一台设备")]
+    [InlineData(9, false, "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成")]
+    [InlineData(10, false, "上次安装还没有恢复完成，请重新运行安装或卸载程序")]
+    public void Receipt_messages(int code, bool committed, string message)
+    {
+        var result = HandoverResult.FromCode(code);
+        Assert.Equal(code, result.Code);
+        Assert.Equal(committed, result.Committed);
+        Assert.Equal(message, result.Message);
+    }
+
+    private static string Protect(string value) => value.Length == 0 ? "" : "protected-" + value;
+}

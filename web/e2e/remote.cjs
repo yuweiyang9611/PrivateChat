@@ -204,7 +204,14 @@ async function moveOnCanvas(page, fx, fy) {
     // 数据目录里有（已吊销的）设备令牌：测完删掉
     for (const d of [dir, dir + '-real']) try { fs.rmSync(d, { recursive: true, force: true }) } catch { /* 进程还占着 */ }
   }
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(signal, () => { cleanup(); process.exit(1) })
+  const switchStop = new AbortController()
+  let switchRun = null
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(signal, async () => {
+    switchStop.abort()
+    if (switchRun) await switchRun.catch(() => {})
+    cleanup()
+    process.exit(1)
+  })
   // 测完把 api 还原成原来的配置（按 .env），并等它重新起来：npm run e2e 里紧接着的下一套测试一上来就要连它，
   // 没等的话被控端第一次申请设备码正好撞上 api 重启（经 --agent-tls13 的入口时表现成 TLS 连接写不进去），那套测试就在第一步失败
   const restoreApi = async () => {
@@ -1527,8 +1534,13 @@ async function moveOnCanvas(page, fx, fy) {
   await browser.close()
   await restoreApi()
   cleanup()
-  const failed = results.filter((r) => !r.ok)
-  console.log(`\n${results.length - failed.length}/${results.length} passed`)
+  if (SERVICE_DEV) {
+    switchRun = require('./agent-switch.cjs').run(false, BASE, switchStop.signal)
+    results.push(...await switchRun)
+  }
+  const skipped = results.filter(r => r.skipped).length
+  const failed = results.filter(r => !r.skipped && !r.ok)
+  console.log(`\n${results.length - skipped - failed.length}/${results.length - skipped} passed, ${skipped} skipped`)
   process.exit(failed.length ? 1 : 0)
 })().catch(async (e) => {
   console.error(e)

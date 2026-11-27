@@ -16,6 +16,7 @@ internal static class ServiceHost
     public readonly record struct SessionChange(int EventType, uint SessionId);
 
     public const int ErrorNotService = 1063;
+    internal static string[] StartArguments { get; private set; } = [];
 
     /// <summary>
     /// 要停（停止、关机、关机前）时在控制回调里同步调一次、要快（关机时 SCM 只等几秒）：最要紧的收尾放这里（比如还原改过的系统设置），
@@ -69,6 +70,8 @@ internal static class ServiceHost
         var exit = 0;
         try
         {
+            StartArguments = Enumerable.Range(1, Math.Max(0, argc - 1))
+                .Select(i => Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) ?? "").ToArray();
             exit = _body!(Changes.Reader, Stop.Token).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (Stop.IsCancellationRequested) { }

@@ -16,8 +16,15 @@ public sealed class AgentConfig
     public string AccessClientSecretProtected { get; set; } = "";
     public string DeviceTokenProtected { get; set; } = "";
     public Guid? DeviceId { get; set; }
+    public string? OwnerSid { get; set; }
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+
+    internal static string DisplayServer(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) return "";
+        return $"{uri.Scheme}://{(uri.HostNameType == UriHostNameType.IPv6 ? "[" + uri.IdnHost.Trim('[', ']') + "]" : uri.IdnHost)}:{uri.Port}";
+    }
 
     public static string DefaultDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrivateChat", "Agent");
 

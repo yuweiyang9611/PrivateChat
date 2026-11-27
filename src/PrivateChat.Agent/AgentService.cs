@@ -463,7 +463,7 @@ public sealed class AgentService
     /// <summary>用哪一种加密连服务器：第一次用到、或者换了服务器时记一笔。</summary>
     private void LogTransport()
     {
-        var text = $"{_config.ServerUrl}：{AgentTransport.Describe(new Uri(_config.ServerUrl))}";
+        var text = $"{AgentConfig.DisplayServer(_config.ServerUrl)}：{AgentTransport.Describe(new Uri(_config.ServerUrl))}";
         if (text == _transportLogged) return;
         _transportLogged = text;
         AgentLog.Info($"连接方式 {text}");
@@ -484,7 +484,7 @@ public sealed class AgentService
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 var problem = Diagnose("申请设备码失败", ex);
-                _ui.ShowConnectionProblem(problem, _config.ServerUrl);
+                _ui.ShowConnectionProblem(problem, AgentConfig.DisplayServer(_config.ServerUrl));
                 _ui.SetState(AgentState.Registering, $"连不上服务器：{problem.Summary}（10 秒后重试）");
                 await Task.Delay(TimeSpan.FromSeconds(10), ct);
                 continue;
@@ -492,7 +492,7 @@ public sealed class AgentService
             _lastProblem = null;
             _ui.ShowConnectionProblem(null, null);
             AgentLog.Info("已申请设备码，等待在网页上确认");
-            _ui.ShowDeviceCode(code.Code, _config.ServerUrl);
+            _ui.ShowDeviceCode(code.Code, AgentConfig.DisplayServer(_config.ServerUrl));
             _ui.SetState(AgentState.Registering, "等待在网页上输入设备码");
             var deadline = DateTime.UtcNow.AddSeconds(code.ExpiresInSeconds - 5);
             var pollFailing = false;

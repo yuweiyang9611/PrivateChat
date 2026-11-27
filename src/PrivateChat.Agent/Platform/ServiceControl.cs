@@ -43,6 +43,13 @@ internal static class ServiceControl
 
     public static bool Exists(string name) => State(name) is not null;
 
+    // 只有 SCM 明确说没有服务时才能恢复按用户运行；查不到状态时留待重试。
+    internal static bool Registered(string name)
+    {
+        try { using var service = OpenService(name, Native.SERVICE_QUERY_STATUS); return true; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { return false; }
+    }
+
     internal static void SetStartType(string name, uint startType, string? image = null)
     {
         using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
@@ -55,10 +62,15 @@ internal static class ServiceControl
     {
         using var manager = OpenManager(Native.SC_MANAGER_CONNECT);
         var service = Native.OpenServiceW(manager.Handle, name, Native.SERVICE_QUERY_STATUS);
-        if (service == IntPtr.Zero) return null;
+        if (service == IntPtr.Zero)
+        {
+            var error = Failed($"OpenService({name})");
+            if (error.NativeErrorCode == 1060) return null;
+            throw error;
+        }
         try
         {
-            return Native.QueryServiceStatus(service, out var status) ? status.dwCurrentState : null;
+            return Native.QueryServiceStatus(service, out var status) ? status.dwCurrentState : throw Failed($"QueryServiceStatus({name})");
         }
         finally
         {
@@ -75,23 +87,78 @@ internal static class ServiceControl
         if (!Native.ChangeServiceConfigW(service.Handle, Native.SERVICE_NO_CHANGE, Native.SERVICE_AUTO_START, Native.SERVICE_NO_CHANGE, commandLine,
                 null, IntPtr.Zero, null, null, null, null))
             throw Failed($"ChangeServiceConfig({name})");
-        int[] delays = [5_000, 30_000, 120_000];
-        var actions = Marshal.AllocHGlobal(8 * delays.Length);
+        WriteRecovery(name, DefaultRecovery);
+    }
+
+    internal static readonly Recovery DefaultRecovery = new(86400, null, null, [1, 5000, 1, 30000, 1, 120000], true);
+
+    internal sealed record Recovery(int Reset, string? Message, string? Command, int[] Actions, bool OnError);
+
+    internal static Recovery ReadRecovery(string name)
+    {
+        using var service = OpenService(name, 1); // SERVICE_QUERY_CONFIG
+        var buffer = Query(Native.SERVICE_CONFIG_FAILURE_ACTIONS);
         try
         {
-            for (var i = 0; i < delays.Length; i++)
-            {
-                Marshal.WriteInt32(actions, i * 8, Native.SC_ACTION_RESTART);
-                Marshal.WriteInt32(actions, i * 8 + 4, delays[i]);
-            }
-            var failure = new Native.SERVICE_FAILURE_ACTIONSW { dwResetPeriod = 24 * 3600, cActions = delays.Length, lpsaActions = actions };
-            if (!Native.ChangeServiceConfig2W(service.Handle, Native.SERVICE_CONFIG_FAILURE_ACTIONS, ref failure)) throw Failed($"设置 {name} 的失败重启");
-            var flag = new Native.SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures = 1 };
-            Native.ChangeServiceConfig2W(service.Handle, Native.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, ref flag);
+            var info = Marshal.PtrToStructure<Native.SERVICE_FAILURE_ACTIONSW>(buffer);
+            var actions = new int[checked(info.cActions * 2)];
+            if (actions.Length > 0) Marshal.Copy(info.lpsaActions, actions, 0, actions.Length);
+            var flag = Query(Native.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG);
+            try { return new(info.dwResetPeriod, info.lpRebootMsg, info.lpCommand, actions, Marshal.ReadInt32(flag) != 0); }
+            finally { Marshal.FreeHGlobal(flag); }
         }
-        finally
+        finally { Marshal.FreeHGlobal(buffer); }
+
+        IntPtr Query(int level)
         {
-            Marshal.FreeHGlobal(actions);
+            Native.QueryServiceConfig2W(service.Handle, level, 0, 0, out var size);
+            if (size <= 0) throw Failed("查询服务恢复设置");
+            var memory = Marshal.AllocHGlobal(size);
+            if (Native.QueryServiceConfig2W(service.Handle, level, memory, size, out _)) return memory;
+            var error = Failed("查询服务恢复设置");
+            Marshal.FreeHGlobal(memory);
+            throw error;
+        }
+    }
+
+    internal static void WriteRecovery(string name, Recovery value)
+    {
+        using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
+        // 空数组也要传非空指针，SCM 才会移除现有的恢复动作。
+        var actions = Marshal.AllocHGlobal(Math.Max(1, checked(value.Actions.Length * 4)));
+        try
+        {
+            Marshal.Copy(value.Actions, 0, actions, value.Actions.Length);
+            var info = new Native.SERVICE_FAILURE_ACTIONSW { dwResetPeriod = value.Reset, lpRebootMsg = value.Message ?? "",
+                lpCommand = value.Command ?? "", cActions = value.Actions.Length / 2, lpsaActions = actions };
+            if (!Native.ChangeServiceConfig2W(service.Handle, Native.SERVICE_CONFIG_FAILURE_ACTIONS, ref info)) throw Failed("设置服务恢复动作");
+            var flag = new Native.SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures = value.OnError ? 1 : 0 };
+            if (!Native.ChangeServiceConfig2W(service.Handle, Native.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, ref flag)) throw Failed("设置服务恢复方式");
+        }
+        finally { Marshal.FreeHGlobal(actions); }
+    }
+
+    // 新装和覆盖安装使用同一份服务权限。交互用户只能查询和读取，不能启动或改服务。
+    internal static void Secure(string name)
+    {
+        using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
+        const string acl = "D:(A;;0x201fd;;;SY)(A;;0xf01ff;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+        var descriptor = new System.Security.AccessControl.RawSecurityDescriptor(acl);
+        if (Matches()) return;
+        var bytes = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(bytes, 0);
+        if (!Native.SetServiceObjectSecurity(service.Handle, 4, bytes)) throw Failed("设置服务权限");
+        if (!Matches()) throw new IOException("服务权限没有恢复");
+
+        bool Matches()
+        {
+            Native.QueryServiceObjectSecurity(service.Handle, 4, null, 0, out var size);
+            if (size <= 0) throw Failed("查询服务权限");
+            var actual = new byte[size];
+            if (!Native.QueryServiceObjectSecurity(service.Handle, 4, actual, actual.Length, out _)) throw Failed("核对服务权限");
+            var current = new System.Security.AccessControl.RawSecurityDescriptor(actual, 0).DiscretionaryAcl;
+            return current is not null && current.Cast<System.Security.AccessControl.GenericAce>()
+                .SequenceEqual(descriptor.DiscretionaryAcl!.Cast<System.Security.AccessControl.GenericAce>());
         }
     }
 
@@ -100,11 +167,16 @@ internal static class ServiceControl
     {
         using var manager = OpenManager(Native.SC_MANAGER_CONNECT);
         var service = Native.OpenServiceW(manager.Handle, name, Native.SERVICE_QUERY_STATUS);
-        if (service == IntPtr.Zero) return null;
+        if (service == IntPtr.Zero)
+        {
+            var error = Failed($"OpenService({name})");
+            if (error.NativeErrorCode == 1060) return null;
+            throw error;
+        }
         try
         {
             var buffer = new byte[36];
-            if (!Native.QueryServiceStatusEx(service, Native.SC_STATUS_PROCESS_INFO, buffer, buffer.Length, out _)) return null;
+            if (!Native.QueryServiceStatusEx(service, Native.SC_STATUS_PROCESS_INFO, buffer, buffer.Length, out _)) throw Failed($"QueryServiceStatusEx({name})");
             // SERVICE_STATUS_PROCESS：7 个 DWORD 的 SERVICE_STATUS，第 8 个是 dwProcessId
             var pid = BitConverter.ToInt32(buffer, 28);
             return pid > 0 ? pid : null;
@@ -115,10 +187,10 @@ internal static class ServiceControl
         }
     }
 
-    public static void Start(string name)
+    public static void Start(string name, IReadOnlyList<string>? args = null)
     {
         using var service = OpenService(name, Native.SERVICE_START);
-        if (!Native.StartServiceW(service.Handle, 0, IntPtr.Zero)) throw Failed($"StartService({name})");
+        if (!Native.StartServiceW(service.Handle, args?.Count ?? 0, args?.ToArray())) throw Failed($"StartService({name})");
     }
 
     /// <summary>叫它停、最多等 wait；停了（或者本来就没在跑）返回 true。</summary>
@@ -138,10 +210,24 @@ internal static class ServiceControl
     }
 
     /// <summary>删掉（还在跑的话要等它停了才真的没了）。</summary>
-    public static void Delete(string name)
+    public static void Delete(string name, Action? accepted = null)
     {
-        using var service = OpenService(name, Native.DELETE);
-        if (!Native.DeleteService(service.Handle) && Marshal.GetLastWin32Error() != Native.ERROR_SERVICE_MARKED_FOR_DELETE) throw Failed($"DeleteService({name})");
+        try
+        {
+            using var service = OpenService(name, Native.DELETE);
+            if (!Native.DeleteService(service.Handle) && Marshal.GetLastWin32Error() != Native.ERROR_SERVICE_MARKED_FOR_DELETE) throw Failed($"DeleteService({name})");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { accepted?.Invoke(); return; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == Native.ERROR_SERVICE_MARKED_FOR_DELETE) { }
+        accepted?.Invoke();
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            try { if (!Registered(name)) return; }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == Native.ERROR_SERVICE_MARKED_FOR_DELETE) { }
+            Thread.Sleep(200);
+        }
+        throw new IOException("系统还没有删掉服务，程序文件仍保留，请稍后再试。");
     }
 
     /// <summary>这个进程是提权后的管理员（UAC 下没提权的管理员算 false）。</summary>
@@ -179,6 +265,9 @@ internal static class ServiceControl
 
     private static class Native
     {
+        [DllImport("advapi32.dll", SetLastError = true)] internal static extern bool QueryServiceConfig2W(IntPtr service, int level, IntPtr buffer, int size, out int needed);
+        [DllImport("advapi32.dll", SetLastError = true)] internal static extern bool SetServiceObjectSecurity(IntPtr service, uint info, byte[] descriptor);
+        [DllImport("advapi32.dll", SetLastError = true)] internal static extern bool QueryServiceObjectSecurity(IntPtr service, uint info, byte[]? descriptor, int size, out int needed);
         public const uint SC_MANAGER_CONNECT = 0x0001;
         public const uint SC_MANAGER_CREATE_SERVICE = 0x0002;
         public const uint SERVICE_QUERY_STATUS = 0x0004;
@@ -209,7 +298,8 @@ internal static class ServiceControl
         public static extern IntPtr CreateServiceW(IntPtr manager, string name, string displayName, uint access, uint serviceType, uint startType, uint errorControl,
             string binaryPath, string? loadOrderGroup, IntPtr tagId, string? dependencies, string? account, string? password);
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern bool ChangeServiceConfig2W(IntPtr service, int infoLevel, ref SERVICE_DESCRIPTIONW info);
-        [DllImport("advapi32.dll", SetLastError = true)] public static extern bool StartServiceW(IntPtr service, int argc, IntPtr argv);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        public static extern bool StartServiceW(IntPtr service, int argc, [In, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPWStr)] string[]? argv);
         [DllImport("advapi32.dll", SetLastError = true)] public static extern bool ControlService(IntPtr service, int control, out SERVICE_STATUS status);
         [DllImport("advapi32.dll", SetLastError = true)] public static extern bool QueryServiceStatus(IntPtr service, out SERVICE_STATUS status);
         [DllImport("advapi32.dll", SetLastError = true)] public static extern bool DeleteService(IntPtr service);
@@ -249,8 +339,8 @@ internal static class ServiceControl
 /// </summary>
 internal static class SasPolicy
 {
-    private const string KeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-    private const string ValueName = "SoftwareSASGeneration";
+    internal const string KeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    internal const string ValueName = "SoftwareSASGeneration";
 
     /// <summary>现在的值；没设时 null。</summary>
     public static int? Read()

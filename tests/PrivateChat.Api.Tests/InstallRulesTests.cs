@@ -123,6 +123,76 @@ public sealed class InstallRulesTests
         Assert.Equal(expected, InstallRecord.Read(InstallRecord.Write(expected, "0.8.13")).Original);
     }
 
+    [Theory]
+    [InlineData("{\"sasOriginal\":null}", true)]
+    [InlineData("{\"sasOriginal\":0}", true)]
+    [InlineData("{\"sasOriginal\":4}", false)]
+    [InlineData("{\"sasOriginal\":null,\"sasKnown\":false}", false)]
+    public void Unknown_policy_is_distinct_from_an_absent_value(string json, bool known)
+    {
+        var record = InstallRecord.Read(json);
+        Assert.Equal(known, record.SasKnown);
+        Assert.Equal(known, InstallRecord.Read(InstallRecord.Write(record.Original, "1", known)).SasKnown);
+    }
+
+    [Theory]
+    [InlineData(true, false, "old", "Original")]
+    [InlineData(true, true, "old", "BuildFresh")]
+    [InlineData(true, true, "stranger", "BuildFresh")]
+    [InlineData(true, true, null, "BuildFresh")]
+    [InlineData(true, true, "stage", "RewritePublished")]
+    [InlineData(true, true, "repair", "RewritePublished")]
+    [InlineData(false, true, "stage", "RemovePublished")]
+    [InlineData(false, true, "stranger", "LeaveAlone")]
+    public void Rollback_uses_only_the_recorded_tree(bool registered, bool parked, string? current, string expected)
+        => Assert.Equal(expected, RecoveryRules.Tree(registered, parked, current, "old", "stage", "repair").ToString());
+
+    [Theory]
+    [InlineData(true, false, null, false)]
+    [InlineData(true, false, 5, false)]
+    [InlineData(true, false, 0, true)]
+    [InlineData(true, true, 5, true)]
+    [InlineData(false, false, null, true)]
+    public void Network_start_requires_commit_or_restoration(bool handover, bool restored, int? outcome, bool expected)
+        => Assert.Equal(expected, RecoveryRules.CanBoot(handover, restored, outcome));
+
+    [Fact]
+    public void Service_requires_a_matching_unconsumed_permit_for_this_transaction()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(RecoveryRules.Permit(id, id, id, "pipe", "pipe", 10, 10, null));
+        Assert.False(RecoveryRules.Permit(id, null, id, "pipe", "pipe", 10, 10, null));
+        Assert.False(RecoveryRules.Permit(id, id, Guid.NewGuid(), "pipe", "pipe", 10, 10, null));
+        Assert.False(RecoveryRules.Permit(id, id, id, "other", "pipe", 10, 10, null));
+        Assert.False(RecoveryRules.Permit(id, id, id, "pipe", "pipe", 10, 11, null));
+        Assert.False(RecoveryRules.Permit(id, id, id, "pipe", "pipe", 10, 10, 0));
+        Assert.False(RecoveryRules.Permit(id, id, id, "pipe", "pipe", 10, 10, 5));
+    }
+
+    [Theory]
+    [InlineData("--apply-update", true, true)]
+    [InlineData("--session-worker", true, false)]
+    [InlineData("--session-worker", false, true)]
+    [InlineData("--probe-hardware", false, true)]
+    [InlineData("--install", false, false)]
+    [InlineData(null, false, false)]
+    public void Stop_waits_only_for_installed_system_children(string? mode, bool updaterOnly, bool busy)
+    {
+        Assert.Equal(busy, InstallProcessRules.Busy("S-1-5-18", () => mode, updaterOnly));
+        Assert.False(InstallProcessRules.Busy("S-1-5-21-1-2-3-1001", () => throw new InvalidOperationException(), updaterOnly));
+    }
+
+    [Fact]
+    public void Missing_or_damaged_optional_record_does_not_refuse_other_records()
+    {
+        Assert.Equal((null, true), InstallCarry.Optional(() => null, FailedUpdate.Parse));
+        Assert.Equal((null, false), InstallCarry.Optional(() => "{}", FailedUpdate.Parse));
+        Assert.Equal((null, false), InstallCarry.Optional(() => throw new InvalidDataException(), PendingUpdateStatus.Parse));
+        var valid = InstallCarry.Optional(() => """{"version":"1.2.3","at":"2026-01-01T00:00:00Z"}""", FailedUpdate.Parse);
+        Assert.True(valid.Valid);
+        Assert.Equal("1.2.3", valid.Value!.Version);
+    }
+
     [Fact]
     public void Rewriting_config_keeps_encrypted_fields_and_drops_old_plaintext_and_unknown_fields()
     {
@@ -158,6 +228,8 @@ public sealed class InstallRulesTests
     [InlineData("", "logs", true, true)]
     [InlineData("", "stranger", false, false)]
     [InlineData("", "telemetry-probe-123.json", true, false)]
+    [InlineData("", "telemetry-probe-123.json.tmp", true, false)]
+    [InlineData("", "telemetry-probe-x.json.tmp", false, false)]
     [InlineData("logs", "worker-123.log.old", true, false)]
     [InlineData("logs", "other.log", false, false)]
     [InlineData("runtime", "PrivateChat.Agent", true, true)]

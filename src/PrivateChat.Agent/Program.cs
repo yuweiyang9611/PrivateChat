@@ -76,10 +76,19 @@ internal static class Program
             }
             case ["--service-dev", ..] when Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1":
                 SetProcessDpiAwarenessContext(-4);
+                Service.HandoverEndpoint? handover = null;
+#if DEBUG
+                if (Service.SessionWorker.TestSeamsAllowed())
+                    handover = Service.HandoverEndpoint.Parse(Option("--handover-pipe"), Option("--handover-pid"));
+#endif
                 return Service.AgentServiceHost.RunDev(new Service.AgentServiceHost.DevOptions(
                     Path.GetFullPath(Option("--data-dir") ?? "service-dev"), Option("--server") ?? "", Option("--name") ?? Environment.MachineName,
                     Option("--consent") ?? "ignore", Option("--source") is "pattern" or "busy", Option("--dry-input"), Option("--test-elevated"),
-                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null));
+                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null, handover
+#if DEBUG
+                    , handover is not null && args.Contains("--fixture-auth")
+#endif
+                    ));
             case ["--install" or "--uninstall" or "--configure", ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Service.Installer.Run(args);
@@ -133,7 +142,7 @@ internal static class Program
         var headless = args.Contains("--headless");
         if (headless) Console.OutputEncoding = Encoding.UTF8;
         // 这台电脑装了系统服务（管理员装的）：托盘由服务起，自己这个按用户装的老方式不再跑，开机自启也去掉
-        if (!headless && ServiceInstalled())
+        if (!headless && Service.ServiceSwitch.ServiceInstalled())
         {
             try { Autostart.Enabled = false; }
             catch (Exception) { }
@@ -217,7 +226,7 @@ internal static class Program
         // 跑着的时候管理员装上了系统服务：这个按用户运行的退出、去掉开机自启（不然两个同时在线，托盘也有两个）
         using var serviceWatch = new System.Threading.Timer(_ =>
         {
-            if (!ServiceInstalled() || cts.IsCancellationRequested) return;
+            if (!Service.ServiceSwitch.ServiceInstalled() || cts.IsCancellationRequested) return;
             AgentLog.Info("这台电脑装了远程协助的系统服务，按用户运行的这个退出");
             try { Autostart.Enabled = false; }
             catch (Exception) { }
@@ -228,19 +237,6 @@ internal static class Program
         try { run.Wait(TimeSpan.FromSeconds(5)); }
         catch (AggregateException) { }
         return 0;
-    }
-
-    /// <summary>这台电脑装了远程协助的系统服务（问不到当没装：老方式照常跑）。</summary>
-    private static bool ServiceInstalled()
-    {
-        try
-        {
-            return Platform.ServiceControl.State(Service.ServicePaths.ServiceName) is not null;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
     }
 
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint value);

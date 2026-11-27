@@ -43,16 +43,19 @@ internal static class AgentServiceHost
     /// --test-desktop 文件（TestDesktop）= 假的输入桌面（工作进程每次都读这个 JSON 文件，见 FileDesktopProbe），测锁屏、UAC 时的暂停。
     /// </summary>
     public sealed record DevOptions(string DataDir, string Server, string Name, string Consent, bool UsePattern, string? DryInputPath, string? TestElevated = null,
-        string? TestDesktop = null);
+        string? TestDesktop = null, HandoverEndpoint? Handover = null, bool Fixture = false);
 
     public static int Run()
     {
-        AgentLog.Init(ServicePaths.LogDir, console: false, fileName: "service.log");
         return ServiceHost.Run(ServicePaths.ServiceName, (changes, ct) => RunCore(ServicePaths.DataDir, ServicePaths.LogDir, Environment.MachineName, dev: null, changes, ct));
     }
 
     public static int RunDev(DevOptions dev)
     {
+#if DEBUG
+        if (dev.Handover is not null && SessionWorker.TestSeamsAllowed()
+            && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") == "before-payload") return InstallerExit.HandoverFailed;
+#endif
         SessionLauncher.CurrentUserOnly = true;
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         AgentLog.Init(dev.DataDir, console: true, fileName: "service.log");
@@ -77,6 +80,8 @@ internal static class AgentServiceHost
         System.Threading.Channels.ChannelReader<ServiceHost.SessionChange> changes, CancellationToken ct)
     {
         {
+            if (await HandoverImport.BeforeStartAsync(dev, dataDir, ct) is { } exit) return exit;
+            if (dev is null) AgentLog.Init(logDir, console: false, fileName: "service.log");
             AgentLog.Info($"PrivateChat Agent {AgentService.Version} 服务启动{(dev is null ? "" : "（开发模式，不是真的服务）")}，数据目录 {dataDir}");
             if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
             var bridge = new HelperBridgeUi();
@@ -100,7 +105,7 @@ internal static class AgentServiceHost
             agent.NotifyDeviceChanged(agent.PairedDeviceId);
             bridge.DisplayChanged += agent.DisplayChanged;
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
-            if (dev is not null && !AgentConfig.Load(dataDir).HasServer) bridge.AdminSetup(dev.Server);
+            if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) bridge.AdminSetup(dev.Server);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             agent.RestartRequested += stop.Cancel; // 新版本由 --apply-update 换上、重启服务：这个进程结束
             ServiceUpdate.SignalReady();

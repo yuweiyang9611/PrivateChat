@@ -29,10 +29,10 @@ internal static class SafeDirectory
         }
     }
 
-    internal static string? Park(string path, string? beside = null)
+    internal static string? Park(string path, string? beside = null, string? destination = null)
     {
-        var aside = $"{beside ?? path}.{Guid.NewGuid():N}.untrusted";
-        if (MoveFileExW(path, aside, 0)) return aside;
+        var aside = destination ?? $"{beside ?? path}.{Guid.NewGuid():N}.untrusted";
+        if (MoveFileExW(path, aside, 8)) return aside;
         var error = Error();
         if (error.NativeErrorCode == FileNotFound) return null;
         if (beside is not null) throw new IOException($"Program Files 里的旧程序目录挪不开：{error.Message}", error);
@@ -60,9 +60,37 @@ internal static class SafeDirectory
         }
     }
 
+    // Program Files 的顶层不能由普通用户占名。内核在进程退出时释放锁并删除文件。
+    internal static unsafe SafeFileHandle TransactionLock(Guid id)
+    {
+        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), $"PrivateChat.{id:N}.lock");
+        var sd = new RawSecurityDescriptor(LogFileSecurity);
+        var bytes = new byte[sd.BinaryLength];
+        sd.GetBinaryForm(bytes, 0);
+        fixed (byte* descriptor = bytes)
+        {
+            var attrs = new SecurityAttributes { Length = sizeof(SecurityAttributes), Descriptor = (nint)descriptor };
+            while (true)
+            {
+                var handle = CreateFileW(path, 0xc0010000, FileShare.None, (nint)(&attrs), FileMode.OpenOrCreate,
+                    0x04000100 | OpenReparsePoint, 0); // FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY
+                if (!handle.IsInvalid) return handle;
+                var error = Error();
+                handle.Dispose();
+                if (error.NativeErrorCode is not (32 or 303)) throw error;
+                Thread.Sleep(100);
+            }
+        }
+    }
+
+    internal static void Replace(string staged, string path)
+    {
+        if (!MoveFileExW(staged, path, 1 | 8)) throw new IOException("没能保存文件。", Error());
+    }
+
     internal static void Publish(string staged, string path)
     {
-        if (!MoveFileExW(staged, path, 0)) throw new DirectoryUntrustedException(Error());
+        if (!MoveFileExW(staged, path, 8)) throw new DirectoryUntrustedException(Error());
     }
 
     internal static SafeFileHandle OpenRoot(string path, bool deleting = false)
@@ -151,6 +179,18 @@ internal static class SafeDirectory
         if (file.Length > (name == "pending-update-status.json" ? 4096 : 1024 * 1024)) throw new InvalidDataException("旧记录太大");
         using var reader = new StreamReader(file);
         return reader.ReadToEnd();
+    }
+
+    internal static string Identity(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info)) throw Error();
+        return $"{info.Volume:X8}-{info.IndexHi:X8}{info.IndexLo:X8}";
+    }
+
+    internal static string? Identity(string path)
+    {
+        try { using var root = OpenRoot(path); return Identity(root); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode is FileNotFound or PathNotFound or 5) { return null; }
     }
 
     internal static bool CanRemove(SafeFileHandle handle)

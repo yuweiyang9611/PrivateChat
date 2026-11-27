@@ -49,7 +49,8 @@ internal static class SafeDirectoryRules
 internal sealed record InstallRecord(
     [property: JsonPropertyName("sasOriginal")] int? Original,
     [property: JsonPropertyName("version")] string? Version,
-    [property: JsonPropertyName("installedAt")] DateTimeOffset? InstalledAt)
+    [property: JsonPropertyName("installedAt")] DateTimeOffset? InstalledAt,
+    [property: JsonPropertyName("sasKnown")] bool SasKnown = true)
 {
     internal static int? SasOriginal(int? value) => value is >= 0 and <= 3 ? value : null;
 
@@ -62,11 +63,13 @@ internal sealed record InstallRecord(
         var version = doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         DateTimeOffset? installed = doc.RootElement.TryGetProperty("installedAt", out var at) && at.ValueKind == JsonValueKind.String
             && at.TryGetDateTimeOffset(out var date) ? date : null;
-        return new(original, version, installed);
+        var known = (value.ValueKind == JsonValueKind.Null || original.HasValue)
+            && (!doc.RootElement.TryGetProperty("sasKnown", out var flag) || flag.ValueKind == JsonValueKind.True);
+        return new(original, version, installed, known);
     }
 
-    internal static string Write(int? original, string version) =>
-        JsonSerializer.Serialize(new InstallRecord(SasOriginal(original), version, DateTimeOffset.Now));
+    internal static string Write(int? original, string version, bool known = true) =>
+        JsonSerializer.Serialize(new InstallRecord(SasOriginal(original), version, DateTimeOffset.Now, known));
 }
 
 internal static class InstallFiles
@@ -79,7 +82,7 @@ internal static class InstallFiles
             directory = name is "logs" or "runtime" or "update";
             return directory || name is "config.json" or "install.json" or "update-failed.json" or "pending-update-status.json"
                 or "config.json.tmp" or "install.json.tmp" or "update-failed.json.tmp" or "pending-update-status.json.tmp" or "telemetry.json" or "telemetry.json.tmp"
-                || Numbered(name, "telemetry-probe-", ".json");
+                || Numbered(name, "telemetry-probe-", ".json") || Numbered(name, "telemetry-probe-", ".json.tmp");
         }
         if (scope == "logs")
         {
@@ -118,10 +121,48 @@ internal sealed record FailedUpdate(
     }
 }
 
+internal static class InstallCarry
+{
+    internal static (T? Value, bool Valid) Optional<T>(Func<string?> read, Func<string, T> parse) where T : class
+    {
+        try { return (read() is { } text ? parse(text) : null, true); }
+        catch (Exception ex) when (ReadError(ex)) { return (null, false); }
+    }
+
+    internal static bool ReadError(Exception ex) => ex is System.ComponentModel.Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or JsonException;
+}
+
+internal static class InstallProcessRules
+{
+    // 只对 SYSTEM 进程查询路径和启动方式。普通用户的进程即使被挂起也不会挡住安装。
+    internal static bool Busy(string? owner, Func<string?> installedMode, bool updaterOnly)
+    {
+        if (owner != SafeDirectoryRules.System || installedMode() is not { } mode) return false;
+        return updaterOnly ? mode == "--apply-update" : mode is not ("--install" or "--uninstall" or "--configure");
+    }
+}
+
+internal enum RestoreTree { Original, RemovePublished, RewritePublished, BuildFresh, LeaveAlone }
+
+internal static class RecoveryRules
+{
+    internal static RestoreTree Tree(bool registered, bool parked, string? current, string? original, string? staged, string? recovery)
+    {
+        if (!parked && current is not null && current == original) return RestoreTree.Original;
+        if (!registered) return current is not null && current == staged ? RestoreTree.RemovePublished : RestoreTree.LeaveAlone;
+        return current is not null && (current == staged || current == recovery) ? RestoreTree.RewritePublished : RestoreTree.BuildFresh;
+    }
+
+    internal static bool Permit(Guid requested, Guid? active, Guid granted, string pipe, string grantedPipe, int pid, int grantedPid, int? outcome) =>
+        requested == active && requested == granted && pipe == grantedPipe && pid == grantedPid && outcome is null;
+
+    internal static bool CanBoot(bool handover, bool restored, int? outcome) => !handover || restored || outcome == 0;
+}
+
 internal static class InstallerExit
 {
     public const int Ok = 0, Failed = 1, Usage = 2, Signature = 3, Cancelled = 4, HandoverFailed = 5,
-        ServiceStartFailed = 6, NotElevated = 7, OtherDevice = 8, DirectoryUntrusted = 9;
+        ServiceStartFailed = 6, NotElevated = 7, OtherDevice = 8, DirectoryUntrusted = 9, RollbackIncomplete = 10;
 
     public static string Message(int code) => code switch
     {
@@ -134,6 +175,7 @@ internal static class InstallerExit
         NotElevated => "要管理员同意才能继续",
         OtherDevice => "系统服务已经添加为另一台设备",
         DirectoryUntrusted => "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成",
+        RollbackIncomplete => "上次安装还没有恢复完成，请重新运行安装或卸载程序",
         _ => "操作没有完成",
     };
 }
