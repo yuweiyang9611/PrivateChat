@@ -48,6 +48,9 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
         await base.OnDisconnectedAsync(exception);
     }
 
+    /// <summary>Agent 问：这次远程现在在服务器上的档位（见 <see cref="AgentHubEvents.SessionLevel"/>）。</summary>
+    public Task<int?> SessionLevel(Guid sessionId) => remote.SessionLevelAsync(DeviceId, sessionId, Context.ConnectionAborted);
+
     /// <summary>Agent 上报版本、系统、显示器（连上后、显示器变化时）。</summary>
     public async Task Report(AgentReport report)
     {

@@ -595,7 +595,7 @@ public sealed partial class AgentService
         // 处理函数必须立刻返回（花括号写法，不把 Task 交回去）：SignalR 按顺序一个一个处理通知，会等上一个的 Task 结束。
         // 以前写成 r => _ = OnRequestedAsync(r)，这个表达式的值就是那个 Task——同意窗口开着的时候，
         // 后面的通知（对方取消了、又发了一次、用 PIN 直接连）全都排队，要等窗口被点掉或 30 秒超时才轮到
-        hub.On<AgentSessionRequest>(AgentHubEvents.SessionRequested, r => { _ = OnRequestedAsync(r); });
+        hub.On<AgentSessionRequest>(AgentHubEvents.SessionRequested, r => { var generation = AuthorityGeneration; _ = OnRequestedAsync(r, generation); });
         hub.On<AgentSessionEnded>(AgentHubEvents.SessionEnded, e => { _ = OnEndedAsync(e.SessionId, e.Reason); });
         hub.On(AgentHubEvents.Revoked, () => revoked.TrySetResult());
         hub.Reconnecting += _ =>
@@ -633,6 +633,7 @@ public sealed partial class AgentService
             return Outcome.Retry;
         }
         _lastProblem = null;
+        NewConnectionAuthority();
         _hub = hub;
         AgentLog.Info("已连接服务器，等待远程请求");
         try { _updateSignal.Release(); } catch (SemaphoreFullException) { } // 顺便查一下有没有新版本
@@ -688,7 +689,7 @@ public sealed partial class AgentService
 
     // ---- 会话 ----
 
-    private async Task OnRequestedAsync(AgentSessionRequest request)
+    private async Task OnRequestedAsync(AgentSessionRequest request, long generation = -1)
     {
         if (!KnownRequest(request)) return;
         if (request.SecureDesktopLevel is int level)
@@ -708,7 +709,7 @@ public sealed partial class AgentService
                         SecureDesktopLevel = SecureDesktopGrant.LowerServerLevel(running.Request.SecureDesktopLevel, request.SecureDesktopLevel),
                         AllowUac = running.Request.AllowUac && request.AllowUac,
                     });
-                    await ResumeSecureAfterReplayAsync(running);
+                    ResumeSecureAfterReplay(running, generation);
                 }
                 return;
             }
@@ -720,6 +721,7 @@ public sealed partial class AgentService
                 // 不用同意就开始的（PIN、免同意名单）：之前还挂着的同意窗口是同一个人更早发的请求，
                 // 服务器已经把它顶掉了，窗口跟着收起来，别让电脑前的人对着一个没用的窗口点
                 _consent?.Cancel();
+                _startGeneration = generation;
                 StartRunner(request);
                 return;
             }
@@ -779,6 +781,7 @@ public sealed partial class AgentService
         ForgetLocalConsent(request.SessionId);
         var runner = _hooks.SessionFactory?.Invoke(request, _server!) ?? new SessionRunner(request, _server!, CreateSource, ValidatedEncoders, CreateAudioSource, _input, _ui);
         _runner = runner;
+        InheritAuthority(runner);
         // 建截屏、问验证过的编码器（runner.Start 之后在采集线程上）之前再对一次指纹：连着服务器时装了新显卡驱动、换了显示器，
         // 这次远程就别用旧探测验证过的（GDI + 软件编码器），远程结束后重探。放在 _runner 之后：叫醒的后台循环看得到正在远程
         _telemetry?.Recheck();

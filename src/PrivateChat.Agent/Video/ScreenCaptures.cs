@@ -47,8 +47,8 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
     private bool _temporaryGdi;
     private long? _firstAttempt;
     private const int FirstImageTimeoutMs = 1000;
-    /// <summary>这一段里桌面复制给过真画面没有（只给"一直没有画面就改用 GDI"那条用）。</summary>
-    private bool _imageThisEpoch;
+    /// <summary>这一段里桌面复制最近一次给真画面是什么时候（"太久没有画面就改用 GDI"那条用；这一段还没给过时是开始试的时刻）。</summary>
+    private long? _lastImageAt;
     /// <summary>
     /// 刚交出去的那一帧是这一段的真画面（是 _epoch）还是不是（-1）：每一帧都按这一帧本身算（复查第 6 条）——前一帧有画面、这一帧是换显示器、
     /// 改尺寸、显卡重置后的黑底，就不再算有画面。
@@ -63,7 +63,7 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
         _secure = kind != PrivateChat.Contracts.Remote.RemoteDesktopKind.Normal;
         _temporaryGdi = false;
         _firstAttempt = null;
-        _imageThisEpoch = false;
+        _lastImageAt = null;
         _dxgi?.DesktopChanged();
         _gdi.DesktopChanged(epoch, kind);
     }
@@ -118,8 +118,10 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
                 if (_secure && _dxgi.Denied) throw new CaptureFallbackException("Windows 安全界面上不能复制桌面");
                 var content = _dxgi.HasDesktopImage;
                 ContentEpoch = content ? _epoch : -1;
-                if (content) _imageThisEpoch = true;
-                else if (_secure && !_imageThisEpoch && Environment.TickCount64 - _firstAttempt >= FirstImageTimeoutMs)
+                var now = Environment.TickCount64;
+                if (content) _lastImageAt = now;
+                // 安全界面上太久没有真画面（一开始就没有，或者中途换显示器、显卡重置以后一直没有）：改用 GDI
+                else if (_secure && now - (_lastImageAt ?? _firstAttempt ?? now) >= FirstImageTimeoutMs)
                     throw new CaptureFallbackException("Windows 安全界面上一直没有桌面画面");
                 _usingDxgi = true;
                 SetName(_dxgi.Name);

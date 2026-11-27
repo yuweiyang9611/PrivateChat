@@ -82,6 +82,8 @@ internal static class AgentServiceHost
             if (dev is null) ServiceFixups.Apply();
             var settings = new SecureDesktopSettings(dev);
             var bridge = new HelperBridgeUi { DataDir = dataDir };
+            // 开发模式：服务看锁屏也按工作进程看的那份假的（测试文件，或者只用测试画面时一律没锁），不看开发用的电脑自己锁没锁
+            if (dev is not null) SessionLockNotice.LockFlag = ConsoleState.For(dev.TestDesktop, dev.UsePattern).LockState;
             var helpers = new HelperSupervisor(bridge, dev is null ? [] : ["--headless-ui", dataDir, "--consent", dev.Consent]);
             AgentService? agent = null;
             var telemetry = new TelemetryEnvironment(
@@ -107,8 +109,10 @@ internal static class AgentServiceHost
             agent.RestartRequested += stop.Cancel; // 新版本由 --apply-update 换上、重启服务：这个进程结束
             ServiceUpdate.SignalReady();
             var run = agent.RunAsync(stop.Token);
-            var ui = helpers.RunAsync(changes, stop.Token);
-            _ = RelockAtStart.RunAsync(bridge, dataDir, dev?.TestDesktop, stop.Token);
+            // 界面进程最后才停：结束远程时还要它锁屏、留话
+            using var helperStop = new CancellationTokenSource();
+            var ui = helpers.RunAsync(changes, helperStop.Token);
+            _ = RelockAtStart.RunAsync(bridge, dataDir, dev?.TestDesktop, dev?.UsePattern ?? false, stop.Token);
             var admin = dev is null ? new AdminPipe(bridge, () => bridge.State, settings, agent.LocalCeilingChangedAsync).RunAsync(stop.Token) : Task.CompletedTask;
             try
             {
@@ -116,6 +120,9 @@ internal static class AgentServiceHost
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             await stop.CancelAsync();
+            // 服务停止（SCM 停、升级）时正在跑的远程也走完收尾（锁回去、留话），再停界面进程
+            await agent.ShutdownSessionAsync();
+            await helperStop.CancelAsync();
             try { await Task.WhenAll(ui, admin); }
             catch (OperationCanceledException) { }
             AgentLog.Info("服务停止");

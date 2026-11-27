@@ -92,6 +92,8 @@ internal sealed class RawInputPresence : IPresenceSource
             Native.TranslateMessage(ref msg);
             Native.DispatchMessageW(ref msg);
         }
+        // 消息循环停了：之后就看不到了，别再说看得到
+        _available = false;
     }
 
     private IntPtr WndProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)

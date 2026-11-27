@@ -93,9 +93,10 @@ public static class DesktopPolicy
     {
         if (!s.LoggedOn) return RemoteDesktopKind.SignIn;
         if (!s.OwnSessionIsConsole || s.ConnectActive != true) return RemoteDesktopKind.Unknown;
-        if (s.Locked == true) return RemoteDesktopKind.LockScreen;
+        // 先认桌面名字：只有这三个见过的（锁屏标志说锁着、桌面却是别的名字的，不当锁屏）
         var name = s.Name;
-        if (name is null) return RemoteDesktopKind.Unknown;
+        if (name is null || !(Is(name, DefaultDesktop) || Is(name, WinlogonDesktop) || Is(name, ScreenSaverDesktop))) return RemoteDesktopKind.Unknown;
+        if (s.Locked == true) return RemoteDesktopKind.LockScreen;
         if (Is(name, DefaultDesktop))
             return s.Locked is null ? RemoteDesktopKind.Unknown : s.ConsentForeground ? RemoteDesktopKind.SecurePrompt : RemoteDesktopKind.Normal;
         if (Is(name, WinlogonDesktop)) return s.Locked == false ? RemoteDesktopKind.SecurePrompt : RemoteDesktopKind.Unknown;

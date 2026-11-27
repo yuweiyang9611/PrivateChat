@@ -147,6 +147,8 @@ public sealed class RemoteRelay(ILogger<RemoteRelay> logger)
                 Interlocked.Add(ref pair.Bytes, count);
                 await SendAsync(target, buffer.AsMemory(0, count), WebSocketMessageType.Binary);
             }
+            // 打的字（可能是密码）、剪贴板转出去以后就从缓冲里清掉，不留在内存里等下一条覆盖
+            if ((RemoteFrameType)buffer[0] is RemoteFrameType.Text or RemoteFrameType.Clipboard) buffer.AsSpan(0, count).Clear();
             // 大关键帧把缓冲撑大后缩回去，不让每个会话常驻几 MB
             if (buffer.Length > 1 << 20) buffer = new byte[InitialBuffer];
         }

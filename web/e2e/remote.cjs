@@ -1186,6 +1186,8 @@ async function moveOnCanvas(page, fx, fy) {
   // --test-desktop 文件：工作进程每次都读这个文件当作输入桌面（{name, locked, console, active, loggedOn, consent, info}，见 Platform/DesktopProbe.cs）。
   // 这一段的会话没有勾"也允许处理管理员确认"、点同意的会话也不给锁屏：平常桌面以外都暂停，说明原因；问不到锁屏标志的是认不出来（Unknown）。
   // physical：文件里的计数，加一 = 电脑前的人动了真的键鼠（被控端只看它变没变，所以每次写文件都带上同一个数）。
+  // consentRunning：Winlogon 上最上面的窗口是系统的 consent.exe 的（真的 UAC 提示）；没有的话那是认不出来的 Winlogon（Ctrl+Alt+Del 界面、
+  // 可能是锁屏），只给能看锁屏的远程。开发模式的服务也按这个文件看锁没锁、电脑前有没有人（重新锁屏时装作锁上了，下一次写文件就作废）。
   // 暂停时控制端发的键鼠（这里绕过页面直接往连接上发）一样都到不了对方电脑；按着的键回到桌面后才松开（全部松开只在平常的桌面上发）。
   // 没说过 ViewerHello 的老网页看到的和 0.8.12 一样（遮罩没有原因，也收不到 Desktop 帧）。控制台换了会话（切换用户）：远程结束，控制端看到原因
   if (SERVICE_DEV) {
@@ -1261,7 +1263,7 @@ async function moveOnCanvas(page, fx, fy) {
     // 换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停
     const pauseMark = agent.out.length
     const pauseFrom = inputs(agent).length
-    setDesktop({ name: 'Winlogon' })
+    setDesktop({ name: 'Winlogon', consentRunning: true })
     const uac = await waitCover(admin, (c) => c.reason === 'NeedsUacConsent')
     check('输入桌面换到 Winlogon（UAC、Ctrl+Alt+Del）：0.3 秒内暂停，界面是 SecurePrompt、同意时没有勾选管理员确认，说明原因',
       !!held && !!uac.got && uac.ms <= 300 && uac.got.kind === 'SecurePrompt' && uac.got.hint.includes("没有勾"),
@@ -1363,7 +1365,7 @@ async function moveOnCanvas(page, fx, fy) {
     await oldCard.locator('[data-testid=device-control]').click()
     await old.waitForURL(/\/remote\//, { timeout: 10000 })
     const oldStreaming = await until(async () => (await canvasSize(old)) === '1280x720' && (await shownFps(old)) >= 3, 20000)
-    setDesktop({ name: 'Winlogon' })
+    setDesktop({ name: 'Winlogon', consentRunning: true })
     const oldCover = await waitCover(old, null)
     await sleep(300)
     check('没说 ViewerHello 的老网页：和以前一样只看到"已暂停"的遮罩（默认的提示、没有 data-desktop-kind），也收不到 Desktop 帧',
@@ -1436,7 +1438,7 @@ async function moveOnCanvas(page, fx, fy) {
           })
         })
       }
-      setDesktop({ name: 'Winlogon' })
+      setDesktop({ name: 'Winlogon', consentRunning: true })
     }
     // 前面的断线测试已关掉假 SFU。在新会话里恢复它，验证安全界面和返回后的回执。
     if (REALTIME && !sfu) sfu = await require('./fake-sfu.cjs').startFakeSfu({ port: SFU_PORT, channel: 'msedge' })
@@ -1517,7 +1519,7 @@ async function moveOnCanvas(page, fx, fy) {
     const earlyDown = inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.button !== 'Right' && e.down)
     check('从管理员确认回来，回执之前的点击和剪贴板丢弃，回执后能点、能写', !!beforeFresh && !!fresh && !!heldReceipt && !earlyDown && !!delivered
       && !!clips && !agent.out.slice(clipMark).includes('剪贴板写入 4 字'))
-    setDesktop({ name: 'Winlogon' })
+    setDesktop({ name: 'Winlogon', consentRunning: true })
     await followed()
     const reductionFrom = agent.out.length
     await deviceSettings({ secureDesktopLevel: 'UacWhenAsked' })
@@ -1542,7 +1544,7 @@ async function moveOnCanvas(page, fx, fy) {
     check('本机只允许平常桌面，显示 LocalOff', !!(await waitCover(admin, c => c.reason === 'LocalOff')).got)
     await endHere()
 
-    const startPin = async (mode, state = { name: 'Winlogon' }) => {
+    const startPin = async (mode, state = { name: 'Winlogon', consentRunning: true }) => {
       setDesktop()
       const res = await adminCtx.request.post(BASE + '/api/remote/sessions', { data: { targetDeviceId: deviceId, mode, pin: '246810' } })
       if (!res.ok()) throw new Error('测试 PIN 连接失败：' + res.status())
@@ -1571,7 +1573,25 @@ async function moveOnCanvas(page, fx, fy) {
       await endHere()
     }
 
-    // 第 8 小步：Ctrl+Alt+Del。PIN 控制、本机"免询问"档：平常桌面上画出新画面、回执以后特殊键菜单里才有；点了以后服务按自己手里的上限再核一遍、
+    // 本机"免询问"档（只到 UAC）：PIN 控制也没有 Ctrl+Alt+Del（它出来的界面认不出是不是 UAC，只给能看锁屏的远程）
+    {
+      await startPin('Control', null)
+      const keys = admin.locator('button', { hasText: '特殊键' })
+      await until(async () => (await shownFps(admin)) > 0, 10000)
+      await sleep(1500)
+      await keys.click()
+      await admin.getByRole('menuitem', { name: 'Win 键', exact: true }).waitFor()
+      check('PIN 在免询问档（只到 UAC）：特殊键里没有 Ctrl+Alt+Del', !await admin.getByRole('menuitem', { name: 'Ctrl+Alt+Del', exact: true }).isVisible())
+      await admin.keyboard.press('Escape')
+      await endHere()
+    }
+
+    // 第 9 小步：锁屏（只给 PIN、免同意名单；本机、服务器都到"锁屏"那一档）。锁屏时远程能看能操作（紫色测试画面、"对方电脑：锁屏"、输入文字不显示）；
+    // 远程打了字、解了锁：服务记下"远程替人解了锁"，结束时电脑前没人用就重新锁上（开发模式只写日志）、给电脑前的人留话。
+    // 解锁之后电脑前的人动了键鼠：不重新锁，留话说"你回来用了电脑"。锁着的时候电脑前的人动了键鼠：远程还能看，操作停一下（LocalUser）
+    await restartWithCeiling('lock')
+    await deviceSettings({ secureDesktopLevel: 'Follow' })
+    // 第 8 小步：Ctrl+Alt+Del。PIN 控制、本机和服务器都到"锁屏"档：平常桌面上画出新画面、回执以后特殊键菜单里才有；点了以后服务按自己手里的上限再核一遍、
     // 用自己的身份发（开发模式只往键鼠日志里写一行 sas，服务日志里写一行）。UAC 界面的标签上也有这个按钮（两秒里只认一次）
     {
       const sasMark = agent.out.length
@@ -1587,10 +1607,10 @@ async function moveOnCanvas(page, fx, fy) {
       }, 10000, 300)
       if (menuReady) await sasItem.click()
       const sasLine = !!await until(() => inputs(agent).slice(sasFrom).some((e) => e.t === 'sas'), 5000)
-      check('PIN 控制、本机"免询问"档：特殊键菜单里有 Ctrl+Alt+Del，点了以后键鼠日志里有一行 sas、服务日志里有"开发模式，没有真发"',
+      check('PIN 控制、"锁屏"档：特殊键菜单里有 Ctrl+Alt+Del，点了以后键鼠日志里有一行 sas、服务日志里有"开发模式，没有真发"',
         menuReady && sasLine && agent.out.slice(sasMark).includes('Ctrl+Alt+Del（开发模式，没有真发）'),
         { menuReady, sasLine, agent: agent.out.slice(sasMark).match(/Ctrl\+Alt\+Del[^\r\n]*/g) ?? [] })
-      setDesktop({ name: 'Winlogon' })
+      setDesktop({ name: 'Winlogon', consentRunning: true })
       const labelSas = admin.locator('[data-testid=secure-prompt-sas]')
       const labelReady = await followed() && !!await until(() => labelSas.isVisible(), 8000)
       await sleep(2100) // 两秒里只认一次
@@ -1601,11 +1621,6 @@ async function moveOnCanvas(page, fx, fy) {
       await endHere()
     }
 
-    // 第 9 小步：锁屏（只给 PIN、免同意名单；本机、服务器都到"锁屏"那一档）。锁屏时远程能看能操作（紫色测试画面、"对方电脑：锁屏"、输入文字不显示）；
-    // 远程打了字、解了锁：服务记下"远程替人解了锁"，结束时电脑前没人用就重新锁上（开发模式只写日志）、给电脑前的人留话。
-    // 解锁之后电脑前的人动了键鼠：不重新锁，留话说"你回来用了电脑"。锁着的时候电脑前的人动了键鼠：远程还能看，操作停一下（LocalUser）
-    await restartWithCeiling('lock')
-    await deviceSettings({ secureDesktopLevel: 'Follow' })
     const lockLabel = admin.locator('[data-testid=remote-lock-screen]')
     const purple = () => admin.evaluate(() => {
       const canvas = document.querySelector('[data-testid=remote-canvas]')
@@ -1617,12 +1632,17 @@ async function moveOnCanvas(page, fx, fy) {
       await startPin('Control', { locked: true })
       return !!await until(async () => await lockLabel.isVisible() && await purple() && await admin.locator('[data-testid=remote-type]').isVisible(), 10000)
     }
+    /** 被控端（服务、工作进程、界面进程）说的和锁屏有关的话，检查失败时打出来看 */
+    const lockLines = (mark) => agent.out.slice(mark).match(/[^\r\n]*(锁|lock|Lock|没让|出错|租约|暂停)[^\r\n]*/g) ?? []
+    let unlockDetail = null
     const remoteUnlock = async (mark) => {
       const from = inputs(agent).length
       await sendRaw(admin, [0x18, ...Buffer.from('lockpw')])
       const typed = !!await until(() => texts(inputs(agent).slice(from)).some((t) => t.includes('lockpw')), 5000)
+      await sleep(300)
       setDesktop()
       const noted = !!await until(() => agent.out.slice(mark).includes('远程替人解了锁'), 5000)
+      unlockDetail = { typed, noted }
       return typed && noted
     }
 
@@ -1632,7 +1652,7 @@ async function moveOnCanvas(page, fx, fy) {
     const passwordBox = await admin.locator('[data-testid=remote-text] input[type=password], input[data-testid=remote-text][type=password]').count() > 0
     const unlocked = lockedShown && await remoteUnlock(relockMark)
     check('PIN 在"锁屏"档：锁屏时看到紫色测试画面和"对方电脑：锁屏"，输入文字的框不显示打的字；远程打字后解了锁，被控端和服务都记下"远程替人解了锁"',
-      lockedShown && passwordBox && unlocked, { lockedShown, passwordBox, unlocked, agent: agent.out.slice(relockMark).match(/(桌面|远程)[^\r\n]*锁[^\r\n]*/g) ?? [] })
+      lockedShown && passwordBox && unlocked, { lockedShown, passwordBox, unlocked, unlockDetail, agent: lockLines(relockMark) })
     await endHere()
     const relocked = !!await until(() => agent.out.slice(relockMark).includes('重新锁屏（开发模式，没有真锁）')
       && agent.out.slice(relockMark).includes('给电脑前的人的提示：刚才你锁屏的时候'), 8000)

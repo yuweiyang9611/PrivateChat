@@ -280,7 +280,7 @@ public class DesktopWatchTests
         Assert.True(rig.CanApply(item));
         Assert.DoesNotContain(rig.Notes, n => n.Contains("重新算一段", StringComparison.Ordinal));
 
-        rig.Probe.Next = Normal with { Name = "Winlogon" };
+        rig.Probe.Next = Normal with { Name = "Winlogon", ConsentRunning = true };
         rig.Look();
         Assert.Equal(RemoteDesktopKind.SecurePrompt, rig.Gate.Kind);
         releases = rig.Releases;

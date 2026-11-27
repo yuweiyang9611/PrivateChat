@@ -4,8 +4,8 @@ namespace PrivateChat.Agent.Platform;
 /// 服务收到的"会话锁定 / 解锁"通知（SCM 的 SERVICE_CONTROL_SESSIONCHANGE，7 = 锁定、8 = 解锁），按 Windows 会话记一个"按锁屏算"的标志：
 /// - 锁定通知一到就按锁屏算（WTS 的锁屏标志、输入桌面可能还没跟上）；
 /// - 只有收到解锁通知、而且会话自己的锁屏标志也说没锁（WTSSessionInfoEx）才放开：两样都对上才算"确认解锁了"，没确认就一直按锁屏算；
-/// - 服务（这个进程）第一次问到某个会话时先对一下现在的锁屏标志：没锁就不按锁屏算，锁着或问不到就按锁屏算，等确认没锁再放开
-///   （服务刚起来、错过了之前的锁定通知也不会漏）；
+/// - 服务（这个进程）第一次问到某个会话时先对一下现在的锁屏标志：没锁就不按锁屏算；锁着或问不到就按锁屏算，要等之后的解锁通知加锁屏标志
+///   一起确认了才放开（服务刚起来、错过了之前的锁定通知也不会漏，光看锁屏标志不放开）；
 /// - 每变一次代数（Generation）加一，只增不减：工作进程只认比自己手里新的（通知晚到、乱序都不会把已经锁上的又放开）。
 /// 工作进程里的 DesktopGate 按这个标志把平常桌面、UAC 都当锁屏（见 <see cref="Session.DesktopGate.HoldLock"/>）；
 /// 服务自己批 UAC 的画面、Ctrl+Alt+Del 时也看它。
@@ -96,7 +96,7 @@ internal static class SessionLockNotice
         if (States.TryGetValue(session, out var state)) return state;
         // 第一次问到这个会话：对一下现在的锁屏标志（服务刚起来，之前的通知收不到）
         var unlocked = SafeLockFlag(session) == ConsoleSession.LockState.Unlocked;
-        state = new State { Generation = ++_generation, Held = !unlocked, UnlockSeen = true };
+        state = new State { Generation = ++_generation, Held = !unlocked, UnlockSeen = false };
         States[session] = state;
         return state;
     }

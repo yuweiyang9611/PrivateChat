@@ -25,9 +25,18 @@ internal static partial class HelperProcess
         if (headlessDir is not null) Console.OutputEncoding = System.Text.Encoding.UTF8;
         AgentLog.Init(dataDir, console: headlessDir is not null, fileName: "helper.log");
         AgentLog.Info($"界面进程启动（进程 {Environment.ProcessId}，会话 {ConsoleSession.CurrentProcessSession()}）");
-        if (headlessDir is not null) return RunHeadless(pipe, servicePid, new HeadlessUi(headlessDir, null, consent));
+        if (headlessDir is not null)
+        {
+            if (!HeadlessAllowed(servicePid))
+            {
+                AgentLog.Error("无界面的界面进程只给开发模式用（测试钩子没开、或者起它的是真服务），不启动", new InvalidOperationException("--headless-ui"));
+                return 1;
+            }
+            return RunHeadless(pipe, servicePid, new HeadlessUi(headlessDir, null, consent));
+        }
         ApplicationConfiguration.Initialize();
         using var tray = new TrayUi(dataDir, serviceMode: true);
+        StartPresence();
         PipeChannel channel;
         try
         {
@@ -130,11 +139,11 @@ internal static partial class HelperProcess
                 return null;
             }
             case "readClipboard":
-                return new JsonObject { ["text"] = await ui.ReadClipboardAsync() };
+                return await ReadClipboardAsync(ui, message);
             case "writeClipboard":
                 await WriteClipboardAsync(ui, message);
                 return [];
-            case "clipboardEpoch" or "lock" or "lastInput" or "showRemoteNotice":
+            case "clipboardEpoch" or "lock" or "lastInput" or "presence" or "showRemoteNotice":
                 return await HandleLockScreen(ui, cmd, message);
             case "quit":
                 quit();

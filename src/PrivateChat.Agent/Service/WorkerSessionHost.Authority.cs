@@ -6,19 +6,28 @@ using PrivateChat.Contracts.Remote;
 namespace PrivateChat.Agent.Service;
 
 /// <summary>
-/// 服务这边自己说了算的几样（工作进程说的只作参考，不能靠它放宽）：
-/// - 批安全界面、锁屏上的每一帧画面（secureFrame）：按服务手里的上限；UAC 那种还要服务这边也看到会话没锁（锁屏通知、锁屏标志）；
-///   先停一下（和服务器的连接断了）时一律不批。
-/// - 工作进程报的桌面状态（desktop）记下最后一次的编号和样子：剪贴板、Ctrl+Alt+Del 的请求要带着同一个编号，样子也要对（平常桌面、能操作）。
-///   换了界面就让界面进程那边还排着的剪贴板写入作废。
+/// 服务这边自己说了算的几样（工作进程说的只作参考，只能让服务更小心）：
+/// - 批每一帧画面（secureFrame，平常桌面的也批：服务已经收到锁定通知、工作进程还没收到的那一下，幕布可能还被认成平常桌面）：
+///   按服务手里的上限、服务自己看到的控制台（是不是这个会话、Active、还是起工作进程时的那一次登录）和锁屏（锁定通知、锁屏标志）。
+/// - 暂停（和服务器的连接断了，见 AgentService.SecureDesktop）：服务这一级的代数 + 暂停，每变一次编号加一经管道送过去；
+///   每秒再送一次当"租约"，工作进程 4 秒收不到就自己当作暂停（服务卡住、管道堵住也不会一直用着旧的权限）。
+/// - 剪贴板：控制模式、远程还在、带的桌面状态编号是最后报的那次而且是平常桌面上能操作、服务自己看到没锁；放行时取作废编号，跟着请求走。
 /// - 勾选"也允许处理管理员确认"的是哪个人、哪一次登录：起工作进程时控制台换了人就不认。
 /// </summary>
 internal sealed partial class WorkerSessionHost
 {
+    /// <summary>工作进程多久收不到"租约"就当作暂停（SessionRunner 里同一个数）。</summary>
+    internal const int LeaseMs = 4000;
+
     private bool _suspended;
+    private long _authorityGeneration = -1;
+    private long _authoritySeq;
+    private bool _closing;
     private IConsoleState _console = WindowsConsoleState.Instance;
+    private DateTime? _launchLogon;
     private int _desktopSequence = -1;
     private (RemoteDesktopKind Kind, bool See, bool Operate)? _desktopState;
+    private volatile bool _workerAlive;
 
     /// <summary>起工作进程之前：点同意的远程勾了"也允许处理管理员确认"，要是控制台现在不是勾的那个人那一次登录，就不认这个勾选。</summary>
     private void CheckConsentBinding(uint session)
@@ -34,38 +43,86 @@ internal sealed partial class WorkerSessionHost
         AgentLog.Warn($"远程 {Id}：勾选\"也允许处理管理员确认\"的不是现在控制台上的这个人（或者这一次登录），这次远程不能处理管理员确认");
     }
 
-    /// <summary>和服务器的连接断了（重连后补发的请求用上之前）：安全界面、锁屏先都不给。</summary>
-    public async Task SuspendSecureAsync(bool on)
+    /// <summary>
+    /// 服务这一级的代数和暂停（AgentService 拿着自己的锁调；建远程时也调一次，继承当时的状态）。旧的代数不认；同一代只认变化。
+    /// </summary>
+    public void SetAuthority(long generation, bool suspended)
     {
         PipePeer? peer;
+        JsonObject message;
         lock (_authority)
         {
-            if (_suspended == on) return;
-            _suspended = on;
+            if (generation < _authorityGeneration || (generation == _authorityGeneration && suspended == _suspended)) return;
+            var changed = suspended != _suspended;
+            _authorityGeneration = generation;
+            _suspended = suspended;
+            _authoritySeq++;
+            message = AuthorityMessage();
             peer = _peer;
+            if (!changed) return;
         }
-        AgentLog.Info(on ? $"远程 {Id}：和服务器的连接断了，安全界面、锁屏先暂停" : $"远程 {Id}：重连后补发的请求用上了，安全界面、锁屏照常");
-        if (peer is null) return;
-        try { await peer.CallAsync("suspend", new JsonObject { ["on"] = on }, CallTimeout, _cts.Token); }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            AgentLog.Warn($"工作进程没有确认暂停安全界面：{ex.Message}");
-            if (on) Finish("工作进程没有确认暂停安全界面");
-        }
+        AgentLog.Info(suspended ? $"远程 {Id}：和服务器的连接断了，安全界面、锁屏先暂停（第 {generation} 代）"
+            : $"远程 {Id}：重连后补发的请求用上了，安全界面、锁屏照常（第 {generation} 代）");
+        if (peer is not null) _ = SendAuthorityAsync(peer, message);
     }
 
-    /// <summary>这一帧安全界面、锁屏的画面（或声音）能不能发。</summary>
+    /// <summary>拿着 _authority 调。</summary>
+    private JsonObject AuthorityMessage() => new() { ["seq"] = _authoritySeq, ["suspended"] = _suspended };
+
+    private async Task SendAuthorityAsync(PipePeer peer, JsonObject message)
+    {
+        try { await peer.NotifyAsync("authority", message, _cts.Token); }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (Exception ex) { AgentLog.Warn($"远程 {Id}：权限状态没送到工作进程：{ex.Message}"); }
+    }
+
+    /// <summary>每秒把现在的权限状态再送一次（工作进程拿它续租约）。</summary>
+    private async Task LeaseLoopAsync(PipePeer peer, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                JsonObject message;
+                lock (_authority) message = AuthorityMessage();
+                await SendAuthorityAsync(peer, message);
+                await Task.Delay(1000, ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// 这一帧画面（或声音）能不能发：服务自己看控制台、登录、锁屏，再按自己手里的上限批。
+    /// 平常桌面：会话没锁、服务没收到锁定通知（锁着的话要这次远程本来就能看锁屏）；UAC：还要没暂停、能看 UAC；锁屏：没暂停、能看锁屏。
+    /// </summary>
     private bool ApprovesFrame(RemoteDesktopKind kind)
     {
+        bool approved;
         lock (_authority)
         {
-            if (_finished.Task.IsCompleted || _suspended || kind is not (RemoteDesktopKind.SecurePrompt or RemoteDesktopKind.LockScreen)) return false;
-            if (!DesktopPolicy.Decide(kind, Request.Mode, Request.Consent, _grant).See) return false;
-            // UAC 只给没锁的会话：服务收到了锁定通知（还没确认解锁）、或者锁屏标志不是"没锁"，都不批（那可能是锁屏，这次远程不一定能看）
-            return kind != RemoteDesktopKind.SecurePrompt
-                || !SessionLockNotice.IsHeld(_session) && _console.Info(_session).Lock == ConsoleSession.LockState.Unlocked;
+            approved = Approves(kind);
+            if (approved && kind is RemoteDesktopKind.SecurePrompt or RemoteDesktopKind.LockScreen) _audit.Approved(kind);
         }
+        return approved;
+    }
+
+    /// <summary>拿着 _authority 调。</summary>
+    private bool Approves(RemoteDesktopKind kind)
+    {
+        if (_finished.Task.IsCompleted || _closing || _cts.IsCancellationRequested) return false;
+        if (_console.ActiveId() != _session) return false;
+        var info = _console.Info(_session);
+        if (info.ConnectState != ConsoleOwnership.Active || info.LogonTime != _launchLogon) return false;
+        var lockedOrUnsure = SessionLockNotice.IsHeld(_session) || info.Lock != ConsoleSession.LockState.Unlocked;
+        var lockScreen = !_suspended && DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, Request.Mode, Request.Consent, _grant).See;
+        return kind switch
+        {
+            RemoteDesktopKind.Normal => !lockedOrUnsure || lockScreen,
+            RemoteDesktopKind.SecurePrompt => !_suspended && !lockedOrUnsure && DesktopPolicy.Decide(kind, Request.Mode, Request.Consent, _grant).See,
+            RemoteDesktopKind.LockScreen => lockScreen,
+            _ => false,
+        };
     }
 
     private void OnDesktopReport(JsonObject message)
@@ -73,31 +130,35 @@ internal sealed partial class WorkerSessionHost
         var sequence = message["generation"]!.GetValue<int>();
         var kind = (RemoteDesktopKind)message["kind"]!.GetValue<int>();
         DesktopAccess access;
-        bool invalidate;
         lock (_authority)
         {
             access = DesktopPolicy.Decide(kind, Request.Mode, Request.Consent, _grant);
             if (_suspended && kind != RemoteDesktopKind.Normal) access = DesktopAccess.None;
-            if (!AuditFields.Next(_desktopSequence, sequence)) invalidate = false;
-            else
+            if (AuditFields.Next(_desktopSequence, sequence))
             {
                 _desktopSequence = sequence;
                 var state = (kind, access.See && message["see"]!.GetValue<bool>(), access.Operate && message["operate"]?.GetValue<bool>() == true);
-                invalidate = state != (RemoteDesktopKind.Normal, true, true);
+                // 不在平常桌面上能操作了：界面进程那边还排着没做的剪贴板读写作废（在锁里换编号：放行时取的编号和它排好先后）
+                if (state != (RemoteDesktopKind.Normal, true, true)) ui.InvalidateClipboard();
                 _desktopState = state;
             }
         }
-        // 不在平常桌面上能操作了：界面进程那边还排着没写的剪贴板作废
-        if (invalidate) ui.InvalidateClipboard();
         _audit.Desktop(sequence, kind, access.See && message["see"]!.GetValue<bool>(), access.Operate && message["operate"]?.GetValue<bool>() == true);
     }
 
-    /// <summary>剪贴板请求：控制模式、这次远程还在、带的桌面状态编号就是最后报的那次、那次是平常桌面上能操作。</summary>
-    private bool ClipboardAllowed(JsonObject message)
+    /// <summary>
+    /// 剪贴板请求：控制模式、这次远程还在、带的桌面状态编号就是最后报的那次、那次是平常桌面上能操作，服务自己看到控制台是这个会话、没锁、
+    /// 没收到锁定通知。放行时的作废编号（epoch）跟着请求交给界面进程。
+    /// </summary>
+    private bool ClipboardAllowed(JsonObject message, out int epoch)
     {
         lock (_authority)
-            return !_finished.Task.IsCompleted && Request.Mode == RemoteSessionMode.Control
-                && message["desktop"]?.GetValue<int>() is { } sequence && sequence == _desktopSequence
-                && _desktopState == (RemoteDesktopKind.Normal, true, true);
+        {
+            epoch = ui.ClipboardEpoch;
+            if (_finished.Task.IsCompleted || _closing || Request.Mode != RemoteSessionMode.Control) return false;
+            if (message["desktop"]?.GetValue<int>() is not { } sequence || sequence != _desktopSequence || _desktopState != (RemoteDesktopKind.Normal, true, true)) return false;
+            if (_console.ActiveId() != _session || SessionLockNotice.IsHeld(_session)) return false;
+            return _console.Info(_session).Lock == ConsoleSession.LockState.Unlocked;
+        }
     }
 }

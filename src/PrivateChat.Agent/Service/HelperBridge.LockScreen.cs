@@ -1,35 +1,33 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using PrivateChat.Agent.Platform;
 
 namespace PrivateChat.Agent.Service;
 
 /// <summary>
-/// 锁屏那一步要界面进程（登录用户的身份）做的：锁屏（LockWorkStation）、问多久没人动键鼠（GetLastInputInfo）、给电脑前的人看一段话。
-/// 那段话先存在数据目录里（notice.json），那个会话里的界面进程说"看过了"（点了"知道了"）才删；界面进程重连、服务重启后再补发，只发给那个会话。
-/// 剪贴板：界面进程那边还排着没写的剪贴板，换了界面（不在平常桌面上能操作了）就作废（clipboardEpoch）。
+/// 锁屏那一步要界面进程（登录用户的身份）做的：锁屏（LockWorkStation）、看电脑前的人有没有动真的键鼠（它自己的原始输入）、给电脑前的人看一段话。
+/// 那段话一段一个文件（notice-{Id}.json，绑着会话和那一次登录），那个会话、那一次登录里的界面进程说"看过了"才删那一个；
+/// 界面进程重连、服务重启后再补发。剪贴板：每次读写都带着服务放行时的作废编号，界面进程真读写之前再对一次（换了界面就作废）。
 /// </summary>
 internal sealed partial class HelperBridgeUi
 {
-    private const string NoticeFile = "notice.json";
     private int _clipboardEpoch;
-    private int _noticeSending;
+    private readonly HashSet<Guid> _noticeSending = [];
 
-    /// <summary>服务的数据目录（存要给电脑前的人看的那段话）。</summary>
+    /// <summary>服务的数据目录（存要给电脑前的人看的那几段话）。</summary>
     public string DataDir { get; init; } = ServicePaths.DataDir;
 
-    private sealed record SavedNotice(uint Session, string Text);
-
-    /// <summary>界面进程还排着、没写进去的剪贴板都作废（之后发的不受影响）。</summary>
-    public void InvalidateClipboard()
+    /// <summary>界面进程还排着、没读写的剪贴板都作废（之后放行的不受影响）。返回新的编号。</summary>
+    public int InvalidateClipboard()
     {
         var epoch = Interlocked.Increment(ref _clipboardEpoch);
         Notify("clipboardEpoch", new JsonObject { ["epoch"] = epoch });
+        return epoch;
     }
 
-    private int ClipboardEpoch => Volatile.Read(ref _clipboardEpoch);
+    /// <summary>现在的作废编号（放行一次剪贴板读写时取，跟着请求走）。</summary>
+    public int ClipboardEpoch => Volatile.Read(ref _clipboardEpoch);
 
-    /// <summary>请 session 会话里的界面进程锁屏。不在那个会话、没回话、失败都是 false。</summary>
+    /// <summary>请 session 会话里的界面进程锁屏。不在那个会话、没回话、失败都是 false（成功也只是"发起了"，要服务自己看到锁上才算）。</summary>
     public async Task<bool> LockAsync(uint session)
     {
         if (PeerIn(session) is not { } peer) return false;
@@ -41,7 +39,7 @@ internal sealed partial class HelperBridgeUi
         }
     }
 
-    /// <summary>session 会话里多久没人动键鼠了（毫秒；界面进程不在那个会话里、问不到是 null）。</summary>
+    /// <summary>session 会话里多久没人动键鼠了（GetLastInputInfo，含注入的；毫秒；问不到是 null）。</summary>
     public async Task<long?> IdleMsAsync(uint session)
     {
         if (PeerIn(session) is not { } peer) return null;
@@ -49,36 +47,57 @@ internal sealed partial class HelperBridgeUi
         catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException) { return null; }
     }
 
-    /// <summary>给 session 会话里电脑前的人留一段话（先存下来，看过了才删）。</summary>
-    public void ShowRemoteNotice(string text, uint session)
+    /// <summary>session 会话里的界面进程看得到真键鼠没有、最近一次真键鼠是多少毫秒以前（没有过是 null）。界面进程不在、问不到：看不到。</summary>
+    public async Task<(bool Available, long? AgoMs)> PresenceAsync(uint session)
     {
-        try { File.WriteAllText(Path.Combine(DataDir, NoticeFile), JsonSerializer.Serialize(new SavedNotice(session, text))); }
+        if (PeerIn(session) is not { } peer) return (false, null);
+        try
+        {
+            var reply = await peer.CallAsync("presence", null, TimeSpan.FromSeconds(3), CancellationToken.None);
+            return (reply["available"]?.GetValue<bool>() == true, reply["agoMs"]?.GetValue<long>());
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException) { return (false, null); }
+    }
+
+    /// <summary>给 session 会话、logon 那一次登录里电脑前的人留一段话（先存下来，看过了才删这一段）。</summary>
+    public void ShowRemoteNotice(string text, uint session, DateTime? logon)
+    {
+        var notice = new NoticeRecord(Guid.NewGuid(), session, logon, text);
+        try { notice.Save(DataDir); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AgentLog.Warn($"存不下给电脑前的人的提示：{ex.Message}"); }
         AgentLog.Info($"给电脑前的人留了一段话（会话 {session}）：{text}");
         ReplayNotice(session);
     }
 
-    /// <summary>界面进程（重新）连上了：存着的那段话是给这个会话的就发过去。</summary>
+    /// <summary>界面进程（重新）连上了：存着的、给这个会话这一次登录的那几段都发过去（每段只在发着的时候发一次）。</summary>
     private void ReplayNotice(uint session)
     {
-        SavedNotice? notice;
-        try { notice = JsonSerializer.Deserialize<SavedNotice>(File.ReadAllText(Path.Combine(DataDir, NoticeFile))); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return; }
-        if (notice is null || notice.Session != session || PeerIn(session) is not { } peer) return;
-        if (Interlocked.Exchange(ref _noticeSending, 1) != 0) return;
-        _ = Task.Run(async () =>
+        if (PeerIn(session) is not { } peer) return;
+        var logon = ConsoleSession.Info(session).LogonTime;
+        foreach (var notice in NoticeRecord.All(DataDir))
         {
-            try
+            if (!notice.For(session, logon)) continue;
+            lock (_noticeSending)
+                if (!_noticeSending.Add(notice.Id)) continue;
+            _ = Task.Run(async () =>
             {
-                // 等电脑前的人解锁、点"知道了"：可能要很久
-                var reply = await peer.CallAsync("showRemoteNotice", new JsonObject { ["text"] = notice.Text }, TimeSpan.FromHours(12), CancellationToken.None);
-                if (reply["seen"]?.GetValue<bool>() == true) File.Delete(Path.Combine(DataDir, NoticeFile));
-            }
-            catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException or UnauthorizedAccessException)
-            {
-                AgentLog.Info($"给电脑前的人的提示还没看过，下次界面进程连上再给：{ex.Message}");
-            }
-            finally { Volatile.Write(ref _noticeSending, 0); }
-        });
+                try
+                {
+                    // 等电脑前的人解锁、点"知道了"：可能要很久
+                    var reply = await peer.CallAsync("showRemoteNotice", new JsonObject { ["notice"] = notice.Id.ToString("N"), ["text"] = notice.Text },
+                        TimeSpan.FromHours(12), CancellationToken.None);
+                    if (reply["seen"]?.GetValue<bool>() == true && reply["notice"]?.GetValue<string>() == notice.Id.ToString("N"))
+                        NoticeRecord.Delete(DataDir, notice.Id);
+                }
+                catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException or UnauthorizedAccessException)
+                {
+                    AgentLog.Info($"给电脑前的人的提示还没看过，下次界面进程连上再给：{ex.Message}");
+                }
+                finally
+                {
+                    lock (_noticeSending) _noticeSending.Remove(notice.Id);
+                }
+            });
+        }
     }
 }

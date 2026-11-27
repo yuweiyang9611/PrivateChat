@@ -454,6 +454,12 @@ public static class AgentHubEvents
     public const string Revoked = "Revoked";
     /// <summary>Agent → 服务端：上报版本、系统、显示器。</summary>
     public const string Report = "Report";
+    /// <summary>
+    /// Agent → 服务端（调用，回 int?）：这次远程现在在服务器上的档位（设备档位调低时已经一起降了）。被控端跑着远程时定期问一次，
+    /// 补上推送丢了的那一次调低（推送没有回执）。不是这台电脑的、已经结束的、没记档位的回 null。老服务器没有这个方法，被控端问一次出错就不再问；
+    /// 老被控端不调。
+    /// </summary>
+    public const string SessionLevel = "SessionLevel";
 }
 
 /// <summary>ExpiresInSeconds：等同意还剩几秒（相对时间，被控电脑的时钟不准也不影响）。</summary>

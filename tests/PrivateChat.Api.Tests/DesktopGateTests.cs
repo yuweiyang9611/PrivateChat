@@ -82,7 +82,8 @@ public class DesktopGateTests
     public void Winlogon_without_consent_waits_longer_and_lock_notice_overrides_stale_probes()
     {
         long now = 100;
-        var gate = Started(UacSeeOnly, clock: () => now);
+        // 认不出是 UAC 的 Winlogon 只给能看锁屏的远程：这里用能看锁屏的规矩
+        var gate = Started(kind => kind == RemoteDesktopKind.LockScreen ? (new DesktopAccess(true, false), RemoteDesktopReason.None) : UacSeeOnly(kind), clock: () => now);
         var securityScreen = Winlogon with { ConsentRunning = false };
         for (now = 150; now < 2150; now += 50)
         {
@@ -104,8 +105,9 @@ public class DesktopGateTests
         {
             now += 50;
             gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
+            // 按锁屏算（这里的规矩能看锁屏、不能操作）：一直是锁屏，不会因为看到的像 UAC 就给 UAC
             Assert.Equal(RemoteDesktopKind.LockScreen, gate.Kind);
-            Assert.False(gate.CanSee());
+            Assert.False(gate.Access.Operate);
         }
         gate.HoldLock(false);
         now += 50;

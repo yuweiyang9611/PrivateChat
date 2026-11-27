@@ -199,32 +199,37 @@ internal sealed partial class HelperBridgeUi : IAgentUi
         Notify("showBanner", new JsonObject { ["request"] = request is null ? null : PipePeer.With(request) });
     }
 
-    public Task<string?> ReadClipboardAsync() => ReadClipboardAsync(Peer);
+    public Task<string?> ReadClipboardAsync() => ReadClipboardAsync(Peer, null);
 
-    public Task WriteClipboardAsync(string text) => WriteClipboardAsync(text, Peer);
+    public Task WriteClipboardAsync(string text) => WriteClipboardAsync(text, Peer, ClipboardEpoch);
 
     /// <summary>只经 session 会话里的界面进程读（界面进程刚好换成了别的会话的就不读）。</summary>
-    public Task<string?> ReadClipboardAsync(uint session) => ReadClipboardAsync(PeerIn(session));
+    public Task<string?> ReadClipboardAsync(uint session) => ReadClipboardAsync(PeerIn(session), null);
+    /// <summary>同上，带着放行时取的作废编号：界面进程真读之前对一次，这中间换了界面就不读。</summary>
+    public Task<string?> ReadClipboardAsync(uint session, int epoch) => ReadClipboardAsync(PeerIn(session), epoch);
 
     /// <summary>只经 session 会话里的界面进程写。</summary>
-    public Task WriteClipboardAsync(string text, uint session) => WriteClipboardAsync(text, PeerIn(session));
+    public Task WriteClipboardAsync(string text, uint session) => WriteClipboardAsync(text, PeerIn(session), ClipboardEpoch);
+    /// <summary>同上，带着放行时取的作废编号（不在发出去的时候再取：那时可能已经换成了新的编号）。</summary>
+    public Task WriteClipboardAsync(string text, uint session, int epoch) => WriteClipboardAsync(text, PeerIn(session), epoch);
 
     private PipePeer? PeerIn(uint session)
     {
         lock (_gate) return _session == session ? _peer : null;
     }
 
-    private static async Task<string?> ReadClipboardAsync(PipePeer? peer)
+    private static async Task<string?> ReadClipboardAsync(PipePeer? peer, int? epoch)
     {
         if (peer is null) return null;
-        return (await peer.CallAsync("readClipboard", null, TimeSpan.FromSeconds(5), CancellationToken.None))["text"]?.GetValue<string>();
+        var body = epoch is { } e ? new JsonObject { ["epoch"] = e } : null;
+        return (await peer.CallAsync("readClipboard", body, TimeSpan.FromSeconds(5), CancellationToken.None))["text"]?.GetValue<string>();
     }
 
-    private async Task WriteClipboardAsync(string text, PipePeer? peer)
+    private static async Task WriteClipboardAsync(string text, PipePeer? peer, int epoch)
     {
         if (peer is null) return;
-        // 带上现在的作废编号：界面进程写之前对一次，之间换了界面（InvalidateClipboard）就不写
-        await peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text, ["epoch"] = ClipboardEpoch }, TimeSpan.FromSeconds(5), CancellationToken.None);
+        // 带上放行时的作废编号：界面进程写之前对一次，之间换了界面（InvalidateClipboard）就不写
+        await peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text, ["epoch"] = epoch }, TimeSpan.FromSeconds(5), CancellationToken.None);
     }
 }
 

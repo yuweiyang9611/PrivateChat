@@ -310,6 +310,13 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
     /// 免同意名单（Trusted）按无人值守（Unattended）告诉 Agent：已经装出去的 Agent 不认识新值——枚举按字符串传，
     /// 解析不了整条通知就丢了——而它只看 Active 决定要不要弹窗。
     /// </summary>
+    /// <summary>被控端问的：这台电脑上这次进行中的远程现在的档位（只降不升的那个；不是这台电脑的、已经结束的、没记档位的是 null）。</summary>
+    public Task<int?> SessionLevelAsync(Guid deviceId, Guid sessionId, CancellationToken ct)
+        => db.RemoteSessions.AsNoTracking()
+            .Where(s => s.Id == sessionId && s.TargetDeviceId == deviceId && s.EndedAt == null && s.State == RemoteSessionState.Active)
+            .Select(s => (int?)s.SecureDesktopLevel)
+            .FirstOrDefaultAsync(ct);
+
     private static AgentSessionRequest ToAgentRequest(RemoteSession s, string controllerName)
         => new(s.Id, controllerName, s.Mode,
             s.Consent == RemoteConsentType.Trusted ? RemoteConsentType.Unattended : s.Consent,

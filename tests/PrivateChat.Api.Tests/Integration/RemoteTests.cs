@@ -322,6 +322,28 @@ public class RemoteTests
     }
 
     [PgFact]
+    public async Task Agent_can_ask_for_the_current_level_of_its_own_active_session_only()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("1", "Windows", [], "service", [], 3));
+        var session = await StartAsync(x.BobClient, agent.DeviceId);
+        Assert.Null(await hub.Connection.InvokeAsync<int?>(AgentHubEvents.SessionLevel, session.Id));
+        (await agent.Http.PostJsonAsync($"/api/remote/sessions/{session.Id}/consent", new { accept = true })).EnsureSuccessStatusCode();
+        Assert.Equal(3, await hub.Connection.InvokeAsync<int?>(AgentHubEvents.SessionLevel, session.Id));
+        // 设备档位调低：进行中的这次跟着降（推送丢了也能问到）
+        (await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new { secureDesktopLevel = "UacWhenAsked" })).EnsureSuccessStatusCode();
+        Assert.Equal(1, await hub.Connection.InvokeAsync<int?>(AgentHubEvents.SessionLevel, session.Id));
+        // 别的电脑问不到；结束了的问不到
+        var other = await RegisterAsync(x, x.BobClient);
+        await using var otherHub = await OnlineAsync(x, other);
+        Assert.Null(await otherHub.Connection.InvokeAsync<int?>(AgentHubEvents.SessionLevel, session.Id));
+        (await x.BobClient.PostJsonAsync($"/api/remote/sessions/{session.Id}/end", new { })).EnsureSuccessStatusCode();
+        Assert.Null(await hub.Connection.InvokeAsync<int?>(AgentHubEvents.SessionLevel, session.Id));
+    }
+
+    [PgFact]
     public async Task Failed_session_update_rolls_back_the_device_patch_and_sends_no_end()
     {
         await using var x = await SetupAsync();

@@ -6,16 +6,19 @@ namespace PrivateChat.Api.Tests;
 public class SecureAttentionTests
 {
     [Theory]
-    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Prompt, 1, true, true)]
-    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Prompt, 2, false, false)]
+    // Ctrl+Alt+Del 出来的界面认不出是不是 UAC：只给能在 UAC 和锁屏上都操作的（PIN、免同意、档位 3），点同意的勾了也不给
+    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Prompt, 1, true, false)]
+    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Prompt, 3, true, false)]
     [InlineData(RemoteSessionMode.Control, RemoteConsentType.Trusted, 1, true, false)]
-    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Unattended, 2, false, true)]
-    [InlineData(RemoteSessionMode.View, RemoteConsentType.Unattended, 2, false, false)]
+    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Unattended, 2, false, false)]
+    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Unattended, 3, false, true)]
+    [InlineData(RemoteSessionMode.Control, RemoteConsentType.Trusted, 3, false, true)]
+    [InlineData(RemoteSessionMode.View, RemoteConsentType.Unattended, 3, false, false)]
     public void Needs_both_the_operating_grant_and_the_sas_feature(RemoteSessionMode mode, RemoteConsentType consent,
         int level, bool checkedLocally, bool available)
     {
         var request = new AgentSessionRequest(Guid.NewGuid(), "家人", mode, consent, DateTimeOffset.UtcNow, true, 0, level, checkedLocally);
-        var grant = SecureDesktopGrant.ForSession(request, SecureDesktopLevel.UacAlways);
+        var grant = SecureDesktopGrant.ForSession(request, SecureDesktopLevel.LockScreen);
         Assert.True(grant.CapOperate);
         Assert.False(SecureAttention.Granted(request, grant));
         Assert.False(SecureAttention.Granted(request, grant with { CanSendSas = true, CapOperate = false }));

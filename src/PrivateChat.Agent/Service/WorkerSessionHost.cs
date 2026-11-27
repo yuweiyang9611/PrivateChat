@@ -84,8 +84,13 @@ internal sealed partial class WorkerSessionHost(
                 return;
             }
             _session = session;
+            var template = startInfo();
+            _console = ConsoleState.For(template.TestDesktopPath, template.UsePattern);
+            _launchLogon = _console.Info(session).LogonTime;
+            _dryInputPath = template.DryInputPath;
             CheckConsentBinding(session);
             SessionLockNotice.Changed += OnSessionLock;
+            RelockAtStart.WorkerStartedSinceServiceStart = true;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
@@ -111,18 +116,21 @@ internal sealed partial class WorkerSessionHost(
             {
                 _peer = peer;
                 var (lockGeneration, lockHeld) = SessionLockNotice.Current(session);
-                start = startInfo() with
+                start = template with
                 {
-                    Request = Request, Grant = _grant, LockGeneration = lockGeneration, LockHeld = lockHeld, SecureSuspended = _suspended,
+                    Request = Request, Grant = _grant, LockGeneration = lockGeneration, LockHeld = lockHeld,
+                    AuthoritySeq = _authoritySeq, SecureSuspended = _suspended,
                 };
             }
-            _dryInputPath = start.DryInputPath;
-            _console = ConsoleState.For(start.TestDesktopPath);
             _audit.Start(start.Grant!);
             var receive = peer.RunAsync(ct);
             await peer.CallAsync("start", PipePeer.With(start), CallTimeout, ct);
+            _workerAlive = true;
+            _ = LeaseLoopAsync(peer, ct);
+            StartLockWatch(_console, ConsoleState.Presence(ui, start.TestDesktopPath));
             var exited = process.WaitForExitAsync(ct);
             await Task.WhenAny(receive, exited);
+            _workerAlive = false;
             // 正常结束时工作进程先报 finished（通知）再退出；没报就没了 = 意外
             Finish(process.HasExited ? $"工作进程意外退出（退出码 {process.ExitCode}）" : "和工作进程的管道断了");
         }
@@ -157,17 +165,24 @@ internal sealed partial class WorkerSessionHost(
             case "desktop":
                 OnDesktopReport(message);
                 return [];
-            case "unlockedByRemote" or "unlockedLocally" or "physicalInput":
-                OnLockScreenEvent(cmd, message);
+            case "lockOperating":
+                return OnLockOperating();
+            case "lockOperated":
+                OnLockOperated(message);
                 return null;
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
             case "readClipboard":
-                return new JsonObject { ["text"] = ClipboardAllowed(message) && OwnsConsole() ? await ui.ReadClipboardAsync(_session) : null };
+            {
+                var allowed = ClipboardAllowed(message, out var epoch) && OwnsConsole();
+                return new JsonObject { ["text"] = allowed ? await ui.ReadClipboardAsync(_session, epoch) : null };
+            }
             case "writeClipboard":
-                if (ClipboardAllowed(message) && OwnsConsole()) await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "", _session);
+            {
+                if (ClipboardAllowed(message, out var epoch) && OwnsConsole()) await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "", _session, epoch);
                 return [];
+            }
             default:
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
         }
@@ -188,11 +203,27 @@ internal sealed partial class WorkerSessionHost(
     public async ValueTask DisposeAsync()
     {
         SessionLockNotice.Changed -= OnSessionLock;
+        // 先不批新的画面、剪贴板、锁屏上的操作；再请工作进程停下键鼠（quiesce：它报最后一次锁屏上的操作），然后服务按自己看到的决定要不要锁回去，
+        // 最后才叫它整个停下（stop 里带上结果，它写进最后的遥测）
+        lock (_authority) _closing = true;
+        if (_peer is { } quiet && _workerAlive)
+        {
+            try
+            {
+                var reply = await quiet.CallAsync("quiesce", null, TimeSpan.FromSeconds(5), CancellationToken.None);
+                if (reply["lastOperatedAt"]?.GetValue<long>() is { } at) OnLockOperated(new JsonObject { ["at"] = at });
+            }
+            catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程先停下键鼠没回音：{ex.Message}"); }
+        }
+        var (unlockedByRemote, relocked) = await FinishLockScreenAsync();
         lock (_authority) _grant = SecureDesktopGrant.None;
-        JsonObject? stopped = null;
         if (_peer is { } peer)
         {
-            try { stopped = await peer.CallAsync("stop", null, TimeSpan.FromSeconds(8), CancellationToken.None); }
+            try
+            {
+                await peer.CallAsync("stop", new JsonObject { ["unlockedByRemote"] = unlockedByRemote, ["relocked"] = relocked },
+                    TimeSpan.FromSeconds(8), CancellationToken.None);
+            }
             catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程停下没回音：{ex.Message}"); }
         }
         await _cts.CancelAsync();
@@ -210,7 +241,6 @@ internal sealed partial class WorkerSessionHost(
         if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
         _audit.End();
-        await FinishLockScreenAsync(stopped);
         _cts.Dispose();
     }
 }

@@ -271,6 +271,28 @@ public sealed class RealtimePublisher : IDisposable
         }
     }
 
+    /// <summary>
+    /// 留着准备补发的画面包都不要了（服务模式收紧了能看的界面：之前的包不能因为对面要重发又发出去）。自己留的清掉；库自己留的
+    /// （MediaStream._resendBuffer）这个版本没有清的办法，换成一个新的空的（拿不到就算了，记一次日志：库留的最多两秒）。
+    /// </summary>
+    public void ForgetSentPackets()
+    {
+        lock (_send) Array.Clear(_sent);
+        try
+        {
+            var field = typeof(MediaStream).GetField("_resendBuffer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (field?.GetValue(_video) is { } buffer && buffer.GetType().GetConstructor(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, Type.EmptyTypes) is { } ctor)
+            {
+                lock (_send) field.SetValue(_video, ctor.Invoke(null));
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is MemberAccessException or System.Reflection.TargetException or ArgumentException or InvalidOperationException) { }
+        if (Interlocked.Exchange(ref _libraryResendWarned, 1) == 0) AgentLog.Warn("快速线路：清不掉库自己留着补发的包（最多两秒内对面要重发时还会发出去）");
+    }
+
+    private int _libraryResendWarned;
+
     /// <summary>对面报丢的包里，库已经不留的那些（notKept）：这里还留着、也不太旧的就按原样再发一次。</summary>
     private void OnNack(IReadOnlyList<ushort> lost, IReadOnlyList<ushort> notKept)
     {

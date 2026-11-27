@@ -113,6 +113,20 @@ public sealed class InputPump
     /// </summary>
     public Func<string?>? Target { get; init; }
 
+    /// <summary>
+    /// 锁外、每个输入之前调（可以等一会儿，比如问服务）：返回 false 就丢掉这个输入。不给 = 都行。
+    /// </summary>
+    public Func<InputItem, bool>? BeforeApply { get; init; }
+
+    /// <summary>
+    /// 拿着 gateLock 调：全部松开能不能在这个线程现在挂着的桌面上发（第二个参数：现在允许操作的桌面，<see cref="Target"/> 给的）。
+    /// 给了 <see cref="Target"/> 时一定要给：挂上之后再在锁里对一次，不允许的先欠着（松开也可能把撤销之前按下的那一下点完）。
+    /// </summary>
+    public Func<string?, string?, bool>? ReleaseAllowed { get; init; }
+
+    /// <summary>已经取走的文字格子里换成这个（别让队尾的格子一直留着打过的字，可能是密码）。</summary>
+    private static readonly InputItem Consumed = new(new ControlFrame.ReleaseAll(), int.MinValue);
+
     /// <summary>队列满了、或者排着的文字太多了，丢掉了一段文字（又收下一个输入之前只说一次）。在调 Post 的线程上触发。</summary>
     public event Action? Overflowed;
     /// <summary>队列一直满着 2 秒（这个线程卡住了）：只触发一次。在调 Post 的线程上触发。</summary>
@@ -320,7 +334,11 @@ public sealed class InputPump
         Interlocked.Decrement(ref _count);
         item = Volatile.Read(ref slot.Item);
         // 文字的格子不会被换掉（满了时只换队尾的移动）
-        if (item.Frame is ControlFrame.Text t && t.Value.Length > 0) Interlocked.Add(ref _textQueued, -t.Value.Length);
+        if (item.Frame is ControlFrame.Text t)
+        {
+            if (t.Value.Length > 0) Interlocked.Add(ref _textQueued, -t.Value.Length);
+            Volatile.Write(ref slot.Item, Consumed);
+        }
         // 排得深了（这边跟不上）：连着的移动只留最后一个
         while (item.Frame is ControlFrame.MouseMove && Volatile.Read(ref _count) > CoalesceDepth
                && _queue.TryPeek(out var next) && Volatile.Read(ref next.Item).Frame is ControlFrame.MouseMove
@@ -360,6 +378,7 @@ public sealed class InputPump
             GiveWay();
             _busySince = Now();
         }
+        if (BeforeApply is { } before && !before(item)) return false;
         if (Target is not null && !Follow(attacher))
         {
             // 没挂上（输入桌面刚换了、不让去）：这个输入丢掉；松开的话按着的那个还记着，过一会儿全部松开再发
@@ -436,17 +455,30 @@ public sealed class InputPump
     private void Release(IDesktopAttacher attacher)
     {
         _releaseNow = false;
-        // 允许操作的安全桌面上也能全部松开（按着 Ctrl 进了 UAC 提示，在那上面松开）；Default 一直可以
+        // 允许操作的安全桌面上也能全部松开（按着 Ctrl 进了 UAC 提示，在那上面松开）；平常的桌面上看 ReleaseAllowed（现在确实是平常的桌面才行）。
+        // 哪里都不让操作了：先回到原来的桌面（别留在 Winlogon 上）
         string? target = null;
         if (Target is { } current)
+        {
             lock (_gateLock) target = current();
+            if (target is null) attacher.ReturnToOriginal();
+        }
         if (!attacher.EnsureAttached(n => _allowDesktop(n) || (target is not null && SameDesktop(n, target))))
         {
             Defer($"全部松开先等一下：{attacher.Problem ?? "这个线程不在输入桌面上"}");
             return;
         }
         bool sent;
-        lock (_gateLock) sent = _apply(ReleaseFrame) != InputApplied.Failed;
+        lock (_gateLock)
+        {
+            // 挂上以后在锁里再对一次：输入桌面就是挂着的这个、现在还允许在这里松开（EnsureAttached 在已经挂着时不问 allow）
+            if (ReleaseAllowed is { } allowed && !allowed(attacher.Current, Target?.Invoke()))
+            {
+                Defer("全部松开先等一下：现在这个界面上不能发");
+                return;
+            }
+            sent = _apply(ReleaseFrame) != InputApplied.Failed;
+        }
         if (sent)
         {
             _releaseOwed = false;

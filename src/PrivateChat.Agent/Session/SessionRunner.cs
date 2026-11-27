@@ -28,8 +28,9 @@ namespace PrivateChat.Agent.Session;
 /// </summary>
 public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant,
     Func<CancellationToken, bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null,
-    Func<int, CancellationToken, Task<string?>>? SendSas = null, Func<RemoteDesktopKind, CancellationToken, bool>? ConfirmDesktopFrame = null,
-    Func<IPresenceSource>? Presence = null, Action<string, System.Text.Json.Nodes.JsonObject>? NotifyService = null)
+    Func<int, long, CancellationToken, Task<string?>>? SendSas = null, Func<RemoteDesktopKind, CancellationToken, bool>? ConfirmDesktopFrame = null,
+    Func<IPresenceSource>? Presence = null, Action<string, System.Text.Json.Nodes.JsonObject>? NotifyService = null,
+    Func<long, CancellationToken, bool>? AnnounceLockOperation = null)
 {
     /// <summary>真服务的工作进程用去特权令牌；这里记完整令牌探测通过的显示器（开发模式为 null）。</summary>
     internal IReadOnlySet<string>? FullTokenValidatedOutputs { get; init; }
@@ -446,6 +447,8 @@ public sealed partial class SessionRunner : ISessionHost
                 continue;
             }
             var frame = RemoteFrames.ParseControl(buffer.AsSpan(0, count));
+            // 服务模式：打的字（可能是密码）、剪贴板的内容解出来以后就把收数据的缓冲清掉，不留在内存里
+            if (_gate is not null && frame is ControlFrame.Text or ControlFrame.Clipboard) Array.Clear(buffer, 0, count);
             // 收到时桌面状态的样子（服务模式还有段号、围栏）：在等剪贴板写完之前取，之后来的 DesktopSeen 不会放过这之前的点击
             var stamp = Stamp();
             if (frame is not (null or ControlFrame.FrameAck or ControlFrame.Pong or ControlFrame.Clipboard or ControlFrame.ReleaseAll) && !_clipboardWrite.IsCompleted)
@@ -766,7 +769,8 @@ public sealed partial class SessionRunner : ISessionHost
             },
             _desktop,
             // 拿着锁看：控制模式、现在能操作、代数和段号都没变、收到时围栏开着（安全界面上还要挂在同一个桌面上）
-            (item, attached) => _peer && !_cts.IsCancellationRequested && _gate!.CanApply(item, attached),
+            (item, attached) => _peer && !_cts.IsCancellationRequested && !_quiesced && _gate!.CanApply(item, attached)
+                && LockOperationAnnounced(item) && StillShownForInput(item.Frame),
             ApplyInput,
             InputFailed,
             // 全部松开一直能在 Default 上发；允许操作的安全桌面（Target）上也能
@@ -774,6 +778,9 @@ public sealed partial class SessionRunner : ISessionHost
         {
             // 每个输入之前跟到现在允许操作的那个桌面上（UAC、Ctrl+Alt+Del、锁屏；平常的桌面就是 Default）；哪里都不让操作时回到原来的桌面
             Target = () => _gate!.Access.Operate && !_gate.FollowFailed ? _gate.Name : null,
+            // 锁屏上的操作先问服务（它记下来才让做）；全部松开只在现在确实允许的界面上发
+            BeforeApply = AnnounceLockOperation,
+            ReleaseAllowed = ReleaseAllowedHere,
         };
         pump.Overflowed += () =>
         {
@@ -805,11 +812,14 @@ public sealed partial class SessionRunner : ISessionHost
     /// <summary>服务模式：在键鼠线程上、拿着 _desktop 锁调的（只是 SendInput，不等东西）。</summary>
     private InputApplied ApplyInput(ControlFrame frame)
     {
-        NoteInjected(frame);
+        RefreshElevatedFilter();
         // 文字被挡掉了要告诉键鼠线程：剩下的段不发了
+        InputApplied result;
         if (frame is ControlFrame.Text t)
-            return !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
-        return Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+            result = !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
+        else result = Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+        if (result == InputApplied.Sent) NoteDelivered(frame);
+        return result;
     }
 
     /// <summary>同上，文字以外的。返回 false = 系统没全收下。</summary>
@@ -1392,7 +1402,9 @@ public sealed partial class SessionRunner : ISessionHost
             {
                 if (!CanUseClipboard(generation) || string.IsNullOrEmpty(text) || text == _clipboardText) return;
                 _clipboardText = text;
-                Send(RemoteFrames.Clipboard(text));
+                var clip = RemoteFrames.Clipboard(text);
+                if (_gate is null) Send(clip);
+                else SendClipboard(clip, generation);
             }
         }
         catch (Exception ex)
@@ -2155,7 +2167,7 @@ public sealed partial class SessionRunner : ISessionHost
                     else planner.Learn(quality, changed, changedTiles, key || encoded.IsKey, sustained, bytes);
                 }
                 if (_gate is not null && (needEpochKey && !encoded.IsKey ||
-                    epochKind is RemoteDesktopKind.SecurePrompt or RemoteDesktopKind.LockScreen && !ServiceConfirms(epochKind)))
+                    !ServiceConfirms(epochKind)))
                 {
                     _keyRequested = true;
                     continue;
@@ -2324,7 +2336,7 @@ public sealed partial class SessionRunner : ISessionHost
                     var peak = AudioLeveler.Peak(frame);
                     // 没有声音（或只有量化噪声）超过 200 ms 就不发了：安静的时候不占流量
                     silentPackets = peak <= 2 ? silentPackets + 1 : 0;
-                    if (silentPackets <= 10 && (secureSound is not { } soundKind || ServiceConfirms(soundKind)))
+                    if (silentPackets <= 10 && (_gate is null || ServiceConfirms(secureSound ?? RemoteDesktopKind.Normal)))
                     {
                         var now = _clock.ElapsedMilliseconds;
                         // 时间戳按包数往前走（每包 20 ms）；停过一阵之后从当前时间重新起算，控制端据此知道中间断过

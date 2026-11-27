@@ -141,25 +141,50 @@ public class SecureDesktopFollowTests
     }
 
     /// <summary>复查第 4 条：Winlogon 上最上面的窗口换了（UAC 后面接着是锁屏、另一个提示）：同一种界面也先停、重新确认；没有 consent 的窗口在最上面就走长的确认时间。</summary>
+    /// <summary>
+    /// 复查第 4 条、f9 第 1 条：Winlogon 上最上面的窗口换了（UAC 后面接着是锁屏、另一个提示）：同一种界面也先停、重新确认；
+    /// 认不出是 UAC 提示的（最上面不是 consent 的窗口）只给本来就能看锁屏的远程（要连着看 2 秒），级别 2 的、点同意的一直盖着。
+    /// </summary>
     [Fact]
-    public void A_new_top_window_on_winlogon_is_confirmed_again()
+    public void A_new_top_window_on_winlogon_is_confirmed_again_and_ambiguous_winlogon_needs_lock_access()
     {
+        var other = Winlogon with { TopWindow = 12, ConsentRunning = false };
         _now = 0;
-        var gate = Gate(Request(RemoteConsentType.Unattended, 2), SecureDesktopLevel.LockScreen);
+        var gate = Gate(Request(RemoteConsentType.Unattended, 3), SecureDesktopLevel.LockScreen);
         See(gate, Default, RemoteDesktopKind.Normal);
         See(gate, Winlogon, RemoteDesktopKind.SecurePrompt);
         Assert.True(gate.CanSee());
         Assert.Equal(11, gate.TopWindow);
         var epoch = gate.Epoch;
         _now += 50;
-        Assert.True(gate.Observe(Winlogon with { TopWindow = 12, ConsentRunning = false }, RemoteDesktopKind.SecurePrompt, _now));
+        Assert.True(gate.Observe(other, RemoteDesktopKind.SecurePrompt, _now));
         Assert.NotEqual(epoch, gate.Epoch);
         Assert.False(gate.CanSee());
-        // 最上面不是 consent 的窗口：要连着看 2 秒
-        for (var i = 0; i < 19; i++) gate.Observe(Winlogon with { TopWindow = 12, ConsentRunning = false }, RemoteDesktopKind.SecurePrompt, _now += 100);
+        for (var i = 0; i < 19; i++) gate.Observe(other, RemoteDesktopKind.SecurePrompt, _now += 100);
         Assert.False(gate.CanSee());
-        gate.Observe(Winlogon with { TopWindow = 12, ConsentRunning = false }, RemoteDesktopKind.SecurePrompt, _now += 200);
+        gate.Observe(other, RemoteDesktopKind.SecurePrompt, _now += 200);
         Assert.True(gate.CanSee());
+
+        foreach (var request in new[] { Request(RemoteConsentType.Unattended, 2), Request(RemoteConsentType.Prompt, 3, true) })
+        {
+            _now = 0;
+            var uacOnly = Gate(request, SecureDesktopLevel.LockScreen);
+            See(uacOnly, Default, RemoteDesktopKind.Normal);
+            See(uacOnly, Winlogon, RemoteDesktopKind.SecurePrompt);
+            Assert.True(uacOnly.CanSee());
+            See(uacOnly, other, RemoteDesktopKind.SecurePrompt, 60);
+            Assert.Equal((RemoteDesktopKind.Unknown, false), (uacOnly.Kind, uacOnly.CanSee()));
+        }
+    }
+
+    /// <summary>f9 第 1 条：锁屏标志说锁着、桌面却是没见过的名字：不当锁屏，认不出来。</summary>
+    [Fact]
+    public void A_locked_snapshot_on_an_unknown_desktop_is_unknown()
+    {
+        Assert.Equal(RemoteDesktopKind.Unknown, DesktopPolicy.Classify(Curtain with { Name = "Something" }));
+        Assert.Equal(RemoteDesktopKind.Unknown, DesktopPolicy.Classify(Curtain with { Name = null }));
+        Assert.Equal(RemoteDesktopKind.LockScreen, DesktopPolicy.Classify(Curtain));
+        Assert.Equal(RemoteDesktopKind.LockScreen, DesktopPolicy.Classify(LogonUi));
     }
 
     [Fact]
@@ -262,122 +287,153 @@ public class SecureDesktopFollowTests
         }
     }
 
+    /// <summary>
+    /// 用户定的规则（f9 第 5 条）：解锁前 10 秒内远程在锁屏上成功操作过、之后电脑前没人用，结束时才锁回去；解锁前电脑前的人动过不算数。
+    /// 服务这边用：锁屏标志是服务自己看的，"送进去了"是工作进程报的（只会多锁），工作进程没了才看"要操作了"。
+    /// </summary>
     [Fact]
-    public void Relock_tracker_counts_only_a_flag_edge_after_recent_remote_typing_with_nobody_at_the_pc()
+    public void Relock_follows_the_owner_rule_exactly()
     {
-        // 远程在锁屏上打了密码，3 秒后解锁：算远程解的，之后没人用
-        var t = new RelockTracker(true, true);
+        // 远程打了密码 3 秒后解锁、之后没人用：要锁回去，确定
+        var t = new RelockTracker();
         t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        Assert.Equal(UnlockEvent.Remote, t.OnLockFlag(false, 4000));
-        Assert.Equal(new RemoteUnlock(4000, 1000, true), t.UnlockedByRemote);
-        Assert.False(t.LocalSinceUnlock);
-        // 之后电脑前的人动了键鼠：第一次要告诉服务，之后不再说
-        Assert.True(t.OnPhysical(5000));
-        Assert.False(t.OnPhysical(6000));
-        Assert.True(t.LocalSinceUnlock);
+        t.OnOperating(900);
+        t.OnOperated(1000);
+        Assert.True(t.OnLockFlag(false, 4000));
+        Assert.Equal(4000, t.PendingUnlock);
+        Assert.True(t.Evaluate(workerAlive: true));
+        Assert.Equal(new RemoteUnlock(4000, 1000, true), t.Obligation);
+        Assert.False(t.LocalUseAfterUnlock);
+        // 之后电脑前的人用了：第一次算，之后不再算
+        Assert.True(t.OnLocalUse(5000));
+        Assert.False(t.OnLocalUse(6000));
+        Assert.True(t.LocalUseAfterUnlock);
 
-        // 解锁前锁着的时候电脑前有人动过键鼠：不是远程解的
-        t = new RelockTracker(true, true);
+        // 解锁之前电脑前的人动过（在幕布上动了鼠标就走了）：不否决
+        t = new RelockTracker();
         t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        t.OnPhysical(2000);
-        Assert.Equal(UnlockEvent.None, t.OnLockFlag(false, 4000));
-        Assert.Null(t.UnlockedByRemote);
+        Assert.False(t.OnLocalUse(500));
+        t.OnOperated(3000);
+        t.OnLockFlag(false, 4000);
+        Assert.True(t.Evaluate(true));
 
-        // 自己按 Win+L（锁上之前的键鼠）然后走开：不算"有人在"
-        t = new RelockTracker(true, true);
-        t.OnLockFlag(false, 0);
-        t.OnPhysical(500);
-        t.OnLockFlag(true, 600);
-        t.OnInjected(3000);
-        Assert.Equal(UnlockEvent.Remote, t.OnLockFlag(false, 5000));
-
-        // 远程打字是 10 秒以前的（睡醒以后自己解的锁）：不算
-        t = new RelockTracker(true, true);
+        // 只有"要操作了"、工作进程还在（就是没送进去）：不算远程解的；工作进程没了：算，但不确定
+        t = new RelockTracker();
         t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        Assert.Equal(UnlockEvent.None, t.OnLockFlag(false, 11_001));
-
-        // 只看锁屏标志：锁屏 → UAC → 平常桌面的解锁动画，中间问不到（null）也不打断
-        t = new RelockTracker(true, true);
+        t.OnOperating(1000);
+        t.OnLockFlag(false, 2000);
+        Assert.False(t.Evaluate(true));
+        Assert.Null(t.Obligation);
+        t = new RelockTracker();
         t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        Assert.Equal(UnlockEvent.None, t.OnLockFlag(null, 1500));
-        Assert.Equal(UnlockEvent.None, t.OnLockFlag(true, 1600));
-        Assert.Equal(UnlockEvent.Remote, t.OnLockFlag(false, 2000));
-        // 后来又锁上，电脑前的人自己解开：之前那次作废
+        t.OnOperating(1000);
+        t.OnLockFlag(false, 2000);
+        Assert.True(t.Evaluate(false));
+        Assert.False(t.Obligation!.Certain);
+
+        // 远程操作是 10 秒以前的（睡醒以后自己解的锁）：不算；之后才操作的也不算
+        t = new RelockTracker();
+        t.OnLockFlag(true, 0);
+        t.OnOperated(1000);
+        t.OnLockFlag(false, 11_001);
+        Assert.False(t.Evaluate(true));
+        t = new RelockTracker();
+        t.OnLockFlag(true, 0);
+        t.OnLockFlag(false, 2000);
+        t.OnOperated(2500);
+        Assert.False(t.Evaluate(true));
+
+        // 只看锁屏标志：中间问不到（null）不打断；后来又锁上、电脑前的人自己解开：之前那次作废
+        t = new RelockTracker();
+        t.OnLockFlag(true, 0);
+        t.OnOperated(1000);
+        Assert.False(t.OnLockFlag(null, 1500));
+        Assert.False(t.OnLockFlag(true, 1600));
+        Assert.True(t.OnLockFlag(false, 2000));
+        Assert.True(t.Evaluate(true));
         t.OnLockFlag(true, 3000);
-        Assert.Equal(UnlockEvent.Local, t.OnLockFlag(false, 20_000));
-        Assert.Null(t.UnlockedByRemote);
-        Assert.Null(t.LocalSinceUnlock);
+        t.OnLockFlag(false, 20_000);
+        Assert.False(t.Evaluate(true));
+        Assert.Null(t.Obligation);
 
-        // 看不到 LogonUI 上的真键鼠：算远程解的，但标着不确定；看不到真键鼠：之后有没有人用也不知道
-        t = new RelockTracker(true, false);
-        t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        t.OnLockFlag(false, 2000);
-        Assert.False(t.UnlockedByRemote!.Certain);
-        Assert.False(t.LocalSinceUnlock);
-        t = new RelockTracker(false, false);
-        t.OnLockFlag(true, 0);
-        t.OnInjected(1000);
-        t.OnLockFlag(false, 2000);
-        Assert.Null(t.LocalSinceUnlock);
-
-        // 没锁的时候打的字不算
-        t = new RelockTracker(true, true);
-        t.OnInjected(100);
-        t.OnLockFlag(true, 200);
-        Assert.Equal(UnlockEvent.None, t.OnLockFlag(false, 300));
+        // 锁着的时间：服务自己看到的
+        Assert.Equal(2000 + 17_000, t.LockedMs(30_000));
+        Assert.True(t.Operated);
     }
 
     [Fact]
     public void Relock_marker_applies_only_to_the_same_boot_session_and_logon()
     {
         var logon = new DateTime(2026, 11, 27, 8, 0, 0, DateTimeKind.Utc);
-        var marker = new RelockMarker(2, logon, 100, 5000, 4000, Guid.NewGuid(), "家人", true, true);
+        var marker = new RelockMarker(Guid.NewGuid(), 2, logon, 100, RelockState.Obligation, 900, 5000, 1000, true, true, Guid.NewGuid(), "家人", true);
         Assert.True(marker.StillApplies(100, 2, logon));
-        Assert.False(marker.StillApplies(101, 2, logon));
+        Assert.True(marker.StillApplies(101, 2, logon));
+        Assert.False(marker.StillApplies(102, 2, logon));
         Assert.False(marker.StillApplies(100, 3, logon));
         Assert.False(marker.StillApplies(100, 2, logon.AddMinutes(1)));
         Assert.False(marker.StillApplies(100, 2, null));
         Assert.False((marker with { LogonTime = null }).StillApplies(100, 2, logon));
-        // 开机时间按分钟算：同一次开机里过了一会儿再算还是同一个
+        // 开机时刻按含睡眠的时钟算：过了一会儿（睡了一觉也一样）再算还是同一个
         var wall = DateTimeOffset.FromUnixTimeMilliseconds(10_000_000);
-        Assert.Equal(RelockMarker.CurrentBoot(wall, 5_000_000), RelockMarker.CurrentBoot(wall.AddMilliseconds(700), 5_000_700));
+        Assert.Equal(SleepClock.BootMinute(wall, 5_000_000), SleepClock.BootMinute(wall.AddHours(8), 5_000_000 + 8 * 3_600_000L));
 
-        var path = Path.Combine(Path.GetTempPath(), $"relock-{Guid.NewGuid():N}.json");
+        var dir = Path.Combine(Path.GetTempPath(), $"relock-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
         try
         {
-            marker.Save(path);
-            Assert.Equal(marker, RelockMarker.Read(path));
-            RelockMarker.Delete(path);
-            Assert.Null(RelockMarker.Read(path));
+            var second = marker with { Id = Guid.NewGuid() };
+            marker.Save(dir);
+            second.Save(dir);
+            Assert.Equal(2, RelockMarker.All(dir).Count());
+            Assert.Equal(marker, RelockMarker.Read(RelockMarker.PathFor(dir, marker.Id)));
+            // 只删 Id 对得上的那一个
+            RelockMarker.Delete(dir, marker.Id);
+            Assert.Null(RelockMarker.Read(RelockMarker.PathFor(dir, marker.Id)));
+            Assert.Equal(second, RelockMarker.Read(RelockMarker.PathFor(dir, second.Id)));
         }
-        finally { File.Delete(path); }
+        finally { Directory.Delete(dir, true); }
     }
 
     [Theory]
     [InlineData(true, false, true, true, true)]
-    [InlineData(true, null, true, true, true)]
     [InlineData(true, true, true, true, false)]
     [InlineData(false, false, true, true, false)]
     [InlineData(true, false, false, true, false)]
     [InlineData(true, false, true, false, false)]
-    public void Relock_only_when_the_remote_unlocked_and_nobody_used_the_pc(bool unlocked, bool? local, bool console, bool sessionUnlocked, bool relock)
-        => Assert.Equal(relock, RelockRules.ShouldRelock(unlocked, local, console, sessionUnlocked));
+    public void Relock_only_when_owed_nobody_came_back_and_the_same_session_is_unlocked(bool obligation, bool localUse, bool console, bool unlocked, bool relock)
+        => Assert.Equal(relock, RelockRules.ShouldRelock(obligation, localUse, console, unlocked));
 
     [Fact]
-    public void The_notice_says_what_happened_in_plain_words()
+    public void The_notice_says_what_happened_in_plain_words_and_is_kept_per_logon()
     {
         Assert.Null(RelockRules.Notice("小明", true, 0, RelockOutcome.NotNeeded));
         Assert.Equal("刚才你锁屏的时候，小明 远程看了这台电脑不到 1 分钟。", RelockRules.Notice("小明", false, 20, RelockOutcome.NotNeeded));
         Assert.Equal("刚才你锁屏的时候，小明 远程操作了这台电脑 3 分钟。替你解了锁，结束时已经重新锁上。",
-            RelockRules.Notice("小明", true, 170, RelockOutcome.Relocked));
+            RelockRules.Notice("小明", true, 170, RelockRules.Relocked(certain: true, presenceKnown: true)));
         Assert.EndsWith("你回来用了电脑，所以没有重新锁上。", RelockRules.Notice("小明", true, 70, RelockOutcome.SkippedLocalUse));
-        Assert.EndsWith("不确定你是不是回来了，所以重新锁上了，请再解一次锁。", RelockRules.Notice("小明", true, 70, RelockOutcome.RelockedUnsure));
+        Assert.EndsWith("不确定你是不是回来了，所以重新锁上了，请再解一次锁。", RelockRules.Notice("小明", true, 70, RelockRules.Relocked(false, true)));
+        // 看不到真键鼠：说清楚
+        Assert.EndsWith("这台电脑看不出你是不是回来了，所以重新锁上了，请再解一次锁。", RelockRules.Notice("小明", true, 70, RelockRules.Relocked(true, false)));
         Assert.Equal("刚才你锁屏的时候，小明 远程操作了这台电脑。替你解了锁，结束时已经重新锁上。", RelockRules.Notice("小明", true, -1, RelockOutcome.Relocked));
+
+        var logon = new DateTime(2026, 11, 27, 8, 0, 0, DateTimeKind.Utc);
+        var dir = Path.Combine(Path.GetTempPath(), $"notice-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var first = new NoticeRecord(Guid.NewGuid(), 2, logon, "一");
+            var second = new NoticeRecord(Guid.NewGuid(), 2, logon, "二");
+            first.Save(dir);
+            second.Save(dir);
+            Assert.Equal(2, NoticeRecord.All(dir).Count);
+            Assert.True(first.For(2, logon));
+            Assert.False(first.For(2, logon.AddSeconds(1)));
+            Assert.False(first.For(3, logon));
+            // 看过一段只删那一段
+            NoticeRecord.Delete(dir, first.Id);
+            Assert.Equal([second], NoticeRecord.All(dir));
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     /// <summary>复查第 3 条：勾选只对回答的那个人、那一次登录算，起工作进程时控制台换了人就不认；只能用一次。</summary>
@@ -419,5 +475,60 @@ public class SecureDesktopFollowTests
             Assert.Equal(300, presence.LastPhysicalAt);
         }
         finally { File.Delete(path); }
+    }
+}
+
+/// <summary>
+/// f9 第 1、2、13 条：键鼠线程的几道新闸——锁屏上操作之前要先过 BeforeApply（问服务）；全部松开挂上桌面之后在锁里再对一次 ReleaseAllowed，
+/// 不行就欠着、不发；哪里都不让操作时先回到原来的桌面；取走的文字格子不再留着打过的字。
+/// </summary>
+public class InputPumpGuardTests
+{
+    [Fact]
+    public void Before_apply_can_drop_an_item_and_release_waits_until_it_is_allowed_here()
+    {
+        var gate = new object();
+        var applied = new List<ControlFrame>();
+        var allowRelease = false;
+        string? target = "Winlogon";
+        var desktop = "Winlogon";
+        FakeDesktopAttacher? attacher = null;
+        using var done = new SemaphoreSlim(0);
+        var pump = new InputPump(() => attacher = new FakeDesktopAttacher(() => desktop), gate, (_, _) => true,
+            f =>
+            {
+                applied.Add(f);
+                done.Release();
+                return InputApplied.Sent;
+            }, () => { }, n => n == "Default")
+        {
+            Target = () => target,
+            BeforeApply = item => item.Frame is not ControlFrame.Text { Value: "不许" },
+            ReleaseAllowed = (current, now) => allowRelease && current == now,
+        };
+        pump.Start();
+        try
+        {
+            Assert.True(pump.Post(new InputItem(new ControlFrame.Text("不许"), 0)));
+            Assert.True(pump.Post(new InputItem(new ControlFrame.Text("可以"), 0)));
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+            lock (gate) Assert.Equal([new ControlFrame.Text("可以")], applied);
+
+            // 不允许在这里松开：欠着，不发
+            pump.RequestReleaseAll();
+            Assert.False(done.Wait(TimeSpan.FromMilliseconds(400)));
+            lock (gate) Assert.DoesNotContain(applied, f => f is ControlFrame.ReleaseAll);
+            // 允许了：补发出去
+            lock (gate) allowRelease = true;
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+            lock (gate) Assert.Contains(applied, f => f is ControlFrame.ReleaseAll);
+
+            // 哪里都不让操作了：全部松开之前先回到原来的桌面（不留在 Winlogon 上）
+            lock (gate) target = null;
+            pump.RequestReleaseAll();
+            SpinWait.SpinUntil(() => attacher!.Current == "Default", 2000);
+            Assert.Equal("Default", attacher!.Current);
+        }
+        finally { Assert.True(pump.Complete(TimeSpan.FromSeconds(5))); }
     }
 }

@@ -22,6 +22,17 @@ public sealed partial class SessionRunner
     private long _lockGeneration = -1;
     /// <summary>服务说先停一下安全界面（和服务器的连接断了、重连后的补发还没到）：平常桌面以外一律什么都不给。</summary>
     private bool _secureSuspended;
+    /// <summary>服务送来的权限状态编号（只认更新的）。</summary>
+    private long _authoritySeq = -1;
+    /// <summary>租约到什么时候（Environment.TickCount64）：服务每秒续一次，过了就当作暂停。</summary>
+    private long _leaseUntil = long.MaxValue;
+    /// <summary>工作进程多久收不到服务的"租约"就当作暂停（和 WorkerSessionHost.LeaseMs 一样）。</summary>
+    private const int LeaseMs = 4000;
+    /// <summary>中继发送队列里哪些是剪贴板（放行时的代数）：出队时再对一次。</summary>
+    private readonly ConditionalWeakTable<byte[], StrongBox<int>> _clipboardFrames = new();
+    /// <summary>平常桌面的画面、声音问服务的结果记这么久（安全界面、锁屏的每一帧都问）。</summary>
+    private const int NormalApprovalMs = 100;
+    private long _normalApprovedAt = LongAgo;
     /// <summary>
     /// 最后交给传输的那一下（中继的 SendAsync、快速线路的 SendVideo / SendAudio）和收紧排成一队：交之前拿着它再对一次段号、能不能看；
     /// 收紧的一方改完 gate、放开 _desktop 之后也拿一下它（<see cref="MediaBarrier"/>）。这之后不会再有旧的一段的画面、声音交出去。
@@ -37,7 +48,7 @@ public sealed partial class SessionRunner
     /// </summary>
     private (DesktopAccess Access, RemoteDesktopReason Reason) DecideDesktop(RemoteDesktopKind kind, AgentSessionRequest request)
     {
-        if (_secureSuspended && kind != RemoteDesktopKind.Normal) return (DesktopAccess.None, RemoteDesktopReason.CannotFollow);
+        if (Suspended() && kind != RemoteDesktopKind.Normal) return (DesktopAccess.None, RemoteDesktopReason.CannotFollow);
         return (DesktopPolicy.Decide(kind, request.Mode, request.Consent, _grant), DesktopPolicy.Reason(kind, request.Mode, request.Consent, _grant));
     }
 
@@ -48,7 +59,7 @@ public sealed partial class SessionRunner
     private void UpdateElevatedFilter()
     {
         if (_service is not { } service) return;
-        var operate = !_secureSuspended && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, Request.Mode, Request.Consent, _grant).Operate;
+        var operate = !Suspended() && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, Request.Mode, Request.Consent, _grant).Operate;
         if (service.Filter.UacAllowed == operate) return;
         service.Filter.UacAllowed = operate;
         AgentLog.Info(operate ? "这次远程能处理管理员确认：管理员权限的窗口也收它的键鼠" : "这次远程不能处理管理员确认：管理员权限的窗口不收它的键鼠");
@@ -72,22 +83,38 @@ public sealed partial class SessionRunner
         Narrowed(release);
     }
 
-    /// <summary>服务说先停 / 接着来（和服务器的连接断了；重连后补发的请求已经用上了）。</summary>
-    internal void SuspendSecure(bool on)
+    /// <summary>拿着 _desktop 锁：现在算不算暂停（服务说了暂停，或者租约过期了：服务那边卡住、管道堵住）。</summary>
+    private bool Suspended() => _secureSuspended || Environment.TickCount64 > _leaseUntil;
+
+    /// <summary>键鼠线程上、拿着 _desktop 锁：每一下之前按现在的权限（含租约）重新定管理员权限的窗口收不收。</summary>
+    private void RefreshElevatedFilter() => UpdateElevatedFilter();
+
+    /// <summary>
+    /// 服务送来的权限状态（seq 只认更新的；同一个 seq 只续租约）：暂停 / 接着来。每收到一次续 4 秒租约。
+    /// </summary>
+    internal void ApplyAuthority(long seq, bool suspended)
     {
-        bool release;
+        bool release = false, changed = false;
         lock (_desktop)
         {
-            if (_secureSuspended == on) return;
-            _secureSuspended = on;
-            UpdateElevatedFilter();
-            var gate = _gate!;
-            var before = gate.Generation;
-            gate.Restrict();
-            release = before != gate.Generation;
-            if (_peer) ReportDesktop(gate);
+            if (seq < _authoritySeq) return;
+            _leaseUntil = Environment.TickCount64 + LeaseMs;
+            if (seq == _authoritySeq) return;
+            _authoritySeq = seq;
+            if (_secureSuspended != suspended)
+            {
+                changed = true;
+                _secureSuspended = suspended;
+                UpdateElevatedFilter();
+                var gate = _gate!;
+                var before = gate.Generation;
+                gate.Restrict();
+                release = before != gate.Generation;
+                if (_peer) ReportDesktop(gate);
+            }
         }
-        AgentLog.Info(on ? "和服务器的连接断了：安全界面、锁屏先都不给，等重连后补发的请求用上" : "重连后补发的请求用上了：安全界面、锁屏照常");
+        if (!changed) return;
+        AgentLog.Info(suspended ? "和服务器的连接断了：安全界面、锁屏先都不给，等重连后补发的请求用上" : "重连后补发的请求用上了：安全界面、锁屏照常");
         Narrowed(release);
     }
 
@@ -120,7 +147,15 @@ public sealed partial class SessionRunner
     private void MediaBarrier()
     {
         if (_gate is null) return;
-        lock (_mediaLock) { }
+        // 快速线路上留着准备补发的包也作废（对面要重发收紧之前的包时不再发出去；画面会要关键帧）
+        lock (_mediaLock) _line?.Publisher.ForgetSentPackets();
+    }
+
+    /// <summary>中继：剪贴板放进发送队列时记下放行时的代数（出队时 gate 不再放行这个代数就扔掉）。拿着 _desktop 锁调。</summary>
+    private bool SendClipboard(byte[] frame, int generation)
+    {
+        _clipboardFrames.AddOrUpdate(frame, new StrongBox<int>(generation));
+        return Send(frame);
     }
 
     /// <summary>中继：画面、声音放进发送队列时记下是哪一段的。</summary>
@@ -136,6 +171,12 @@ public sealed partial class SessionRunner
     /// </summary>
     private ValueTask? HandOff(ClientWebSocket socket, byte[] frame, CancellationToken ct)
     {
+        if (_clipboardFrames.TryGetValue(frame, out var generation))
+        {
+            lock (_desktop)
+                if (!_peer || !_gate!.CanUseClipboard(generation.Value)) return null;
+            return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+        }
         if (!_mediaEpochs.TryGetValue(frame, out var epoch)) return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
         lock (_mediaLock)
         {
@@ -169,7 +210,7 @@ public sealed partial class SessionRunner
             var operate = _uacOperateMs + (_reportedDesktop is { Kind: RemoteDesktopKind.SecurePrompt, Operate: true } ? Environment.TickCount64 - _enteredAt : 0);
             var locked = _lockMs + (_reportedDesktop is { Kind: RemoteDesktopKind.LockScreen, See: true } ? Environment.TickCount64 - _enteredAt : 0);
             // 重新锁屏是服务在这次远程结束之后做的，这里还不知道：记在事件日志和给电脑前的人的提示里
-            return report with { Secure = new((int)(ms / 1000), (int)(operate / 1000), (int)(locked / 1000), _sasPresses, _relock.UnlockedByRemote is not null, false) };
+            return report with { Secure = new((int)(ms / 1000), (int)(operate / 1000), (int)(locked / 1000), _sasPresses, _secureOutcome.UnlockedByRemote, _secureOutcome.Relocked) };
         }
     }
 
@@ -229,8 +270,15 @@ public sealed partial class SessionRunner
     /// </summary>
     private bool ServiceConfirms(RemoteDesktopKind kind)
     {
-        if (_service!.ConfirmDesktopFrame is { } confirm) return confirm(kind, _cts.Token);
-        return kind == RemoteDesktopKind.SecurePrompt && _service.ConfirmSecureFrame?.Invoke(_cts.Token) == true;
+        if (_service!.ConfirmDesktopFrame is { } confirm)
+        {
+            // 平常的桌面：服务批过 100 ms 以内的就不再问（服务刚收到锁定通知、这边还没收到的那一下，最多多发 100 ms）
+            if (kind == RemoteDesktopKind.Normal && Environment.TickCount64 - Interlocked.Read(ref _normalApprovedAt) < NormalApprovalMs) return true;
+            var ok = confirm(kind, _cts.Token);
+            if (kind == RemoteDesktopKind.Normal) Interlocked.Exchange(ref _normalApprovedAt, ok ? Environment.TickCount64 : LongAgo);
+            return ok;
+        }
+        return kind == RemoteDesktopKind.Normal || (kind == RemoteDesktopKind.SecurePrompt && _service.ConfirmSecureFrame?.Invoke(_cts.Token) == true);
     }
 
     /// <summary>声音这一包属于哪一段；Secure：是安全界面、锁屏上的（要问服务），平常桌面上是 null。</summary>

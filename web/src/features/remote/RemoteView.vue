@@ -157,6 +157,13 @@ const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevi
 const securePrompt = computed(() => desktop.value?.kind === DesktopKind.SecurePrompt && desktop.value.see && !secureDesktop.value)
 /** 对方电脑在锁屏上、这边能看（PIN、免同意名单的远程）。 */
 const lockScreen = computed(() => desktop.value?.kind === DesktopKind.LockScreen && desktop.value.see && !secureDesktop.value)
+/** 在 UAC、锁屏这些界面上多半是在输密码：输入文字的框不显示打的字。 */
+const maskText = computed(() => onSecureScreen.value)
+// 打了没发的字：关上框、换了界面、换了连接状态都清掉（不让藏着的密码换成明文显示出来，也不留在页面里）
+watch(textOpen, (open) => { if (!open) textValue.value = '' })
+watch(() => [desktop.value?.kind ?? -1, desktop.value === null, replaced.value, state.value] as const, (now, before) => {
+  if (now.some((v, i) => v !== before[i])) textValue.value = ''
+})
 /** 安全界面、锁屏上的标签：能看不能操作时说为什么（电脑前有人在用 / 只能看）。 */
 const secureLabelHint = computed(() => {
   if (!desktop.value || desktop.value.operate) return ''
@@ -911,8 +918,8 @@ watch(textOpen, (open) => {
     <div v-if="textOpen && control" class="flex shrink-0 gap-2 px-3 py-2" style="background: #26231f">
       <!-- 锁屏上多半是在输密码：这边屏幕上不显示出来 -->
       <el-input
-        ref="textInput" v-model="textValue" :type="lockScreen ? 'password' : 'text'"
-        :placeholder="t(lockScreen ? 'remote.viewer.typePasswordPlaceholder' : 'remote.viewer.typePlaceholder')" data-testid="remote-text" @keydown.enter="sendText"
+        ref="textInput" v-model="textValue" :type="maskText ? 'password' : 'text'"
+        :placeholder="t(maskText ? 'remote.viewer.typePasswordPlaceholder' : 'remote.viewer.typePlaceholder')" data-testid="remote-text" @keydown.enter="sendText"
       />
       <el-button type="primary" data-testid="remote-text-send" @click="sendText()">{{ t('remote.viewer.send') }}</el-button>
     </div>

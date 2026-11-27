@@ -340,3 +340,50 @@ it('回到平常桌面那一段还没回执时不显示 Ctrl+Alt+Del（被控端
     root.remove()
   }
 })
+
+it('UAC 提示上输入文字的框也不显示打的字；换了界面、关上框，没发的字都清掉', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const input = () => root.querySelector<HTMLInputElement>('[data-testid=remote-text] input') ?? root.querySelector<HTMLInputElement>('input[data-testid=remote-text]')
+  const uac = (d: Partial<DesktopState>): DesktopState =>
+    ({ epoch: 11, kind: DesktopKind.SecurePrompt, see: true, operate: true, sas: false, fresh: true, reason: DesktopReason.None, fromTimestamp: 50, ...d })
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: 0 })
+    events.desktop(uac({}))
+    events.desktopSeen(11)
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-type]')!.click()
+    await nextTick()
+    await nextTick()
+    expect(input()?.type).toBe('password')
+    input()!.value = '管理员密码'
+    input()!.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(input()?.value).toBe('管理员密码')
+    // 回到平常桌面：框收起来、没发的字清掉；再打开是明文、空的
+    events.desktop({ epoch: 12, kind: DesktopKind.Normal, see: true, operate: true, sas: false, fresh: true, reason: DesktopReason.None, fromTimestamp: 60 })
+    events.desktopSeen(12)
+    await nextTick()
+    await nextTick()
+    expect(input()).toBeNull()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-type]')!.click()
+    await nextTick()
+    await nextTick()
+    expect(input()?.type).toBe('text')
+    expect(input()?.value).toBe('')
+    input()!.value = '草稿'
+    input()!.dispatchEvent(new Event('input'))
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-type]')!.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-type]')!.click()
+    await nextTick()
+    await nextTick()
+    expect(input()?.value).toBe('')
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})

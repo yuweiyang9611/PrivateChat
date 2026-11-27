@@ -18,6 +18,7 @@ public sealed partial class SessionRunner
     {
         var send = _service?.SendSas;
         int desktop;
+        long lockGeneration;
         lock (_desktop)
         {
             var gate = _gate!;
@@ -35,6 +36,7 @@ public sealed partial class SessionRunner
             // 按的时候报给服务的是第几次桌面状态：服务那边已经收到更新的（换了界面）就不发
             ReportDesktop(gate);
             desktop = _auditSequence - 1;
+            lockGeneration = _lockGeneration;
             _sasPresses++;
         }
         _ = DispatchAsync();
@@ -44,7 +46,7 @@ public sealed partial class SessionRunner
             try
             {
                 var sentAt = Environment.TickCount64;
-                if (await send(desktop, _cts.Token) is { } reason)
+                if (await send(desktop, lockGeneration, _cts.Token) is { } reason)
                     Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason));
                 else
                 {

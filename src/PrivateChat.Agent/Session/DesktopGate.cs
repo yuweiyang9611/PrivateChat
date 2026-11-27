@@ -116,7 +116,7 @@ public sealed class DesktopGate
     private RemoteDesktopReason _reason = RemoteDesktopReason.Unknown;
     /// <summary>切不过去（ReportFollowFailure）：这一段的原因改成 CannotFollow，下一段就清掉。</summary>
     private bool _followFailed;
-    private (RemoteDesktopKind Kind, string? Name, DesktopAccess Access, RemoteDesktopReason Reason, long Since)? _candidate;
+    private (RemoteDesktopKind Kind, string? Name, DesktopAccess Access, RemoteDesktopReason Reason, long Since, nint Top)? _candidate;
     private long? _lastProbeAt;
     /// <summary>现在这个界面（Kind、Name）从什么时候起一直看到（中间隔了 1 秒以上就从那次重新算）；看准了没有（连着两次、隔至少 100 ms）。</summary>
     private long _screenSince;
@@ -197,6 +197,11 @@ public sealed class DesktopGate
         if (gap) _candidate = null;
         // 服务说按锁屏算：平常的桌面、UAC 都当锁屏（认不出来的、登录界面不改：那些本来就什么都不给）
         if (_lockHeld && kind is RemoteDesktopKind.Normal or RemoteDesktopKind.SecurePrompt) kind = RemoteDesktopKind.LockScreen;
+        // Winlogon 上认不出是 UAC 提示（最上面看得见的窗口不是系统的 consent.exe 的：Ctrl+Alt+Del 界面，也可能是锁屏标志还没跟上的锁屏密码框）：
+        // 只给本来就能看锁屏的远程（PIN、免同意、档位 3），别的一律按认不出来盖住
+        if (kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop) && !snapshot.ConsentRunning
+            && !_decide(RemoteDesktopKind.LockScreen).Access.See)
+            kind = RemoteDesktopKind.Unknown;
         var winlogon = kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop);
         var hold = winlogon && !snapshot.ConsentRunning ? WinlogonWithoutConsentMs : WidenAfterMs;
         var evidenceLost = winlogon && _hadConsent && !snapshot.ConsentRunning;
@@ -245,9 +250,9 @@ public sealed class DesktopGate
             return true;
         }
         // 从看不了的换到能看的：原来那里没什么可停的，先不动，连着两次看到同样的再换过去
-        if (_candidate is not { } c || c.Kind != kind || !SameName(c.Name, name) || c.Access != access || c.Reason != reason)
+        if (_candidate is not { } c || c.Kind != kind || !SameName(c.Name, name) || c.Access != access || c.Reason != reason || c.Top != snapshot.TopWindow)
         {
-            _candidate = (kind, name, access, reason, nowMs);
+            _candidate = (kind, name, access, reason, nowMs, snapshot.TopWindow);
             return gap && GapBump();
         }
         if (nowMs - c.Since < hold) return false;
