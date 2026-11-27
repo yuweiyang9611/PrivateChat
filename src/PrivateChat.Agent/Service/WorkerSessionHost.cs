@@ -36,23 +36,37 @@ internal sealed partial class WorkerSessionHost(
     private SecureDesktopGrant _grant = initialGrant;
     private readonly SessionAudit _audit = new(request);
 
+    /// <summary>
+    /// 调低这次远程的上限：服务手里的马上换成新的（批帧、Ctrl+Alt+Del、剪贴板马上按新的），版本号加一并马上告诉工作进程
+    /// （它用上的比这个旧就先当暂停），再把新的上限送过去等它确认；没确认就结束这次远程。返回时工作进程已经用上了新的上限，或者这次远程结束了。
+    /// </summary>
     public async Task RestrictAsync(SecureDesktopGrant limit)
     {
         PipePeer? peer;
         bool end;
         SecureDesktopGrant next;
+        long revision;
+        JsonObject authority;
         lock (_authority)
         {
             next = _grant.Restrict(limit);
             if (next == _grant) return;
             end = _grant.EndsWhenChangedTo(next, Request);
             _grant = next;
+            revision = ++_grantRevision;
+            _authoritySeq++;
+            authority = AuthorityMessage();
             peer = _peer;
         }
         try
         {
             if (peer is not null)
-                await peer.CallAsync("restrict", PipePeer.With(next), CallTimeout, _cts.Token);
+            {
+                await SendAuthorityAsync(peer, authority);
+                var body = PipePeer.With(next);
+                body["revision"] = revision;
+                await peer.CallAsync("restrict", body, CallTimeout, _cts.Token);
+            }
             if (end) Finish("远程上限已调低");
         }
         catch (Exception ex)
@@ -86,7 +100,12 @@ internal sealed partial class WorkerSessionHost(
             _session = session;
             var template = startInfo();
             _console = ConsoleState.For(template.TestDesktopPath, template.UsePattern);
-            _launchLogon = _console.Info(session).LogonTime;
+            // 问不到（一时失败、还没人登录）就先空着，之后第一次问到确定的再绑（LogonMatches）
+            for (var tries = 0; tries < 3 && _launchLogon is null; tries++)
+            {
+                _launchLogon = _console.Info(session).LogonTime;
+                if (_launchLogon is null) await Task.Delay(100, ct);
+            }
             _dryInputPath = template.DryInputPath;
             CheckConsentBinding(session);
             SessionLockNotice.Changed += OnSessionLock;
@@ -119,7 +138,7 @@ internal sealed partial class WorkerSessionHost(
                 start = template with
                 {
                     Request = Request, Grant = _grant, LockGeneration = lockGeneration, LockHeld = lockHeld,
-                    AuthoritySeq = _authoritySeq, SecureSuspended = _suspended,
+                    AuthoritySeq = _authoritySeq, SecureSuspended = _suspended, GrantRevision = _grantRevision, LeaseExpiresAt = SleepClock.Now + LeaseMs,
                 };
             }
             _audit.Start(start.Grant!);
@@ -161,7 +180,7 @@ internal sealed partial class WorkerSessionHost(
             case "sendSas":
                 return SendSecureAttention(message);
             case "secureFrame":
-                return new JsonObject { ["see"] = ApprovesFrame(message["kind"] is { } k ? (RemoteDesktopKind)k.GetValue<int>() : RemoteDesktopKind.SecurePrompt) };
+                return ApprovesFrame(message["kind"] is { } k ? (RemoteDesktopKind)k.GetValue<int>() : RemoteDesktopKind.SecurePrompt);
             case "desktop":
                 OnDesktopReport(message);
                 return [];
@@ -211,7 +230,7 @@ internal sealed partial class WorkerSessionHost(
             try
             {
                 var reply = await quiet.CallAsync("quiesce", null, TimeSpan.FromSeconds(5), CancellationToken.None);
-                if (reply["lastOperatedAt"]?.GetValue<long>() is { } at) OnLockOperated(new JsonObject { ["at"] = at });
+                if (reply["lastOperatedAt"]?.GetValue<long>() is { } at) OnLockOperated(new JsonObject { ["at"] = at, ["permit"] = reply["permit"]?.GetValue<long>() });
             }
             catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程先停下键鼠没回音：{ex.Message}"); }
         }

@@ -752,6 +752,8 @@ public sealed partial class AgentService
         {
             using var api = new ServerApi(server);
             if (await RecordLocalConsentAsync(request, answer, consent) is not { } allowUac) return;
+            // 同意应答是这一代连接上问的：回来之前断过线（换了一代），开始以后安全界面、锁屏照样等重连后的补发
+            var issued = AuthorityGeneration;
             var info = await api.ConsentAsync(request.SessionId, answer.Accept, _hooks.LocalCeiling is null ? CancellationToken.None : consent.Token, allowUac);
             AgentLog.Info($"已{(answer.Accept ? "同意" : "拒绝")} {request.ControllerName} 的远程请求");
             if (answer.Accept && info?.State == RemoteSessionState.Active)
@@ -760,7 +762,7 @@ public sealed partial class AgentService
                 try
                 {
                     // 同意之后、开始之前对方已经挂断（SessionEnded 先到了）：不再开红条
-                    await ApplyConsentResultAsync(request, info, allowUac, consent.Token);
+                    await ApplyConsentResultAsync(request, info, allowUac, issued, consent.Token);
                 }
                 finally
                 {

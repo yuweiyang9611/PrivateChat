@@ -105,7 +105,7 @@ internal sealed class RawInputPresence : IPresenceSource
                 var size = (uint)Marshal.SizeOf<Native.RAWINPUTHEADER>();
                 if (Native.GetRawInputData(lParam, Native.RID_HEADER, out var header, ref size, (uint)Marshal.SizeOf<Native.RAWINPUTHEADER>()) != uint.MaxValue
                     && header.hDevice != IntPtr.Zero)
-                    Interlocked.Exchange(ref _last, Environment.TickCount64);
+                    Interlocked.Exchange(ref _last, SleepClock.Now);
                 break;
             }
             case Native.WM_CLOSE:

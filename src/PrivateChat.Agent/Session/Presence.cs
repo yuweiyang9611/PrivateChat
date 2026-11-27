@@ -10,7 +10,7 @@ namespace PrivateChat.Agent.Session;
 /// </summary>
 public interface IPresenceSource : IDisposable
 {
-    /// <summary>最近一次真的键鼠是什么时候（Environment.TickCount64 上的毫秒；还没有过是 null）。</summary>
+    /// <summary>最近一次真的键鼠是什么时候（SleepClock 上的毫秒：含睡眠、各进程一样；还没有过是 null）。</summary>
     long? LastPhysicalAt { get; }
     bool Available { get; }
     bool CoversLogonUi { get; }
@@ -28,7 +28,7 @@ public sealed class NoPresence : IPresenceSource
 /// <summary>测试钩子：假的输入桌面文件里的 physical 计数变了，就算电脑前的人刚动了键鼠（锁屏的密码框上的也算看得到）。</summary>
 public sealed class FilePresence(FileDesktopProbe probe, Func<long>? clock = null) : IPresenceSource
 {
-    private readonly Func<long> _clock = clock ?? (() => Environment.TickCount64);
+    private readonly Func<long> _clock = clock ?? (() => SleepClock.Now);
     private readonly Lock _gate = new();
     private int? _seen;
     private long? _at;

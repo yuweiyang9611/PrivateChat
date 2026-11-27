@@ -113,7 +113,8 @@ public sealed partial class AgentService
         && _hooks.LocalCeiling is { } read && SecureDesktopGrant.ForSession(request, read()).Effective >= SecureDesktopLevel.UacWhenAsked;
 
     // 已开始的补发请求可能比 HTTP 同意应答先到。同一会话两个来源都只能收紧。
-    private async Task ApplyConsentResultAsync(AgentSessionRequest request, SessionInfo info, bool checkedLocally, CancellationToken ct)
+    // generation：问同意应答时是第几代连接（应答回来之前断过线的，按旧的一代算，开始后暂停安全界面、锁屏，等补发）。
+    private async Task ApplyConsentResultAsync(AgentSessionRequest request, SessionInfo info, bool checkedLocally, long generation, CancellationToken ct)
     {
         var level = SecureDesktopGrant.LowerServerLevel(request.SecureDesktopLevel, info.SecureDesktopLevel);
         var allowed = checkedLocally && info.AllowUac;
@@ -130,8 +131,8 @@ public sealed partial class AgentService
             });
         else if (!_ended.Contains(request.SessionId) && !ct.IsCancellationRequested)
         {
-            // 服务器刚回的同意结果是现在的状态：不用等重连后的补发
-            _startGeneration = AuthorityGeneration;
+            // 服务器刚回的同意结果是那一代连接上的状态：那一代就是现在的才不用等重连后的补发
+            _startGeneration = generation;
             StartRunner(request with { Active = true, SecureDesktopLevel = level, AllowUac = allowed });
         }
     }
@@ -215,7 +216,8 @@ public sealed partial class AgentService
 
     /// <summary>
     /// 远程跑着的时候每 15 秒问服务器一次这次远程现在的档位（AgentHubEvents.SessionLevel），比现在的低就照着调低：设备档位调低的推送丢了也补得上。
-    /// 老服务器没有这个方法：问一次出错就不再问。
+    /// 老服务器没有这个方法（"方法不存在"）：不再问；别的出错（服务器一时出错、超时、断线）下一轮接着问。
+    /// 服务器说这次远程已经不在了（null）：照"远程被结束"收掉。
     /// </summary>
     private async Task PullSessionLevelAsync(WorkerSessionHost worker)
     {
@@ -230,16 +232,26 @@ public sealed partial class AgentService
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 level = await hub.InvokeAsync<int?>(AgentHubEvents.SessionLevel, worker.Id, timeout.Token);
             }
-            catch (Microsoft.AspNetCore.SignalR.HubException)
+            catch (Microsoft.AspNetCore.SignalR.HubException ex) when (UnknownMethod(ex))
             {
                 AgentLog.Info("服务器不认识\"问这次远程的档位\"（老服务器），不再问");
                 return;
+            }
+            catch (Microsoft.AspNetCore.SignalR.HubException ex)
+            {
+                AgentLog.Warn($"问服务器这次远程的档位出错，下一轮再问：{ex.Message}");
+                continue;
             }
             catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException)
             {
                 continue;
             }
-            if (level is not { } current) continue;
+            if (level is not { } current)
+            {
+                if (Volatile.Read(ref _runner) != worker) return;
+                await OnEndedAsync(worker.Id, "服务器上这次远程已经不在了");
+                return;
+            }
             await _gate.WaitAsync();
             try
             {
@@ -253,6 +265,10 @@ public sealed partial class AgentService
             finally { _gate.Release(); }
         }
     }
+
+    /// <summary>服务器没有这个方法（老服务器）。服务器上的出错（库一时不通等）不算。</summary>
+    internal static bool UnknownMethod(Microsoft.AspNetCore.SignalR.HubException ex)
+        => ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("Unknown hub method", StringComparison.OrdinalIgnoreCase);
 
     private async Task RestrictRunningAsync(ISessionHost running, AgentSessionRequest request)
     {

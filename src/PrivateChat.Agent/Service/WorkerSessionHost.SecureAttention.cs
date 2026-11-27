@@ -24,7 +24,8 @@ internal sealed partial class WorkerSessionHost
     /// - 请求比上一次新（actionId，和管道自己的请求编号分开）、没过期（expires 不能比服务收到时晚 2 秒以上，按之前最后再看一次）、
     ///   按的时候的桌面状态就是最后报的那次而且那次能看能操作（desktop）、锁屏代数就是服务现在的（lockGeneration）；
     /// - 服务自己看控制台：是工作进程所在的会话、Active、同一次登录；锁屏标志要么确定没锁（也没收到锁定通知），要么确定锁着（这次远程能操作锁屏）；
-    ///   问不到的不按。
+    ///   问不到的不按（登录时间问不到的也不按）；
+    /// - 这几样问 Windows 要点时间：发之前再对一次没过期、锁屏代数没变、控制台还是这个会话这一次登录。
     /// 然后以服务自己的身份发（SendSAS 发给现在的控制台），开发模式只写一行到键鼠日志。
     /// </summary>
     private JsonObject SendSecureAttention(JsonObject? message)
@@ -53,12 +54,14 @@ internal sealed partial class WorkerSessionHost
                 ConsoleSession.LockState.Locked => DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, Request.Mode, Request.Consent, _grant).Operate,
                 _ => false,
             };
-            if (!lockOk || info.LogonTime != _launchLogon
+            if (!lockOk || !LogonMatches(info.LogonTime)
                 || !SecureAttention.ConsoleAllows(_session, _console.ActiveId(), info.ConnectState == ConsoleOwnership.Active, true, SasAvailable()))
                 return Denied("这台电脑当前的会话或策略不允许远程按 Ctrl+Alt+Del");
             if (!_sas.TryTake(received)) return Denied("请稍等两秒再按 Ctrl+Alt+Del");
-            // 前面几样问 Windows 要点时间：发之前最后再看一次有没有过期
+            // 前面几样问 Windows 要点时间：发之前最后再看一次有没有过期、这中间有没有锁屏解锁、换会话、换登录
             if (Environment.TickCount64 > expires) return Denied("这次 Ctrl+Alt+Del 已经过时了，没有按，请再按一次");
+            if (SessionLockNotice.Current(_session) != (lockGeneration, held) || _console.ActiveId() != _session || !LogonMatches(_console.Info(_session).LogonTime))
+                return Denied("对方电脑刚锁屏、解锁或换了用户，这次 Ctrl+Alt+Del 没有按，请再按一次");
             if (SessionLauncher.CurrentUserOnly)
             {
                 if (_dryInputPath is null || !SessionWorker.TestSeamsAllowed()) return Denied("开发模式没有设置测试输入文件");

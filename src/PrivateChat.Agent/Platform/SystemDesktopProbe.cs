@@ -92,6 +92,13 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
 
     private (IntPtr Window, uint Pid, bool Consent) _top;
 
+    /// <summary>这个线程挂着的桌面上的前台窗口（键鼠落到的那个）、是不是本会话里系统的 consent.exe 的。没有前台窗口：(0, false)。</summary>
+    public (nint Window, bool Consent) InputTarget(DesktopSnapshot seen)
+    {
+        var window = Native.GetForegroundWindow();
+        return window == IntPtr.Zero ? (0, false) : (window, OwnedBySystemConsent(window));
+    }
+
     /// <summary>
     /// 平常桌面上前台的是不是 consent.exe（PromptOnSecureDesktop=0 时 UAC 提示就在这里）。打不开那个进程时当作不是：
     /// 管理员权限的窗口本来就收不到远程的键鼠（InputTargetFilter），这里只是让画面也停下来、说明原因。

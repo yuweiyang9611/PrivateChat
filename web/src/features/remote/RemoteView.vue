@@ -164,6 +164,8 @@ watch(textOpen, (open) => { if (!open) textValue.value = '' })
 watch(() => [desktop.value?.kind ?? -1, desktop.value === null, replaced.value, state.value] as const, (now, before) => {
   if (now.some((v, i) => v !== before[i])) textValue.value = ''
 })
+// 连接断了、在重连（link 离开 streaming）：没发的字也清掉
+watch(link, (now) => { if (now !== 'streaming') textValue.value = '' })
 /** 安全界面、锁屏上的标签：能看不能操作时说为什么（电脑前有人在用 / 只能看）。 */
 const secureLabelHint = computed(() => {
   if (!desktop.value || desktop.value.operate) return ''

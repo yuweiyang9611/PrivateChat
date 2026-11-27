@@ -36,15 +36,15 @@ internal sealed record WorkerStart(
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
     string? TestDesktopPath = null, int TestHoldFreshMs = 0, long LockGeneration = 0, bool LockHeld = false, bool SecureSuspended = false,
-    long AuthoritySeq = 0);
+    long AuthoritySeq = 0, long GrantRevision = 0, long LeaseExpiresAt = long.MaxValue);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
 /// 里面跑的就是普通模式下的 <see cref="SessionRunner"/>（截屏、编码、中继和快速线路、声音、键鼠），剪贴板经服务转给界面进程。
 /// 服务说停（stop）、管道断了、服务进程没了，都收掉会话退出——不会留下一个没人管的 SYSTEM 进程在截屏。
-/// 管道协议（<see cref="PipePeer"/>）：服务 → 工作进程 start{WorkerStart}、quiesce（键鼠都不再发，回 {lastOperatedAt}）、stop{unlockedByRemote, relocked}、
+/// 管道协议（<see cref="PipePeer"/>）：服务 → 工作进程 start{WorkerStart}、quiesce（键鼠都不再发，回 {lastOperatedAt, permit}）、stop{unlockedByRemote, relocked}、
 /// restrict{上限}、sessionLock{generation, held}、authority{seq, suspended}（通知，也是租约）；
-/// 工作进程 → 服务 finished{reason}、desktop{generation, kind, see, operate}、lockOperated{at}（这几样是通知），
+/// 工作进程 → 服务 finished{reason}、desktop{generation, kind, see, operate}、lockOperated{at, permit}（这几样是通知），
 /// lockOperating{at}（锁屏上操作之前问，回 {ok}）、secureFrame{kind}（回 {see}）、sendSas{actionId, expires, desktop, lockGeneration}（回 {ok, reason}）、
 /// readClipboard{desktop}、writeClipboard{text, desktop}（desktop：工作进程最后报的是第几次桌面状态，服务对不上就不转）。
 /// </summary>
@@ -65,8 +65,9 @@ internal static class SessionWorker
         WatchService(servicePid, stop);
         SessionRunner? runner = null;
         SecureDesktopGrant? pendingLimit = null;
+        long pendingRevision = 0;
         (long Generation, bool Held)? lockHold = null;
-        (long Seq, bool Suspended)? authority = null;
+        (long Seq, bool Suspended, long Revision, long Expires)? authority = null;
         var gate = new SemaphoreSlim(1, 1);
         try
         {
@@ -84,13 +85,15 @@ internal static class SessionWorker
                         {
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
                             if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
+                            var startRevision = Math.Max(pendingRevision, start.GrantRevision);
                             var ui = new WorkerUi(peer!);
                             runner = Create(start, ui, peer!, systemWorker);
                             ui.DesktopSequence = () => runner?.DesktopSequence ?? -1;
                             runner.HoldLock(start.LockGeneration, start.LockHeld);
                             if (lockHold is { } hold) runner.HoldLock(hold.Generation, hold.Held);
-                            runner.ApplyAuthority(start.AuthoritySeq, start.SecureSuspended);
-                            if (authority is { } a) runner.ApplyAuthority(a.Seq, a.Suspended);
+                            runner.StartRevision(startRevision);
+                            runner.ApplyAuthority(start.AuthoritySeq, start.SecureSuspended, start.GrantRevision, start.LeaseExpiresAt);
+                            if (authority is { } a) runner.ApplyAuthority(a.Seq, a.Suspended, a.Revision, a.Expires);
                             runner.Start();
                         }
                         finally
@@ -123,8 +126,10 @@ internal static class SessionWorker
                         await gate.WaitAsync();
                         try
                         {
-                            if (authority is not { } old || seq >= old.Seq) authority = (seq, held);
-                            runner?.ApplyAuthority(seq, held);
+                            var revision = message["revision"]?.GetValue<long>() ?? 0;
+                            var expires = message["expiresAt"]?.GetValue<long>() ?? long.MaxValue;
+                            if (authority is not { } old || seq >= old.Seq) authority = (seq, held, revision, expires);
+                            runner?.ApplyAuthority(seq, held, revision, expires);
                         }
                         finally { gate.Release(); }
                         return null;
@@ -139,7 +144,9 @@ internal static class SessionWorker
                         try
                         {
                             pendingLimit = pendingLimit?.Restrict(reduction) ?? reduction;
-                            runner?.RestrictGrant(pendingLimit);
+                            var restrictRevision = message["revision"]?.GetValue<long>() ?? 0;
+                            if (restrictRevision > pendingRevision) pendingRevision = restrictRevision;
+                            runner?.RestrictGrant(pendingLimit, pendingRevision);
                             AgentLog.Info($"工作进程已收紧远程上限：服务器 {pendingLimit.ServerLevel}，本机 {pendingLimit.LocalCeiling}");
                         }
                         finally { gate.Release(); }
@@ -236,7 +243,7 @@ internal static class SessionWorker
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
             new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None,
-                ct => ConfirmFrame(peer, RemoteDesktopKind.SecurePrompt, ct),
+                ct => ConfirmFrame(peer, RemoteDesktopKind.SecurePrompt, ct).See,
                 (generation, kind, see, operate) => peer.NotifyAsync("desktop", new JsonObject
                 {
                     ["generation"] = generation, ["kind"] = (int)kind, ["see"] = see, ["operate"] = operate,
@@ -267,19 +274,26 @@ internal static class SessionWorker
     internal const int SasExpiryMs = 2000;
 
     /// <summary>锁屏上操作之前问服务（服务先记下来再回答）；问不到、超时都算不行。</summary>
-    private static bool AnnounceLockOperation(PipePeer peer, long at, CancellationToken ct)
-    {
-        try { return peer.CallAsync("lockOperating", new JsonObject { ["at"] = at }, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult()["ok"]?.GetValue<bool>() == true; }
-        catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return false; }
-    }
-
-    private static bool ConfirmFrame(PipePeer peer, RemoteDesktopKind kind, CancellationToken ct)
+    /// <summary>锁屏上操作之前向服务要许可（服务先记下来，给编号和到期时刻）；问不到、超时都算不行。</summary>
+    private static LockPermit AnnounceLockOperation(PipePeer peer, long at, CancellationToken ct)
     {
         try
         {
-            return peer.CallAsync("secureFrame", new JsonObject { ["kind"] = (int)kind }, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true;
+            var reply = peer.CallAsync("lockOperating", new JsonObject { ["at"] = at }, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult();
+            return reply["ok"]?.GetValue<bool>() == true && reply["permit"]?.GetValue<long>() is { } permit && reply["expiresAt"]?.GetValue<long>() is { } expires
+                ? new LockPermit(true, permit, expires) : default;
         }
-        catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return false; }
+        catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return default; }
+    }
+
+    private static FrameApproval ConfirmFrame(PipePeer peer, RemoteDesktopKind kind, CancellationToken ct)
+    {
+        try
+        {
+            var reply = peer.CallAsync("secureFrame", new JsonObject { ["kind"] = (int)kind }, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult();
+            return new FrameApproval(reply["see"]?.GetValue<bool>() == true, reply["lockGeneration"]?.GetValue<long>() ?? -1, reply["observedAt"]?.GetValue<long>() ?? 0);
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return default; }
     }
 
     /// <summary>

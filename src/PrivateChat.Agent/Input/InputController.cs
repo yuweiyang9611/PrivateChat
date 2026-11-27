@@ -37,6 +37,20 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
     private readonly HashSet<RemoteMouseButton> _dropped = [];
     private readonly Lock _gate = new();
 
+    private long _delivered;
+
+    /// <summary>
+    /// 真送进系统的按键、鼠标键、滚轮、文字、特殊键一共多少下（sink 收下了的才算；挡掉的、零滚动、不用发的不算）。
+    /// 服务模式拿它认"锁屏上这一下真的送进去了"。
+    /// </summary>
+    public long Delivered => Interlocked.Read(ref _delivered);
+
+    private bool Count(bool sent)
+    {
+        if (sent) Interlocked.Increment(ref _delivered);
+        return sent;
+    }
+
     // 常用扫描码（集合 1；0xE0 前缀的是扩展键）
     private const ushort Ctrl = 0x1D, Shift = 0x2A, Alt = 0x38, Tab = 0x0F, Esc = 0x01, LeftWin = 0xE05B, PrintScreen = 0xE037;
 
@@ -72,14 +86,14 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
                 if (!pressed && !dropped) return true; // 没按下过的松开：忽略（避免凭空多一次点击）
             }
         }
-        var sent = sink.MouseButton(button, down);
+        var sent = Count(sink.MouseButton(button, down));
         if (!sent && !down && pressed && keepFailedUps)
             lock (_gate) _buttons.Add(button); // 松开没送进去：还记着，全部松开时再发
         return sent;
     }
 
     public bool Wheel(short dx, short dy)
-        => (dx == 0 && dy == 0) || (filter is not null && !filter.Allows(InputEventKind.Wheel)) || sink.Wheel(dx, dy);
+        => (dx == 0 && dy == 0) || (filter is not null && !filter.Allows(InputEventKind.Wheel)) || Count(sink.Wheel(dx, dy));
 
     public bool Key(ushort scanCode, bool down)
     {
@@ -90,7 +104,7 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
             if (down) _keys.Add(scanCode);
             else _keys.Remove(scanCode); // 自动重复的按下、多余的松开都原样转发，系统能处理
         }
-        return down ? sink.Key(scanCode, true) : Up(scanCode);
+        return down ? Count(sink.Key(scanCode, true)) : Up(scanCode);
     }
 
     public bool Text(string text) => Text(text, out _);
@@ -99,7 +113,7 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
     public bool Text(string text, out bool blocked)
     {
         blocked = text.Length > 0 && filter is not null && !filter.Allows(InputEventKind.Text);
-        return text.Length == 0 || blocked || sink.Text(text);
+        return text.Length == 0 || blocked || Count(sink.Text(text));
     }
 
     /// <summary>
@@ -136,14 +150,14 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
 
     private bool Tap(ushort scan)
     {
-        var down = sink.Key(scan, true);
+        var down = Count(sink.Key(scan, true));
         return Up(scan) && down;
     }
 
     private bool Chord(params ushort[] scans)
     {
         var ok = true;
-        foreach (var s in scans) ok &= sink.Key(s, true);
+        foreach (var s in scans) ok &= Count(sink.Key(s, true));
         for (var i = scans.Length - 1; i >= 0; i--) ok &= Up(scans[i]);
         return ok;
     }
@@ -151,7 +165,7 @@ public sealed class InputController(IInputSink sink, InputTargetFilter? filter =
     /// <summary>发一个键的松开；没送进去、又是服务模式时记下来（全部松开时再发）。</summary>
     private bool Up(ushort scan)
     {
-        var sent = sink.Key(scan, false);
+        var sent = Count(sink.Key(scan, false));
         if (!sent && keepFailedUps)
             lock (_gate) _keys.Add(scan);
         return sent;

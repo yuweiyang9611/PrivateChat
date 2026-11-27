@@ -10,6 +10,12 @@ namespace PrivateChat.Agent.Platform;
 public interface IDesktopProbe
 {
     DesktopSnapshot Snapshot();
+
+    /// <summary>
+    /// 调用这个线程现在挂着的桌面上，接收键鼠的那个窗口（前台窗口）和它是不是系统的 consent.exe 的。
+    /// 真电脑上（SystemDesktopProbe）要在挂到那个桌面上的线程里调；假的按看到的那一份（最上面的窗口、ConsentRunning）。
+    /// </summary>
+    (nint Window, bool Consent) InputTarget(DesktopSnapshot seen) => (seen.TopWindow, seen.ConsentRunning);
 }
 
 /// <summary>

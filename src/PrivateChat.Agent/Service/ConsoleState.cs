@@ -114,10 +114,6 @@ internal static class ConsoleState
                 return Task.FromResult((true, presence.LastPhysicalAt));
             };
         }
-        return async session =>
-        {
-            var (available, agoMs) = await bridge.PresenceAsync(session);
-            return (available, agoMs is { } ago ? SleepClock.Now - ago : null);
-        };
+        return session => bridge.PresenceAsync(session);
     }
 }

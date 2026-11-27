@@ -138,7 +138,12 @@ public sealed class RemoteRelay(ILogger<RemoteRelay> logger)
 
             // 两端只发二进制帧；文本消息是中继自己发的通知，客户端发来的忽略
             if (result.MessageType != WebSocketMessageType.Binary || count == 0) continue;
-            if (role == RelayRole.Controller && pair.Mode == RemoteSessionMode.View && RemoteFrames.IsInput((RemoteFrameType)buffer[0])) continue;
+            if (role == RelayRole.Controller && pair.Mode == RemoteSessionMode.View && RemoteFrames.IsInput((RemoteFrameType)buffer[0]))
+            {
+                // 不转的也一样清掉（打的字可能是密码）
+                if ((RemoteFrameType)buffer[0] is RemoteFrameType.Text or RemoteFrameType.Clipboard) buffer.AsSpan(0, count).Clear();
+                continue;
+            }
 
             Peer? target;
             lock (pair.Gate) target = pair.Get(Opposite(role));

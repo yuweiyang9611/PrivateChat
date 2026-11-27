@@ -91,8 +91,13 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
 
     private readonly Lock _settingsLock = new();
 
-    private Task<JsonObject?> SetCeilingAsync(int level)
+    /// <summary>
+    /// 存好上限，再等正在跑的远程用上（工作进程确认了新的上限、或者没确认就收掉了这次远程），最多等 5 秒；
+    /// "propagated" 只在等到了才是 true（等不到的话工作进程手里的租约带着旧版本号，几秒内自己就停）。
+    /// </summary>
+    private async Task<JsonObject?> SetCeilingAsync(int level)
     {
+        Task<bool> notify;
         lock (_settingsLock)
         {
             settings.Write(level);
@@ -100,12 +105,10 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
             if ((int)saved != level) throw new IOException("没有读回刚保存的上限");
             SessionAudit.Write($"本机的远程上限改为 {level}");
             bridge.SecureDesktopChanged(saved);
-            var notify = PropagateAsync(saved);
-            return Task.FromResult<JsonObject?>(new JsonObject
-            {
-                ["ceiling"] = level, ["propagated"] = notify.IsCompletedSuccessfully && notify.Result,
-            });
+            notify = PropagateAsync(saved);
         }
+        var done = await Task.WhenAny(notify, Task.Delay(TimeSpan.FromSeconds(5))) == notify && await notify;
+        return new JsonObject { ["ceiling"] = level, ["propagated"] = done };
     }
 
     private async Task<bool> PropagateAsync(PrivateChat.Contracts.Remote.SecureDesktopLevel saved)

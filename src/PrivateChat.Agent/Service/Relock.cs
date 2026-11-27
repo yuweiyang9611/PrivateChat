@@ -23,8 +23,13 @@ internal enum RelockState
 /// </summary>
 internal sealed record RelockMarker(Guid Id, uint WindowsSession, DateTime? LogonTime, long BootMinute, RelockState State,
     long? LastOperatingAt, long? UnlockedAt, long? LastOperationAt, bool Certain, bool PresenceKnown,
-    Guid RemoteSessionId, string Controller, bool Operated, int Attempts = 0)
+    Guid RemoteSessionId, string Controller, bool Operated, int Attempts = 0, long? LastOperatedAt = null, int Version = 0)
 {
+    /// <summary>远程在锁屏上最后一次操作（送进去了的；工作进程没了时也算问过许可的）：Pending 只在这之后 10 秒内看到解锁才变成要锁回去。</summary>
+    public long? LastActivityAt(bool workerLost) => workerLost ? Max(LastOperatedAt, LastOperatingAt) : LastOperatedAt;
+
+    private static long? Max(long? a, long? b) => a is { } x && b is { } y ? Math.Max(x, y) : a ?? b;
+
     public const string Prefix = "relock-";
 
     public static string PathFor(string dataDir, Guid id) => Path.Combine(dataDir, $"{Prefix}{id:N}.json");
@@ -38,6 +43,17 @@ internal sealed record RelockMarker(Guid Id, uint WindowsSession, DateTime? Logo
     /// <summary>还算不算数：同一次开机（按分钟算的开机时刻差一分钟以内）、同一个会话、同一次登录。</summary>
     public bool StillApplies(long bootMinute, uint session, DateTime? logon)
         => Math.Abs(BootMinute - bootMinute) <= 1 && WindowsSession == session && LogonTime is { } a && logon is { } b && a == b;
+
+    /// <summary>
+    /// 写一份新的（先写临时文件再换过去）。磁盘上已经有更新的版本就不写（返回 false）：快照是锁里做的、写是锁外做的，旧的不能盖掉新的。
+    /// 调用方要排队（RelockAtStart.Save 拿着一把锁调）。
+    /// </summary>
+    public bool SaveIfNewer(string dataDir)
+    {
+        if (Read(PathFor(dataDir, Id)) is { } saved && saved.Version > Version) return false;
+        Save(dataDir);
+        return true;
+    }
 
     public void Save(string dataDir)
     {
@@ -121,7 +137,7 @@ internal static class RelockRules
 /// <summary>
 /// 给电脑前的人留的一段话（notice-{Id}.json，一段一个文件）：只给这个会话、这一次登录里的界面进程，它说"看过了"才删这一个。
 /// </summary>
-internal sealed record NoticeRecord(Guid Id, uint Session, DateTime? LogonTime, string Text)
+internal sealed record NoticeRecord(Guid Id, uint Session, DateTime? LogonTime, string Text, bool Ready = true)
 {
     public const string Prefix = "notice-";
 

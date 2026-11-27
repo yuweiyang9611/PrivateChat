@@ -114,9 +114,12 @@ public sealed class InputPump
     public Func<string?>? Target { get; init; }
 
     /// <summary>
-    /// 锁外、每个输入之前调（可以等一会儿，比如问服务）：返回 false 就丢掉这个输入。不给 = 都行。
+    /// 锁外、每个输入（和每次全部松开）之前、挂上桌面以后调（可以等一会儿：看一眼现在的样子、问服务）：返回 false 就丢掉这个输入
+    /// （全部松开就先欠着）。不给 = 都行。
     /// </summary>
     public Func<InputItem, bool>? BeforeApply { get; init; }
+
+    private static readonly InputItem ReleaseItem = new(new ControlFrame.ReleaseAll(), int.MinValue);
 
     /// <summary>
     /// 拿着 gateLock 调：全部松开能不能在这个线程现在挂着的桌面上发（第二个参数：现在允许操作的桌面，<see cref="Target"/> 给的）。
@@ -378,17 +381,27 @@ public sealed class InputPump
             GiveWay();
             _busySince = Now();
         }
-        if (BeforeApply is { } before && !before(item)) return false;
+        var up = frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false };
         if (Target is not null && !Follow(attacher))
         {
             // 没挂上（输入桌面刚换了、不让去）：这个输入丢掉；松开的话按着的那个还记着，过一会儿全部松开再发
-            if (frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false }) Owe();
+            if (up) Owe();
+            return false;
+        }
+        if (BeforeApply is { } before && !before(item))
+        {
+            if (up) Owe();
             return false;
         }
         InputApplied result;
         lock (_gateLock)
         {
-            if (!_canApply(item, attacher.Current)) return false;
+            if (!_canApply(item, attacher.Current))
+            {
+                // 不让发的松开：按着的那个还记着（InputController 没动），等确认了能发的界面上全部松开再发
+                if (up && Target is not null) Owe();
+                return false;
+            }
             result = _apply(frame);
         }
         if (result != InputApplied.Failed) return result == InputApplied.Sent;
@@ -466,6 +479,11 @@ public sealed class InputPump
         if (!attacher.EnsureAttached(n => _allowDesktop(n) || (target is not null && SameDesktop(n, target))))
         {
             Defer($"全部松开先等一下：{attacher.Problem ?? "这个线程不在输入桌面上"}");
+            return;
+        }
+        if (Target is not null && BeforeApply is { } before && !before(ReleaseItem))
+        {
+            Defer("全部松开先等一下：现在这个界面上不能发");
             return;
         }
         bool sent;

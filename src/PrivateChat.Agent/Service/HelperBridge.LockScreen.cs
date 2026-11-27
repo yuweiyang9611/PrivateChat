@@ -47,22 +47,45 @@ internal sealed partial class HelperBridgeUi
         catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException) { return null; }
     }
 
-    /// <summary>session 会话里的界面进程看得到真键鼠没有、最近一次真键鼠是多少毫秒以前（没有过是 null）。界面进程不在、问不到：看不到。</summary>
-    public async Task<(bool Available, long? AgoMs)> PresenceAsync(uint session)
+    /// <summary>
+    /// session 会话里的界面进程看得到真键鼠没有、最近一次真键鼠是什么时刻（绝对时刻：SleepClock，含睡眠、各进程一样；没有过是 null）。
+    /// 界面进程不在、问不到：看不到。
+    /// </summary>
+    public async Task<(bool Available, long? At)> PresenceAsync(uint session)
     {
         if (PeerIn(session) is not { } peer) return (false, null);
         try
         {
             var reply = await peer.CallAsync("presence", null, TimeSpan.FromSeconds(3), CancellationToken.None);
-            return (reply["available"]?.GetValue<bool>() == true, reply["agoMs"]?.GetValue<long>());
+            return (reply["available"]?.GetValue<bool>() == true, reply["at"]?.GetValue<long>());
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException or ObjectDisposedException) { return (false, null); }
     }
 
-    /// <summary>给 session 会话、logon 那一次登录里电脑前的人留一段话（先存下来，看过了才删这一段）。</summary>
-    public void ShowRemoteNotice(string text, uint session, DateTime? logon)
+    /// <summary>第一次让远程看到锁屏时先记一段（还不发：Ready = false），服务崩了、重启了也知道要告诉电脑前的人。返回它的编号。</summary>
+    public Guid NoteDisclosure(string text, uint session, DateTime? logon)
     {
-        var notice = new NoticeRecord(Guid.NewGuid(), session, logon, text);
+        var notice = new NoticeRecord(Guid.NewGuid(), session, logon, text, Ready: false);
+        try { notice.Save(DataDir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AgentLog.Warn($"记不下给电脑前的人的提示：{ex.Message}"); }
+        return notice.Id;
+    }
+
+    /// <summary>服务起来时：上次没来得及发的（服务崩了、停了）都按记下的那段话发。</summary>
+    public void ReadyLeftoverNotices()
+    {
+        foreach (var notice in NoticeRecord.All(DataDir))
+            if (!notice.Ready)
+            {
+                try { (notice with { Ready = true }).Save(DataDir); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+    }
+
+    /// <summary>给 session 会话、logon 那一次登录里电脑前的人留一段话（先存下来，看过了才删这一段）。</summary>
+    public void ShowRemoteNotice(string text, uint session, DateTime? logon, Guid? id = null)
+    {
+        var notice = new NoticeRecord(id ?? Guid.NewGuid(), session, logon, text);
         try { notice.Save(DataDir); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AgentLog.Warn($"存不下给电脑前的人的提示：{ex.Message}"); }
         AgentLog.Info($"给电脑前的人留了一段话（会话 {session}）：{text}");
@@ -76,7 +99,7 @@ internal sealed partial class HelperBridgeUi
         var logon = ConsoleSession.Info(session).LogonTime;
         foreach (var notice in NoticeRecord.All(DataDir))
         {
-            if (!notice.For(session, logon)) continue;
+            if (!notice.Ready || !notice.For(session, logon)) continue;
             lock (_noticeSending)
                 if (!_noticeSending.Add(notice.Id)) continue;
             _ = Task.Run(async () =>

@@ -39,8 +39,8 @@ public sealed class RelockTracker
     public RemoteUnlock? Obligation { get; private set; }
     /// <summary>远程解锁之后电脑前有人用过。</summary>
     public bool LocalUseAfterUnlock { get; private set; }
-    /// <summary>这次远程里远程在锁屏上操作过（"要操作了"的也算：用来写给电脑前的人的话"看了 / 操作了"）。</summary>
-    public bool Operated => _lastOperating is not null || _lastOperated is not null;
+    /// <summary>这次远程里远程在锁屏上真的操作过（送进去了的才算：给电脑前的人的话里说"操作了"）。</summary>
+    public bool Operated => _lastOperated is not null;
     /// <summary>服务看到的锁屏标志最近是锁着。</summary>
     public bool Locked => _locked == true;
     /// <summary>有一次解锁在等着判。</summary>

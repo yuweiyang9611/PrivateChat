@@ -288,7 +288,7 @@ public sealed class RealtimePublisher : IDisposable
             }
         }
         catch (Exception ex) when (ex is MemberAccessException or System.Reflection.TargetException or ArgumentException or InvalidOperationException) { }
-        if (Interlocked.Exchange(ref _libraryResendWarned, 1) == 0) AgentLog.Warn("快速线路：清不掉库自己留着补发的包（最多两秒内对面要重发时还会发出去）");
+        if (Interlocked.Exchange(ref _libraryResendWarned, 1) == 0) AgentLog.Warn("快速线路：清不掉库自己留着补发的包（库只留 1 秒，这期间对面要重发时还会发出去）");
     }
 
     private int _libraryResendWarned;

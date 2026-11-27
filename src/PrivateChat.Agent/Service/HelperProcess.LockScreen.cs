@@ -19,8 +19,32 @@ internal static partial class HelperProcess
 
     private static void StartPresence() => _presence ??= new RawInputPresence();
 
+    /// <summary>
+    /// 真的托盘界面在读写剪贴板之前看一眼：确定是平常的桌面（输入桌面打得开、名字是 Default）、会话没锁、前台窗口的程序认得出来而且不是
+    /// UAC 提示（consent.exe：PromptOnSecureDesktop=0 时它就在平常桌面上）。哪一样问不到都不读写。
+    /// </summary>
     private static bool DesktopStillFine(IAgentUi ui)
-        => ui is not TrayUi || (Desktop.IsInputDesktopNormal() && ConsoleSession.Lock(ConsoleSession.CurrentProcessSession()) == ConsoleSession.LockState.Unlocked);
+        => ui is not TrayUi || (InputDesktop.Name() is { } name && string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase)
+            && ConsoleSession.Lock(ConsoleSession.CurrentProcessSession()) == ConsoleSession.LockState.Unlocked && ForegroundIsOrdinary());
+
+    private static readonly string ConsentPath = Path.Combine(Environment.SystemDirectory, "consent.exe");
+
+    private static bool ForegroundIsOrdinary()
+    {
+        var window = Native.GetForegroundWindow();
+        if (window == IntPtr.Zero) return false;
+        Native.GetWindowThreadProcessId(window, out var pid);
+        var process = Native.OpenProcess(0x1000, false, pid);
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            var buffer = new char[1024];
+            var length = buffer.Length;
+            return Native.QueryFullProcessImageNameW(process, 0, buffer, ref length)
+                && !string.Equals(new string(buffer, 0, length), ConsentPath, StringComparison.OrdinalIgnoreCase);
+        }
+        finally { Native.CloseHandle(process); }
+    }
 
     private static async Task WriteClipboardAsync(IAgentUi ui, JsonObject message)
     {
@@ -67,12 +91,9 @@ internal static partial class HelperProcess
                 return new JsonObject { ["idleMs"] = screen?.IdleMs() };
             case "presence":
             {
+                // 绝对时刻（SleepClock：含睡眠、和服务同一个钟），不报"多久以前"（睡了一觉、回话晚了都会算错）
                 var presence = _presence;
-                var at = presence?.LastPhysicalAt;
-                return new JsonObject
-                {
-                    ["available"] = presence?.Available == true, ["agoMs"] = at is { } t ? Math.Max(0, Environment.TickCount64 - t) : null,
-                };
+                return new JsonObject { ["available"] = presence?.Available == true, ["at"] = presence?.LastPhysicalAt };
             }
             default:
             {
@@ -111,5 +132,10 @@ internal static partial class HelperProcess
         public const uint TOKEN_QUERY = 0x0008;
         [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
         [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, [System.Runtime.InteropServices.Out] char[] name, ref int size);
     }
 }

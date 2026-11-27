@@ -25,14 +25,17 @@ public sealed partial class SessionRunner
     /// <summary>服务送来的权限状态编号（只认更新的）。</summary>
     private long _authoritySeq = -1;
     /// <summary>租约到什么时候（Environment.TickCount64）：服务每秒续一次，过了就当作暂停。</summary>
-    private long _leaseUntil = long.MaxValue;
-    /// <summary>工作进程多久收不到服务的"租约"就当作暂停（和 WorkerSessionHost.LeaseMs 一样）。</summary>
-    private const int LeaseMs = 4000;
+    /// <summary>租约到什么时候：服务定的绝对时刻（SleepClock，两边共用）；一开始（还没收到）不限。</summary>
+    private long _leaseExpires = long.MaxValue;
+    /// <summary>服务说现在的上限是第几版；这边用上了的是第几版。用上的比服务说的旧：安全界面、锁屏先都不给，等新的上限到。</summary>
+    private long _requiredRevision;
+    private long _appliedRevision;
     /// <summary>中继发送队列里哪些是剪贴板（放行时的代数）：出队时再对一次。</summary>
     private readonly ConditionalWeakTable<byte[], StrongBox<int>> _clipboardFrames = new();
     /// <summary>平常桌面的画面、声音问服务的结果记这么久（安全界面、锁屏的每一帧都问）。</summary>
     private const int NormalApprovalMs = 100;
-    private long _normalApprovedAt = LongAgo;
+    /// <summary>平常桌面上服务最近一次批的：服务看的时刻（SleepClock）、那时的锁屏代数。</summary>
+    private (long ObservedAt, long LockGeneration) _normalApproval = (LongAgo, -1);
     /// <summary>
     /// 最后交给传输的那一下（中继的 SendAsync、快速线路的 SendVideo / SendAudio）和收紧排成一队：交之前拿着它再对一次段号、能不能看；
     /// 收紧的一方改完 gate、放开 _desktop 之后也拿一下它（<see cref="MediaBarrier"/>）。这之后不会再有旧的一段的画面、声音交出去。
@@ -84,27 +87,31 @@ public sealed partial class SessionRunner
     }
 
     /// <summary>拿着 _desktop 锁：现在算不算暂停（服务说了暂停，或者租约过期了：服务那边卡住、管道堵住）。</summary>
-    private bool Suspended() => _secureSuspended || Environment.TickCount64 > _leaseUntil;
+    private bool Suspended() => _secureSuspended || SleepClock.Now > _leaseExpires || _appliedRevision < _requiredRevision;
 
     /// <summary>键鼠线程上、拿着 _desktop 锁：每一下之前按现在的权限（含租约）重新定管理员权限的窗口收不收。</summary>
     private void RefreshElevatedFilter() => UpdateElevatedFilter();
 
     /// <summary>
-    /// 服务送来的权限状态（seq 只认更新的；同一个 seq 只续租约）：暂停 / 接着来。每收到一次续 4 秒租约。
+    /// 服务送来的权限状态（seq 只认更新的；同一个 seq 只续租约）：暂停 / 接着来、现在的上限是第几版、租约到哪个时刻（服务定的绝对时刻，
+    /// 晚到的旧租约也不会把已经过期的再打开：它带的时刻早就过了）。
     /// </summary>
-    internal void ApplyAuthority(long seq, bool suspended)
+    internal void ApplyAuthority(long seq, bool suspended, long revision = 0, long expiresAt = long.MaxValue)
     {
         bool release = false, changed = false;
         lock (_desktop)
         {
             if (seq < _authoritySeq) return;
-            _leaseUntil = Environment.TickCount64 + LeaseMs;
-            if (seq == _authoritySeq) return;
-            _authoritySeq = seq;
-            if (_secureSuspended != suspended)
+            _leaseExpires = expiresAt;
+            if (seq > _authoritySeq)
             {
-                changed = true;
-                _secureSuspended = suspended;
+                _authoritySeq = seq;
+                // 上限调低了、新的上限还在路上（revision 比用上的新）：先当暂停，等 restrict 到了再说
+                if (revision > _requiredRevision) (_requiredRevision, changed) = (revision, true);
+                if (_secureSuspended != suspended) (_secureSuspended, changed) = (suspended, true);
+            }
+            if (changed)
+            {
                 UpdateElevatedFilter();
                 var gate = _gate!;
                 var before = gate.Generation;
@@ -114,16 +121,25 @@ public sealed partial class SessionRunner
             }
         }
         if (!changed) return;
-        AgentLog.Info(suspended ? "和服务器的连接断了：安全界面、锁屏先都不给，等重连后补发的请求用上" : "重连后补发的请求用上了：安全界面、锁屏照常");
+        AgentLog.Info(suspended ? "和服务器的连接断了：安全界面、锁屏先都不给，等重连后补发的请求用上" : "权限状态更新了（暂停已解除，或者上限在调低）");
         Narrowed(release);
     }
 
-    internal void RestrictGrant(SecureDesktopGrant limit)
+    /// <summary>开始时手里的上限是第几版（start 里带的、或者之前先到的 restrict 的）。</summary>
+    internal void StartRevision(long revision)
+    {
+        lock (_desktop) (_appliedRevision, _requiredRevision) = (Math.Max(_appliedRevision, revision), Math.Max(_requiredRevision, revision));
+    }
+
+    /// <summary>服务调低的上限（revision：第几版）。</summary>
+    internal void RestrictGrant(SecureDesktopGrant limit, long revision = 0)
     {
         bool release;
         lock (_desktop)
         {
             _grant = _grant.Restrict(limit);
+            if (revision > _appliedRevision) _appliedRevision = revision;
+            if (revision > _requiredRevision) _requiredRevision = revision;
             UpdateElevatedFilter();
             _resendConfig = true;
             var gate = _gate!;
@@ -173,9 +189,13 @@ public sealed partial class SessionRunner
     {
         if (_clipboardFrames.TryGetValue(frame, out var generation))
         {
-            lock (_desktop)
-                if (!_peer || !_gate!.CanUseClipboard(generation.Value)) return null;
-            return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+            // 和画面一样：对代数和交给 WebSocket 在 _mediaLock 里一起做，收紧（MediaBarrier）之后不会再交出旧代数的剪贴板
+            lock (_mediaLock)
+            {
+                lock (_desktop)
+                    if (!_peer || !_gate!.CanUseClipboard(generation.Value)) return null;
+                return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+            }
         }
         if (!_mediaEpochs.TryGetValue(frame, out var epoch)) return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
         lock (_mediaLock)
@@ -272,11 +292,14 @@ public sealed partial class SessionRunner
     {
         if (_service!.ConfirmDesktopFrame is { } confirm)
         {
-            // 平常的桌面：服务批过 100 ms 以内的就不再问（服务刚收到锁定通知、这边还没收到的那一下，最多多发 100 ms）
-            if (kind == RemoteDesktopKind.Normal && Environment.TickCount64 - Interlocked.Read(ref _normalApprovedAt) < NormalApprovalMs) return true;
-            var ok = confirm(kind, _cts.Token);
-            if (kind == RemoteDesktopKind.Normal) Interlocked.Exchange(ref _normalApprovedAt, ok ? Environment.TickCount64 : LongAgo);
-            return ok;
+            // 平常的桌面：服务看的时刻（不是这边收到回答的时刻）100 ms 以内、锁屏代数还是那时的，就不再问
+            if (kind == RemoteDesktopKind.Normal)
+                lock (_desktop)
+                    if (SleepClock.Now - _normalApproval.ObservedAt < NormalApprovalMs && _normalApproval.LockGeneration == _lockGeneration) return true;
+            var answer = confirm(kind, _cts.Token);
+            if (kind == RemoteDesktopKind.Normal)
+                lock (_desktop) _normalApproval = answer.See ? (answer.ObservedAt, answer.LockGeneration) : (LongAgo, -1);
+            return answer.See;
         }
         return kind == RemoteDesktopKind.Normal || (kind == RemoteDesktopKind.SecurePrompt && _service.ConfirmSecureFrame?.Invoke(_cts.Token) == true);
     }

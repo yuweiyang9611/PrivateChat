@@ -28,13 +28,19 @@ namespace PrivateChat.Agent.Session;
 /// </summary>
 public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant,
     Func<CancellationToken, bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null,
-    Func<int, long, CancellationToken, Task<string?>>? SendSas = null, Func<RemoteDesktopKind, CancellationToken, bool>? ConfirmDesktopFrame = null,
+    Func<int, long, CancellationToken, Task<string?>>? SendSas = null, Func<RemoteDesktopKind, CancellationToken, FrameApproval>? ConfirmDesktopFrame = null,
     Func<IPresenceSource>? Presence = null, Action<string, System.Text.Json.Nodes.JsonObject>? NotifyService = null,
-    Func<long, CancellationToken, bool>? AnnounceLockOperation = null)
+    Func<long, CancellationToken, LockPermit?>? AnnounceLockOperation = null)
 {
     /// <summary>真服务的工作进程用去特权令牌；这里记完整令牌探测通过的显示器（开发模式为 null）。</summary>
     internal IReadOnlySet<string>? FullTokenValidatedOutputs { get; init; }
 }
+
+/// <summary>服务批一帧画面的回答：批不批、服务那时的锁屏代数、服务看的时刻（SleepClock）。</summary>
+public readonly record struct FrameApproval(bool See, long LockGeneration, long ObservedAt);
+
+/// <summary>服务给的锁屏操作许可：编号、到期时刻（Session.SleepClock，两边共用的含睡眠时钟，服务定的）。</summary>
+public readonly record struct LockPermit(bool Ok, long Permit, long ExpiresAt);
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -769,8 +775,7 @@ public sealed partial class SessionRunner : ISessionHost
             },
             _desktop,
             // 拿着锁看：控制模式、现在能操作、代数和段号都没变、收到时围栏开着（安全界面上还要挂在同一个桌面上）
-            (item, attached) => _peer && !_cts.IsCancellationRequested && !_quiesced && _gate!.CanApply(item, attached)
-                && LockOperationAnnounced(item) && StillShownForInput(item.Frame),
+            (item, attached) => _peer && !_cts.IsCancellationRequested && !_quiesced && _gate!.CanApply(item, attached) && InputStillShown(item),
             ApplyInput,
             InputFailed,
             // 全部松开一直能在 Default 上发；允许操作的安全桌面（Target）上也能
@@ -779,7 +784,7 @@ public sealed partial class SessionRunner : ISessionHost
             // 每个输入之前跟到现在允许操作的那个桌面上（UAC、Ctrl+Alt+Del、锁屏；平常的桌面就是 Default）；哪里都不让操作时回到原来的桌面
             Target = () => _gate!.Access.Operate && !_gate.FollowFailed ? _gate.Name : null,
             // 锁屏上的操作先问服务（它记下来才让做）；全部松开只在现在确实允许的界面上发
-            BeforeApply = AnnounceLockOperation,
+            BeforeApply = PrepareInput,
             ReleaseAllowed = ReleaseAllowedHere,
         };
         pump.Overflowed += () =>
@@ -813,12 +818,14 @@ public sealed partial class SessionRunner : ISessionHost
     private InputApplied ApplyInput(ControlFrame frame)
     {
         RefreshElevatedFilter();
+        var before = _input.Delivered;
         // 文字被挡掉了要告诉键鼠线程：剩下的段不发了
         InputApplied result;
         if (frame is ControlFrame.Text t)
             result = !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
         else result = Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
-        if (result == InputApplied.Sent) NoteDelivered(frame);
+        // 真往系统里送了的才算"送进去了"（挡掉的、零滚动的不算）
+        if (result == InputApplied.Sent) NoteDelivered(frame, _input.Delivered > before);
         return result;
     }
 
@@ -1599,7 +1606,9 @@ public sealed partial class SessionRunner : ISessionHost
                 // Winlogon 既可能是确认窗口，也可能已经是锁屏。采集线程只核对，不放宽 desktop-watch 的决定。
                 var observed = videoProbe.Snapshot();
                 lock (_desktop)
-                    if (gate.SawConsentProcess && !observed.ConsentRunning || gate.TopWindow != 0 && observed.TopWindow != gate.TopWindow)
+                    // UAC：这个线程挂在 Winlogon 上，前台（键鼠落到的）也要是 consent.exe 的；对不上就盖住、重新确认
+                    if (gate.SawConsentProcess && !observed.ConsentRunning || gate.TopWindow != 0 && observed.TopWindow != gate.TopWindow
+                        || epochKind == RemoteDesktopKind.SecurePrompt && !videoProbe.InputTarget(observed).Consent)
                     {
                         _watch!.RequestRecheck();
                         return false;

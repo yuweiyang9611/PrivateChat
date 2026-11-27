@@ -22,8 +22,14 @@ internal sealed partial class WorkerSessionHost
     private bool _suspended;
     private long _authorityGeneration = -1;
     private long _authoritySeq;
+    /// <summary>上限是第几版（每调低一次加一）：租约里带着，工作进程用上的比它旧就先当暂停。</summary>
+    private long _grantRevision;
     private bool _closing;
     private IConsoleState _console = WindowsConsoleState.Instance;
+    /// <summary>
+    /// 这次远程绑定的那一次登录（WTS 的登录时间）。起工作进程时问不到（查询一时失败、还没人登录的 PIN 远程）就先空着，
+    /// 之后第一次在这个会话里问到确定的登录时间时绑上；两边都问不到不算对得上。拿着 _authority 读写。
+    /// </summary>
     private DateTime? _launchLogon;
     private int _desktopSequence = -1;
     private (RemoteDesktopKind Kind, bool See, bool Operate)? _desktopState;
@@ -35,8 +41,7 @@ internal sealed partial class WorkerSessionHost
         lock (_authority)
         {
             if (Request.Consent != RemoteConsentType.Prompt || !_grant.AllowUac) return;
-            var logon = _console.Info(session).LogonTime;
-            if (ConsentBinding.Take(Id, session, logon)) return;
+            if (ConsentBinding.Take(Id, session, _launchLogon ?? _console.Info(session).LogonTime)) return;
             _grant = _grant with { AllowUac = false };
             Request = Request with { AllowUac = false };
         }
@@ -66,8 +71,26 @@ internal sealed partial class WorkerSessionHost
         if (peer is not null) _ = SendAuthorityAsync(peer, message);
     }
 
-    /// <summary>拿着 _authority 调。</summary>
-    private JsonObject AuthorityMessage() => new() { ["seq"] = _authoritySeq, ["suspended"] = _suspended };
+    /// <summary>拿着 _authority 调。租约到期时刻是服务定的绝对时刻（SleepClock，两边共用）。</summary>
+    private JsonObject AuthorityMessage() => new()
+    {
+        ["seq"] = _authoritySeq, ["suspended"] = _suspended, ["revision"] = _grantRevision, ["expiresAt"] = SleepClock.Now + LeaseMs,
+    };
+
+    /// <summary>
+    /// 拿着 _authority 调：这一次看到的登录时间是不是这次远程绑定的那一次。还没绑（起的时候问不到、没人登录）：第一次问到确定的就绑上。
+    /// 问不到（null）的一律不算对得上。
+    /// </summary>
+    private bool LogonMatches(DateTime? now)
+    {
+        if (now is not { } seen) return false;
+        if (_launchLogon is null)
+        {
+            _launchLogon = seen;
+            AgentLog.Info($"远程 {Id}：绑定这个会话现在的这一次登录");
+        }
+        return _launchLogon == seen;
+    }
 
     private async Task SendAuthorityAsync(PipePeer peer, JsonObject message)
     {
@@ -96,15 +119,20 @@ internal sealed partial class WorkerSessionHost
     /// 这一帧画面（或声音）能不能发：服务自己看控制台、登录、锁屏，再按自己手里的上限批。
     /// 平常桌面：会话没锁、服务没收到锁定通知（锁着的话要这次远程本来就能看锁屏）；UAC：还要没暂停、能看 UAC；锁屏：没暂停、能看锁屏。
     /// </summary>
-    private bool ApprovesFrame(RemoteDesktopKind kind)
+    private JsonObject ApprovesFrame(RemoteDesktopKind kind)
     {
         bool approved;
+        long generation;
+        var observedAt = SleepClock.Now;
         lock (_authority)
         {
+            generation = SessionLockNotice.Current(_session).Generation;
             approved = Approves(kind);
             if (approved && kind is RemoteDesktopKind.SecurePrompt or RemoteDesktopKind.LockScreen) _audit.Approved(kind);
+            if (approved && kind == RemoteDesktopKind.LockScreen) DiscloseLockScreen();
         }
-        return approved;
+        // 服务看的时刻、那时的锁屏代数：工作进程按这两样记平常桌面的批准，晚到的旧回答不会多给
+        return new JsonObject { ["see"] = approved, ["lockGeneration"] = generation, ["observedAt"] = observedAt };
     }
 
     /// <summary>拿着 _authority 调。</summary>
@@ -113,7 +141,7 @@ internal sealed partial class WorkerSessionHost
         if (_finished.Task.IsCompleted || _closing || _cts.IsCancellationRequested) return false;
         if (_console.ActiveId() != _session) return false;
         var info = _console.Info(_session);
-        if (info.ConnectState != ConsoleOwnership.Active || info.LogonTime != _launchLogon) return false;
+        if (info.ConnectState != ConsoleOwnership.Active || !LogonMatches(info.LogonTime)) return false;
         var lockedOrUnsure = SessionLockNotice.IsHeld(_session) || info.Lock != ConsoleSession.LockState.Unlocked;
         var lockScreen = !_suspended && DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, Request.Mode, Request.Consent, _grant).See;
         return kind switch
