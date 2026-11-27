@@ -836,7 +836,10 @@ async function moveOnCanvas(page, fx, fy) {
     problems: await diag.locator('[data-testid=diagnostics-problem]').allTextContents().catch(() => []),
     none: await diag.locator('[data-testid=diagnostics-no-snapshot]').count().catch(() => 0),
   }
-  check('诊断：这台电脑的硬件（处理器型号、至少一张显卡）', !!cpuName && hardwareSeen.gpus.length >= 1 && hardwareSeen.gpus.every((g) => g.trim().length > 0), hardwareSeen)
+  // 没报上来时看被控端这一路的探测怎么样了（只在没有远程的时候探，一开始远程就停下；电脑很忙时可能等不到探完）
+  const hardwareOk = !!cpuName && hardwareSeen.gpus.length >= 1 && hardwareSeen.gpus.every((g) => g.trim().length > 0)
+  check('诊断：这台电脑的硬件（处理器型号、至少一张显卡）', hardwareOk,
+    hardwareOk ? hardwareSeen : { ...hardwareSeen, agent: agent.out.match(/[^\r\n]*(?:探测|遥测)[^\r\n]*/g)?.slice(-12) ?? [] })
   const encoders = await diag.locator('[data-testid=diagnostics-encoder]').evaluateAll((els) => els.map((e) => ({
     name: e.dataset.name, hardware: e.dataset.hardware, avgMs: e.dataset.testAvgMs, framesOut: e.dataset.testFramesOut,
   }))).catch(() => [])
@@ -1618,11 +1621,13 @@ async function moveOnCanvas(page, fx, fy) {
       const sasFrom = inputs(agent).length
       const keys = admin.locator('button', { hasText: '特殊键' })
       const sasItem = admin.getByRole('menuitem', { name: 'Ctrl+Alt+Del', exact: true })
+      // 菜单是点了以后才慢慢展开的；开着的时候再点一下"特殊键"会把它收起（收起的动画里菜单项还算看得见）。
+      // 所以：菜单没开才点，等它开好，再等 Ctrl+Alt+Del 出现（画出新画面、回执之后才有，菜单开着时会直接加进去）
+      const winItem = admin.getByRole('menuitem', { name: 'Win 键', exact: true })
       const menuReady = !!await until(async () => {
-        await keys.click()
-        if (await sasItem.isVisible().catch(() => false)) return true
-        await admin.keyboard.press('Escape')
-        return false
+        if (!await winItem.isVisible().catch(() => false)) await keys.click()
+        await winItem.waitFor({ timeout: 3000 }).catch(() => undefined)
+        return sasItem.waitFor({ timeout: 2000 }).then(() => true, () => false)
       }, 10000, 300)
       if (menuReady) await sasItem.click()
       const sasLine = !!await until(() => inputs(agent).slice(sasFrom).some((e) => e.t === 'sas'), 5000)
