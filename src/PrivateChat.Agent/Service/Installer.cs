@@ -65,6 +65,9 @@ internal static partial class Installer
         if (args is ["--recover-install", var attempt] && Guid.TryParseExact(attempt, "N", out var id))
         {
             if (!elevated) return InstallerExit.NotElevated;
+            using (var self = WindowsIdentity.GetCurrent())
+                if (!self.IsSystem) return RecoverOnRequest(id);
+            // 开机时服务起的（退回首次安装、删掉新装的服务登记以后，见 DeleteRegistration）：没有人看，不弹窗
             using var guard = SafeDirectory.TransactionLock(Guid.Empty);
             ProductRegistry.ResetUnsafe(AgentLog.Info);
             if (InstallTransaction.Read() is { } abandoned && (abandoned.DeletionPending || abandoned is { Handover: true, Service.Registered: false }) &&
@@ -512,6 +515,13 @@ internal static partial class Installer
         return false;
     }
 
+    /// <summary>
+    /// 安装时会带进新数据目录的原配置（和开始安装时 Capture 读的是同一份：<see cref="InstallData.ReadPrevious"/>，没做完的那笔就用它记下的），
+    /// 确认窗口按它说原来的配对会怎样。以前只读 config.json：install.json 读不出来时窗口说"配对留着"，装完却是新设备。
+    /// </summary>
+    private static AgentConfig? CarriedConfig(InstallTransaction? unfinished, InstalledService service) =>
+        unfinished is not null ? unfinished.Previous?.Config : InstallData.ReadPrevious(ServicePaths.Root, service.Image)?.Config;
+
     private static HandoverApproval DescribeSetup(string setup, AgentConfig? previous, bool registered)
     {
         if (!AgentConfig.TryParseSetup(setup, out var url, out var id, out var secret))
@@ -556,14 +566,24 @@ internal static partial class Installer
             {
                 approved = null;
                 _install.Enabled = true;
-                if (_setup.Text.Trim().Length == 0) { endpoint.Text = ""; return; }
+                if (_setup.Text.Trim().Length == 0)
+                {
+                    // 不填配置串 = 只换程序：原来配好了对的说一句会留着；查不出来就和以前一样什么都不说
+                    try
+                    {
+                        var installed = InstalledService.Capture();
+                        endpoint.Text = HandoverApproval.UpgradeText(CarriedConfig(InstallTransaction.Read(), installed), installed.Registered);
+                    }
+                    catch (Exception) { endpoint.Text = ""; }
+                    return;
+                }
                 try
                 {
                     var service = InstalledService.Capture();
-                    var journal = InstallTransaction.Read();
-                    var saved = journal is null ? InstallData.ReadConfig(service.Image) : journal.Previous?.Config;
+                    var saved = CarriedConfig(InstallTransaction.Read(), service);
                     approved = DescribeSetup(_setup.Text.Trim(), saved, service.Registered);
-                    endpoint.Text = $"这台电脑将连接到：{approved.Address}" + (approved.Replace ? "\r\n继续安装会替换原有配对或连接凭据。" : "")
+                    var pairing = approved.PairingText(saved);
+                    endpoint.Text = $"这台电脑将连接到：{approved.Address}" + (pairing.Length == 0 ? "" : "\r\n" + pairing)
                         + (perUserRunning ? "\r\n" + PerUserNotice : "");
                 }
                 catch (DirectoryUntrustedException ex) { endpoint.Text = ex.Message; _install.Enabled = false; }

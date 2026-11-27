@@ -89,6 +89,97 @@ internal static partial class Installer
 
     private const string BlockedMessage = "无法核对原来的数据文件夹。服务已停用，请重新运行安装程序恢复。";
 
+    /// <summary>
+    /// 电脑前的人双击程序、答应了"上次安装没有完成。要恢复后继续设置这台电脑吗？"（<see cref="SwitchCoordinator"/> 以管理员身份起的 --recover-install）。
+    /// 首次运行装成服务没做完的：和以前一样退回到没有服务，那边接着按用户运行（托盘会起来，这里不另外说）。
+    /// 装在已有的服务上没做完的（升级、重装时安装程序被结束）：退回到装之前，原来的服务接着跑（<see cref="RecoveryRules.RecoverOnRequest"/>）。
+    /// 还有服务的话，做完一定弹窗说结果或原因（2026-11-27 虚拟机第六轮：以前这种情况什么都不做、什么都不说）。
+    /// </summary>
+    private static int RecoverOnRequest(Guid id)
+    {
+        ApplicationConfiguration.Initialize();
+        var notes = new List<string>();
+        void Note(string line)
+        {
+            AgentLog.Info(line);
+            notes.Add(line);
+        }
+        var rolledBack = false;
+        try
+        {
+            // 服务启动时也会短暂拿着这把锁（处理安装记录）：等几秒；一直拿不到才是另一个安装窗口开着
+            Microsoft.Win32.SafeHandles.SafeFileHandle? guard = null;
+            for (var clock = System.Diagnostics.Stopwatch.StartNew(); guard is null; Thread.Sleep(250))
+            {
+                try { guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false); }
+                catch (IOException) when (clock.Elapsed < TimeSpan.FromSeconds(10)) { }
+                catch (IOException)
+                {
+                    ShowOnTop("还有一个安装或卸载的窗口开着：请在那个窗口里做完，或者把它关掉，再双击一次这个程序。");
+                    return InstallerExit.Failed;
+                }
+            }
+            using (guard)
+            {
+                if (SafeDirectory.ProgramDirectory(ServicePaths.ProgramDir) == true) InitLog(ServicePaths.ProgramDir);
+                AgentLog.Info($"恢复上次的安装（{AgentService.Version}，事务 {id:N}）开始");
+                ProductRegistry.ResetUnsafe(Note);
+                if (InstallTransaction.Read() is { } abandoned && RecoveryRules.RecoverOnRequest(abandoned.Id == id, InstallTransaction.Outcome(id),
+                    abandoned.DeletionPending, abandoned.Handover, abandoned.Service.Registered, abandoned.Uninstall))
+                {
+                    RecoverPrevious(Note);
+                    rolledBack = true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowOnTop($"恢复上次的安装没有完成：{InstallerFailure.Report("恢复上次的安装", ex)}");
+            return ex is HandoverException error ? error.Code : InstallerExit.Failed;
+        }
+
+        var pending = ServiceSwitch.Pending();
+        var registered = ServiceControl.Registered(Name);
+        var running = registered && WaitUntilRunning(start: !pending);
+        var notice = RecoveryRules.AfterRecoverRequest(rolledBack, pending, registered, running);
+        AgentLog.Info($"恢复上次的安装结束：{notice}");
+        if (notice == RecoverNotice.None) return InstallerExit.Ok; // 退回成按用户运行：发起的那一方接着起托盘
+        var text = RecoveryRules.RecoverText(notice);
+        if (notice is RecoverNotice.NotRunning or RecoverNotice.StillPending)
+            text = string.Join(Environment.NewLine, notes.Prepend(text).Append(InstallerFailure.WhereToLook));
+        ShowOnTop(text);
+        return running ? InstallerExit.Ok : pending ? InstallerExit.RollbackIncomplete : InstallerExit.ServiceStartFailed;
+    }
+
+    /// <summary>等服务跑起来（最多 30 秒）。start：停着的话先启动它（没有没做完的安装时；电脑前的人就是要它恢复运行）。</summary>
+    private static bool WaitUntilRunning(bool start)
+    {
+        if (start && ServiceControl.State(Name) == ServiceControl.Stopped)
+        {
+            try { ServiceControl.Start(Name); }
+            catch (System.ComponentModel.Win32Exception ex) { AgentLog.Warn($"没能启动服务：{ex.Message}"); return false; }
+        }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            var state = ServiceControl.State(Name);
+            if (state == ServiceControl.Running) return true;
+            // 刚启动时可能还没从"停止"变过来：停着超过 3 秒才算没起来
+            if ((state is null or ServiceControl.Stopped && clock.Elapsed > TimeSpan.FromSeconds(3)) || clock.Elapsed > TimeSpan.FromSeconds(30)) return false;
+            Thread.Sleep(250);
+        }
+    }
+
+    /// <summary>
+    /// 弹窗说一句：命令行、双击起的提权进程没有自己的窗口，用一个置顶的空窗口当主人，不然这个框会压在资源管理器后面（虚拟机第四轮）。
+    /// </summary>
+    private static void ShowOnTop(string text)
+    {
+        using var owner = new Form { TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen, Size = new Size(1, 1), Opacity = 0 };
+        owner.Show();
+        MessageBox.Show(owner, text, Title);
+    }
+
     internal static void RecoverExpiredPreflight()
     {
         Guid? pending;
@@ -188,6 +279,7 @@ internal static partial class Installer
                 throw new DirectoryUntrustedException();
             ServiceControl.SetEnvironment(Name, new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = ServicePaths.RuntimeDir });
         }
+        string? kept = null;
         if (journal.Aside is { } aside && (journal.Parked || Path.Exists(aside)))
         {
             try
@@ -195,7 +287,11 @@ internal static partial class Installer
                 if (journal.Previous?.Complete != true || journal.OriginalIdentity is null) throw new DirectoryUntrustedException();
                 InstallData.Clear(aside, journal.OriginalIdentity);
             }
-            catch (Exception) { progress($"有些旧文件无法清理，已保留在 {aside}。"); }
+            catch (Exception)
+            {
+                kept = aside;
+                progress($"有些旧文件无法清理，已保留在 {aside}。");
+            }
         }
         foreach (var file in new[] { journal.Backup, journal.UnsafeBackup })
         {
@@ -203,6 +299,31 @@ internal static partial class Installer
             catch (Exception) { progress($"设置已保存，旧程序副本保留在 {file}。"); }
         }
         InstallTransaction.Clear();
+        InstallData.ClearQuarantine(kept);
+    }
+
+    /// <summary>
+    /// 退回做完：这一笔挪开的原数据目录（里面的记录已经核对过、写进了现在用的目录）删掉，跟提交后一样；
+    /// 原来的记录不完整、或者删不掉的留着并说一声。再把以前留下的旧数据目录清一遍。
+    /// </summary>
+    private static void CompleteRollback(InstallTransaction journal, Action<string> progress)
+    {
+        string? kept = null;
+        if (journal.Aside is { } aside && Path.Exists(aside))
+        {
+            try
+            {
+                if (journal.Previous?.Complete != true || journal.OriginalIdentity is null) throw new DirectoryUntrustedException();
+                InstallData.Clear(aside, journal.OriginalIdentity);
+            }
+            catch (Exception)
+            {
+                kept = aside;
+                progress($"上次的旧文件保留在 {aside}。");
+            }
+        }
+        InstallTransaction.CompleteRollback(journal.Id);
+        InstallData.ClearQuarantine(kept);
     }
 
     private static void Rollback(InstallTransaction journal, Action<string> progress)
@@ -231,7 +352,7 @@ internal static partial class Installer
             if (boot) ServiceControl.SetStartType(Name, old.Start, old.Image);
             else old.Resume();
             if (journal.UnsafeImageSaved && File.Exists(journal.UnsafeBackup)) DeleteOrDefer(journal.UnsafeBackup);
-            InstallTransaction.CompleteRollback(journal.Id);
+            CompleteRollback(journal, progress);
             return;
         }
         var ok = true;
@@ -399,8 +520,7 @@ internal static partial class Installer
             throw new HandoverException(InstallerExit.RollbackIncomplete);
         }
         using var bootTree = boot && old.Registered ? PinRestoredTree(journal, progress, boot) : null;
-        if (journal.Aside is { } aside && Path.Exists(aside)) progress($"上次的旧文件保留在 {aside}。");
-        InstallTransaction.CompleteRollback(journal.Id);
+        CompleteRollback(journal, progress);
     }
 
     private static HandoverException BlockRestore(InstallTransaction j, Action<string> progress, bool boot)

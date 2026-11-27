@@ -37,7 +37,7 @@ internal static class HandoverImport
             {
                 installer?.Dispose();
                 if (permit is not null) Fail(id, InstallerExit.HandoverFailed);
-                return InstallerExit.HandoverFailed;
+                return AfterFailedHandover(id, InstallerExit.HandoverFailed);
             }
         }
 #if DEBUG
@@ -122,7 +122,8 @@ internal static class HandoverImport
                 if ((await channel.ReceiveAsync(limit.Token))?["cmd"]?.GetValue<string>() != "checked") return InstallerExit.HandoverFailed;
             }
 #endif
-            return result.Committed || (development && result.Code == InstallerExit.OtherDevice) ? null : result.Code;
+            if (result.Committed || (development && result.Code == InstallerExit.OtherDevice)) return null;
+            return development ? result.Code : AfterFailedHandover(id, result.Code);
 
             HandoverResult Save()
             {
@@ -200,7 +201,7 @@ internal static class HandoverImport
             AgentLog.Warn($"服务交接中断（{ex.GetType().Name}）");
             if (!development && InstallTransaction.Outcome(id) == 0) return null;
             RecordFailure(InstallerExit.HandoverFailed);
-            return InstallerExit.HandoverFailed;
+            return development ? InstallerExit.HandoverFailed : AfterFailedHandover(id, InstallerExit.HandoverFailed);
         }
 
         void RecordFailure(int code, HandoverPayload? payload = null)
@@ -254,6 +255,44 @@ internal static class HandoverImport
             return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// 这次交接没成（code）。启动这次服务的安装程序已经不在了（被结束、崩溃）：没人会来退回这次安装，服务自己按开机时的规矩处理安装记录
+    /// （<see cref="Installer.RecoverForBoot"/>：退回到装之前、恢复故障重启，和重启电脑以后一样），能接着跑就接着跑
+    /// （2026-11-27 虚拟机第六轮：安装程序在停了服务以后被结束，服务这里停在退出码 5，故障重启也还关着，直到重启电脑都没有远程协助）。
+    /// 安装程序还在：照旧退出，由它退回（它拿着安装锁，RecoverForBoot 也不会动）。
+    /// </summary>
+    private static int? AfterFailedHandover(Guid id, int code)
+    {
+        if (!RecoveryRules.RecoverAfterHandover(code, InstallerGone(id))) return code;
+        AgentLog.Warn("发起这次安装的程序已经退出了，服务自己退回这次没做完的安装");
+        var exit = Installer.RecoverForBoot();
+        if (exit is null)
+        {
+            const string text = "安装程序中途退出了：服务已经退回到安装之前的设置，接着运行。";
+            AgentLog.Info(text);
+            try { EventLogWriter.Write("PrivateChat 远程协助服务：" + text, EventLogWriter.Warning); }
+            catch (Exception) { }
+        }
+        return exit;
+    }
+
+    /// <summary>记录里这笔安装的安装程序（进程号 + 启动时间）已经退出。查不清的一律当它还在（照旧退出，不抢着退回）。</summary>
+    private static bool InstallerGone(Guid id)
+    {
+        try
+        {
+            if (InstallTransaction.Reservation() is not { } attempt || attempt.Id != id) return false;
+            using var process = new ObservedProcess(attempt.Pid);
+            return process.HasExited || process.Created != attempt.Created;
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 87) { return true; } // 没有这个进程了
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"看不清安装程序还在不在（{ex.GetType().Name}），照旧退出");
+            return false;
+        }
     }
 
     private static void Fail(Guid id, int code, HandoverPayload? payload = null) => InstallTransaction.Locked(id, () =>

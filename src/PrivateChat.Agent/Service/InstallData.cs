@@ -211,6 +211,33 @@ internal sealed class InstallData
         SafeDirectory.Remove(root);
     }
 
+    /// <summary>
+    /// 删掉以前的安装、退回挪开后留下的旧数据目录（<c>C:\ProgramData\PrivateChat.&lt;编号&gt;.untrusted</c>；2026-11-27 虚拟机第六轮：每次被打断的安装留一个，越积越多）。
+    /// 安装做完、退回做完、拿着安装锁的时候调。只删、不读也不合并：名字对得上（<see cref="RecoveryRules.QuarantineName"/>），
+    /// 所有者和权限和数据目录一样（<see cref="Clear"/> 看 Verdict：普通用户建的、改过权限的、联接都不碰），也只删认得的文件；删不掉的留着、记一行。
+    /// keep：这一次刚说过"保留在……"的那个，这次先不删。
+    /// </summary>
+    internal static void ClearQuarantine(string? keep)
+    {
+        try
+        {
+            var root = ServicePaths.Root;
+            var name = Path.GetFileName(root);
+            foreach (var path in Directory.EnumerateDirectories(Path.GetDirectoryName(root)!, name + ".*.untrusted").ToArray())
+            {
+                if (!RecoveryRules.QuarantineName(Path.GetFileName(path), name) || string.Equals(path, keep, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if (SafeDirectory.Identity(path) is not { } identity) continue;
+                    Clear(path, identity);
+                    AgentLog.Info($"删掉了以前留下的旧数据目录 {path}");
+                }
+                catch (Exception ex) { AgentLog.Info($"以前留下的旧数据目录 {path} 没删掉（{ex.GetType().Name}），先留着"); }
+            }
+        }
+        catch (Exception ex) { AgentLog.Warn($"没能清理以前留下的旧数据目录：{ex.Message}"); }
+    }
+
     internal static string? Uninstall(string rootPath, string? identity)
     {
         if (identity is null) return SafeDirectory.Park(rootPath);

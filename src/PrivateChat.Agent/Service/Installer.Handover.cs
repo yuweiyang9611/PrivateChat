@@ -24,11 +24,8 @@ internal static partial class Installer
         // 没装成都要说一声（以前只有"操作失败"才弹窗，交接失败时提权后的窗口一关就什么都没有了）
         else if (result.Code != InstallerExit.Ok && devDirectory is null)
         {
-            // 命令行起的、没有自己的窗口：用一个置顶的空窗口当主人，不然这个框会压在资源管理器后面（虚拟机第四轮）
-            using var owner = new Form { TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen, Size = new Size(1, 1), Opacity = 0 };
-            owner.Show();
             var shown = result.Message.Contains(InstallerFailure.WhereToLook, StringComparison.Ordinal) ? result.Message : $"{result.Message}{Environment.NewLine}{InstallerFailure.WhereToLook}";
-            MessageBox.Show(owner, $"安装没有完成：{shown}", Title);
+            ShowOnTop($"安装没有完成：{shown}");
         }
         return result.Code;
     }
@@ -211,15 +208,16 @@ internal static partial class Installer
                 try { account = new SecurityIdentifier(sid!).Translate(typeof(NTAccount)).Value; } catch (IdentityNotMappedException) { }
                 var old = InstalledService.Capture();
                 var unfinished = InstallTransaction.Read();
-                var previous = unfinished is null ? InstallData.ReadConfig(old.Image) : unfinished.Previous?.Config;
+                var previous = CarriedConfig(unfinished, old);
                 var approval = HandoverApproval.Describe(previous, preview, old.Registered);
                 var sourceAddress = AgentConfig.DisplayServer(preview.ServerUrl) + new Uri(preview.ServerUrl).AbsolutePath.TrimEnd('/');
+                var pairing = approval.PairingText(previous);
                 BeginInvoke(() =>
                 {
                     _log.Text = (unfinished?.RestoreBlocked == true ? BlockedMessage + "\r\n" : "") + $"这台电脑将连接到：{approval.Address}\r\n发起安装的 Windows 账户：{account}（{sid}）\r\n"
                         + (sourceAddress == approval.Address ? "" : $"原程序使用的服务器：{sourceAddress}\r\n")
-                        + $"电脑名称：{preview.DeviceName}\r\n设备编号：{preview.DeviceId?.ToString() ?? "尚未配对"}\r\n"
-                        + (approval.Replace ? previous is null ? "如果这台电脑已经配对，继续安装会替换原有配对。\r\n" : "继续安装会替换这台电脑原有的配对或连接凭据。\r\n" : "");
+                        + $"电脑名称：{preview.DeviceName}\r\n设备编号：{approval.DeviceText(previous, preview)}\r\n"
+                        + (pairing.Length == 0 ? "" : pairing + "\r\n");
                     _install.Enabled = true;
                     _cancel.Focus();
                 });

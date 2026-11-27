@@ -136,7 +136,24 @@ internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Ki
         && server is not null && ImportRules.SameServer(ServerUrl, server);
 }
 
-internal sealed record HandoverApproval(string Address, bool Replace)
+/// <summary>装完以后原来的配对怎么样（给安装确认窗口里的话用，和 <see cref="ImportRules.Merge"/> 实际做的一致）。</summary>
+internal enum PairingEffect
+{
+    /// <summary>原来没有配对：没什么可说的。</summary>
+    None,
+    /// <summary>原来的配对留着（同一台设备、同一个服务器的配置串），网页上还是这台电脑。</summary>
+    Keeps,
+    /// <summary>原来的配对换掉（换了服务器、换成另一台设备）。</summary>
+    Replaces,
+    /// <summary>装着服务，但读不出（或不敢用）原来的设置：装好后要重新配对。</summary>
+    Unknown,
+}
+
+/// <summary>
+/// Replace 是给服务的许可（能不能动原来的配对，<see cref="ImportRules.Merge"/> 的 replace），Effect 是装完实际的结果，窗口里的话只看 Effect：
+/// 同一个服务器的配置串也要许可（Merge 会换掉 Access 凭据），但配对是留着的（2026-11-27 虚拟机第六轮：窗口以前按许可说"会替换配对"，其实没换）。
+/// </summary>
+internal sealed record HandoverApproval(string Address, bool Replace, PairingEffect Effect = PairingEffect.None)
 {
     internal static HandoverApproval Describe(AgentConfig? previous, HandoverPayload request, bool registered) =>
         Describe(previous, HandoverPreview.From(request), registered);
@@ -145,11 +162,43 @@ internal sealed record HandoverApproval(string Address, bool Replace)
     {
         var request = new HandoverPayload(1, preview.Kind, preview.ServerUrl, "", "", preview.DeviceId, null, null);
         var address = ImportRules.AlreadySaved(previous, request) ? previous!.ServerUrl : request.ServerUrl;
-        var path = Uri.TryCreate(address, UriKind.Absolute, out var uri) ? uri.AbsolutePath.TrimEnd('/') : "";
-        return new(AgentConfig.DisplayServer(address) + path, ImportRules.Replaces(previous, request) || (registered && previous is null));
+        var replace = ImportRules.Replaces(previous, request) || (registered && previous is null);
+        var effect = ImportRules.KeepsPairing(previous, request) ? PairingEffect.Keeps
+            : ImportRules.Replaces(previous, request) ? PairingEffect.Replaces
+            : registered && previous is null ? PairingEffect.Unknown : PairingEffect.None;
+        return new(ServerText(address), replace, effect);
     }
 
-    internal bool Covers(HandoverApproval current) => Address == current.Address && (Replace || !current.Replace);
+    /// <summary>窗口里显示的服务器：只有协议、主机、端口和路径。</summary>
+    internal static string ServerText(string url) =>
+        AgentConfig.DisplayServer(url) + (Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath.TrimEnd('/') : "");
+
+    /// <summary>
+    /// 点「安装」之前看到的话装的时候还得是真的：许可只能比当时的大，结果要和当时说的一样。
+    /// 当时说"读不出来、可能替换"的什么都盖得住；说"会替换"、现在没有可替换的也行；说"配对保留"的，现在必须还是保留。
+    /// </summary>
+    internal bool Covers(HandoverApproval current) => Address == current.Address && (Replace || !current.Replace)
+        && (Effect == current.Effect || Effect == PairingEffect.Unknown || Effect == PairingEffect.Replaces && current.Effect == PairingEffect.None);
+
+    /// <summary>确认窗口里"设备编号"那一行：配对留着的写原来的编号，带着配对交过来的写交来的，别的装好后才配对。</summary>
+    internal string DeviceText(AgentConfig? previous, HandoverPreview preview) =>
+        (Effect == PairingEffect.Keeps ? previous?.DeviceId : null)?.ToString() ?? preview.DeviceId?.ToString() ?? "尚未配对";
+
+    /// <summary>确认窗口里说原来的配对会怎样的那句（没有可说的就是空的）。</summary>
+    internal string PairingText(AgentConfig? previous) => Effect switch
+    {
+        PairingEffect.Keeps => $"这台电脑已经设置过（服务器：{ServerText(previous!.ServerUrl)}）。继续安装会更新程序，原来的配对保留，网页上还是这台电脑，不用重新输设备码。"
+            + (previous.AccessClientId.Length > 0 ? "连接凭据会换成这次配置串里的。" : ""),
+        PairingEffect.Replaces => "继续安装会替换这台电脑原有的配对或连接凭据。",
+        PairingEffect.Unknown => "如果这台电脑已经配对，继续安装会替换原有配对。",
+        _ => "",
+    };
+
+    /// <summary>已经提权、不填配置串升级（只换程序）时的那句：原来配好了对的，配对留着。</summary>
+    internal static string UpgradeText(AgentConfig? previous, bool registered) =>
+        registered && previous is { DeviceTokenProtected.Length: > 0 }
+            ? $"这台电脑已经设置过（服务器：{ServerText(previous.ServerUrl)}）。这次只更新程序，原来的配对保留，网页上还是这台电脑，不用重新输设备码。"
+            : "";
 }
 
 internal static class ImportRules
@@ -159,6 +208,14 @@ internal static class ImportRules
 
     internal static bool Replaces(AgentConfig? config, HandoverPayload payload) =>
         config is { DeviceTokenProtected.Length: > 0 } && !AlreadySaved(config, payload);
+
+    /// <summary>配置串指向原来的服务器：<see cref="Merge"/> 留着原来的设备编号、令牌和归属，只换 Access 凭据。</summary>
+    internal static bool KeepsDevice(AgentConfig config, HandoverPayload payload) =>
+        payload.Kind == "setup" && SameServer(config.ServerUrl, payload.ServerUrl);
+
+    /// <summary>原来有配对，装完还是那一个（<see cref="Merge"/> 的结果）。</summary>
+    internal static bool KeepsPairing(AgentConfig? config, HandoverPayload payload) =>
+        config is { DeviceTokenProtected.Length: > 0 } && (AlreadySaved(config, payload) || KeepsDevice(config, payload));
 
     internal static bool SameServer(string first, string second) =>
         Uri.TryCreate(first, UriKind.Absolute, out var a) && Uri.TryCreate(second, UriKind.Absolute, out var b)
@@ -182,7 +239,7 @@ internal static class ImportRules
         var payload = incoming.Validate();
         if (AlreadySaved(existing, payload)) return existing;
         if (!replace && Replaces(existing, payload)) throw new HandoverException(InstallerExit.OtherDevice);
-        bool keep = payload.Kind == "setup" && SameServer(existing.ServerUrl, payload.ServerUrl);
+        bool keep = KeepsDevice(existing, payload);
         var merged = new AgentConfig
         {
             ServerUrl = payload.ServerUrl,

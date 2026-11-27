@@ -161,14 +161,100 @@ public sealed class AgentHandoverTests
     {
         var paired = new AgentConfig { ServerUrl = "http://old.invalid/path", DeviceId = Device, DeviceTokenProtected = "old" };
         var same = HandoverApproval.Describe(paired, Adopt, true);
-        Assert.Equal(new HandoverApproval("http://old.invalid:80/path", false), same);
+        Assert.Equal(new HandoverApproval("http://old.invalid:80/path", false, PairingEffect.Keeps), same);
         var fresh = HandoverApproval.Describe(null, Setup, false);
+        Assert.Equal(PairingEffect.None, fresh.Effect);
         var replacement = HandoverApproval.Describe(paired, Setup, true);
-        Assert.Equal(new HandoverApproval("https://example.invalid:443/path", true), replacement);
+        Assert.Equal(new HandoverApproval("https://example.invalid:443/path", true, PairingEffect.Replaces), replacement);
         Assert.False(fresh.Covers(replacement));
         Assert.True(replacement.Covers(fresh));
         Assert.False(replacement.Covers(same));
-        Assert.Equal(replacement, HandoverApproval.Describe(null, Setup, true));
+        var unreadable = HandoverApproval.Describe(null, Setup, true);
+        Assert.Equal(new HandoverApproval("https://example.invalid:443/path", true, PairingEffect.Unknown), unreadable);
+        Assert.True(unreadable.Covers(replacement));
+        Assert.False(replacement.Covers(unreadable));
+    }
+
+    // 2026-11-27 虚拟机第六轮：已经配好对的服务上再装一次（同一个服务器的配置串），窗口说"尚未配对""会替换原来的配对"，其实配对留着
+    [Fact]
+    public void Same_server_setup_over_a_paired_service_says_the_pairing_is_kept()
+    {
+        var paired = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        var preview = HandoverPreview.From(Setup);
+        var approval = HandoverApproval.Describe(paired, preview, registered: true);
+        // 许可照旧要"替换"（Merge 会换掉 Access 凭据），说给人听的是实际结果
+        Assert.True(approval.Replace);
+        Assert.Equal(PairingEffect.Keeps, approval.Effect);
+        Assert.Equal(Device.ToString(), approval.DeviceText(paired, preview));
+        var text = approval.PairingText(paired);
+        Assert.Contains("已经设置过", text);
+        Assert.Contains("原来的配对保留", text);
+        Assert.Contains("https://example.invalid:443/path", text);
+        Assert.DoesNotContain("替换", text);
+        Assert.DoesNotContain("连接凭据", text);
+        Assert.Contains("连接凭据会换成", approval.PairingText(new AgentConfig
+            { ServerUrl = paired.ServerUrl, DeviceId = Device, DeviceTokenProtected = "sealed", AccessClientId = "old" }));
+        // 文字和服务实际做的是同一个条件
+        var merged = ImportRules.Merge(paired, Setup, Protect, approval.Replace);
+        Assert.Equal(Device, merged.DeviceId);
+        Assert.Equal("sealed", merged.DeviceTokenProtected);
+    }
+
+    [Theory]
+    [InlineData("http://other.invalid", true, "Replaces", "尚未配对", "替换")]
+    [InlineData(null, true, "Unknown", "尚未配对", "如果这台电脑已经配对")]
+    [InlineData(null, false, "None", "尚未配对", "")]
+    [InlineData("unpaired", true, "None", "尚未配对", "")]
+    public void Pairing_text_follows_what_the_install_does(string? server, bool registered, string effect, string device, string phrase)
+    {
+        AgentConfig? previous = server switch
+        {
+            null => null,
+            "unpaired" => new AgentConfig { ServerUrl = "https://example.invalid/path" },
+            _ => new AgentConfig { ServerUrl = server, DeviceId = Device, DeviceTokenProtected = "sealed" },
+        };
+        var preview = HandoverPreview.From(Setup);
+        var approval = HandoverApproval.Describe(previous, preview, registered);
+        Assert.Equal(effect, approval.Effect.ToString());
+        Assert.Equal(device, approval.DeviceText(previous, preview));
+        var text = approval.PairingText(previous);
+        if (phrase.Length == 0) Assert.Equal("", text); else Assert.Contains(phrase, text);
+        Assert.DoesNotContain("保留", text);
+        if (previous is { DeviceTokenProtected.Length: > 0 })
+            Assert.Null(ImportRules.Merge(previous, Setup, Protect, approval.Replace).DeviceId); // 真的换掉了
+    }
+
+    [Fact]
+    public void Adopting_another_device_shows_the_handed_over_device_and_warns()
+    {
+        var paired = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Guid.NewGuid(), DeviceTokenProtected = "sealed" };
+        var preview = HandoverPreview.From(Adopt);
+        var approval = HandoverApproval.Describe(paired, preview, registered: true);
+        Assert.Equal(PairingEffect.Replaces, approval.Effect);
+        Assert.Equal(Device.ToString(), approval.DeviceText(paired, preview));
+        Assert.Contains("替换", approval.PairingText(paired));
+    }
+
+    [Fact]
+    public void Approval_that_said_kept_does_not_cover_a_replacement()
+    {
+        var paired = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        var kept = HandoverApproval.Describe(paired, Setup, true);
+        var moved = HandoverApproval.Describe(new AgentConfig { ServerUrl = "http://other.invalid", DeviceId = Device, DeviceTokenProtected = "sealed" }, Setup, true);
+        Assert.Equal(kept.Address, moved.Address);
+        Assert.False(kept.Covers(moved));
+        Assert.False(kept.Covers(HandoverApproval.Describe(null, Setup, true)));
+        Assert.True(kept.Covers(kept));
+    }
+
+    [Fact]
+    public void Upgrade_without_a_setup_string_says_the_pairing_is_kept_only_when_paired()
+    {
+        var paired = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        Assert.Contains("原来的配对保留", HandoverApproval.UpgradeText(paired, registered: true));
+        Assert.Equal("", HandoverApproval.UpgradeText(paired, registered: false));
+        Assert.Equal("", HandoverApproval.UpgradeText(new AgentConfig { ServerUrl = paired.ServerUrl }, registered: true));
+        Assert.Equal("", HandoverApproval.UpgradeText(null, registered: true));
     }
 
     [Fact]

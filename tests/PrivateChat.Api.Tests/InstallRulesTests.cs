@@ -8,6 +8,56 @@ namespace PrivateChat.Api.Tests;
 
 public sealed class InstallRulesTests
 {
+    // 2026-11-27 虚拟机第六轮：已有服务上的安装被打断，双击程序答应"恢复"以后什么都没发生
+    [Theory]
+    [InlineData(true, 5, false, true, true, false, true)]    // 装在已有服务上的交接被打断（结果已经记成 5）：退回
+    [InlineData(true, null, false, true, true, false, true)] // 停了服务、还没碰服务登记就被结束（还没有结果）：退回
+    [InlineData(true, null, false, false, true, false, true)] // 不填配置串的升级被打断：退回
+    [InlineData(true, 5, false, true, false, false, true)]   // 首次运行装成服务没做完：照旧退回到没有服务
+    [InlineData(true, null, true, false, false, true, true)] // 卸载已经提交了删除：照旧做完
+    [InlineData(true, null, false, false, true, true, false)] // 卸载还没提交删除：不在这里动（重新卸载、安装时会退回）
+    [InlineData(true, null, false, false, false, false, false)] // 全新安装、不是交接：不在这里动
+    [InlineData(true, 0, false, true, true, false, false)]   // 已经提交了：不在这里动
+    [InlineData(false, 5, false, true, true, false, false)]  // 记录里已经是另一笔：不动
+    public void Recovering_on_request_rolls_back_an_interrupted_install_over_a_service(bool same, int? outcome, bool deletionPending,
+        bool handover, bool hadService, bool uninstall, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.RecoverOnRequest(same, outcome, deletionPending, handover, hadService, uninstall));
+
+    [Theory]
+    [InlineData(true, false, true, true, "RolledBack")]
+    [InlineData(false, false, true, true, "Running")]
+    [InlineData(true, false, true, false, "NotRunning")]
+    [InlineData(true, true, true, true, "StillPending")]
+    [InlineData(true, false, false, false, "None")]
+    public void Recovering_on_request_always_says_how_it_went_while_there_is_a_service(bool rolledBack, bool pending, bool registered, bool running, string expected)
+    {
+        var notice = RecoveryRules.AfterRecoverRequest(rolledBack, pending, registered, running);
+        Assert.Equal(expected, notice.ToString());
+        Assert.Equal(notice == RecoverNotice.None, RecoveryRules.RecoverText(notice).Length == 0);
+    }
+
+    [Theory]
+    [InlineData(5, true, true)]
+    [InlineData(5, false, false)]  // 安装程序还在：由它退回
+    [InlineData(8, true, true)]
+    [InlineData(null, true, false)] // 交接成了
+    [InlineData(0, true, false)]
+    public void Service_rolls_back_itself_only_when_the_installer_is_gone(int? exit, bool gone, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.RecoverAfterHandover(exit, gone));
+
+    [Theory]
+    [InlineData("PrivateChat.019f87140a2b4c1d8e3f5a6b7c8d9e0f.untrusted", true)]
+    [InlineData("privatechat.019F87140A2B4C1D8E3F5A6B7C8D9E0F.UNTRUSTED", true)]
+    [InlineData("PrivateChat.019f87140a2b4c1d8e3f5a6b7c8d9e0f.new", false)]
+    [InlineData("PrivateChat.019f87140a2b4c1d8e3f5a6b7c8d9e0f.restore", false)]
+    [InlineData("PrivateChat", false)]
+    [InlineData("PrivateChat.notaguid000000000000000000000000.untrusted", false)]
+    [InlineData("PrivateChat.019f87140a2b4c1d8e3f5a6b7c8d9e0.untrusted", false)]
+    [InlineData("PrivateChat.x.019f87140a2b4c1d8e3f5a6b7c8d9e0f.untrusted", false)]
+    [InlineData("Other.019f87140a2b4c1d8e3f5a6b7c8d9e0f.untrusted", false)]
+    public void Only_our_quarantined_data_folders_are_swept(string name, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.QuarantineName(name, "PrivateChat"));
+
     [Theory]
     [InlineData(null, null, false)]
     [InlineData("active", null, true)]

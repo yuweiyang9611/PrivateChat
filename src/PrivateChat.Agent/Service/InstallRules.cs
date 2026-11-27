@@ -209,7 +209,51 @@ internal static class RecoveryRules
 
     internal static bool CanBoot(bool blocked, bool restored, bool published, bool special, int? outcome) =>
         !blocked && (restored || published && (!special && outcome is null || outcome == InstallerExit.Ok));
+
+    /// <summary>
+    /// 安装程序交接时启动的服务没拿到设置（exit）：发起安装的那个进程已经不在了（被结束、崩溃）的话，没人会来退回这次安装，
+    /// 服务当场按开机时的规矩处理安装记录（<c>Installer.RecoverForBoot</c>，和重启电脑以后一样），不再停在退出码 5。
+    /// 安装程序还在：照旧退出，由它退回（它拿着安装锁，开机那套也会照旧不跑）。
+    /// </summary>
+    internal static bool RecoverAfterHandover(int? exit, bool installerGone) => exit is > 0 && installerGone;
+
+    /// <summary>
+    /// 双击程序问"上次安装没有完成，要恢复吗"、点了"是"以后（<c>--recover-install</c>，提权的那个人在电脑前）这次退不退回记录里那笔安装：
+    /// 原来的规矩（首次运行装成服务没做完：退回到没有服务；卸载已经提交了删除：做完卸载），
+    /// 加上装在已有的服务上、没做完的安装（升级、重装被打断）：退回到装之前的样子，原来的服务接着跑（2026-11-27 虚拟机第六轮：以前这种一律不动，什么都没发生）。
+    /// 已经提交了的（结果是 0）不在这里动：交给服务和下次安装收尾。
+    /// </summary>
+    internal static bool RecoverOnRequest(bool sameAttempt, int? outcome, bool deletionPending, bool handover, bool hadService, bool uninstall) =>
+        sameAttempt && outcome != InstallerExit.Ok && (deletionPending || handover && !hadService || hadService && !uninstall);
+
+    /// <summary>
+    /// 上面那次恢复做完以后跟电脑前的人说哪句（<see cref="RecoverText"/>）。没有服务了 = 退回成按用户运行，那边的托盘接着起来，不用另外说。
+    /// </summary>
+    internal static RecoverNotice AfterRecoverRequest(bool rolledBack, bool stillPending, bool registered, bool running) =>
+        stillPending ? RecoverNotice.StillPending : !registered ? RecoverNotice.None
+        : !running ? RecoverNotice.NotRunning : rolledBack ? RecoverNotice.RolledBack : RecoverNotice.Running;
+
+    internal static string RecoverText(RecoverNotice notice) => notice switch
+    {
+        RecoverNotice.RolledBack => "上次没装完的已经撤回，恢复成了安装之前的样子，远程协助又在运行了。屏幕右下角的托盘图标过一会儿就会出来。",
+        RecoverNotice.Running => "上次的安装已经处理好了，远程协助正在运行。屏幕右下角的托盘图标过一会儿就会出来。",
+        RecoverNotice.NotRunning => "上次没装完的已经处理过了，但远程协助服务没有运行起来。请重启一次电脑；还不行的话，重新运行一次安装程序。",
+        RecoverNotice.StillPending => "上次的安装还没有恢复完。请重启一次电脑；还不行的话，重新运行一次安装程序。",
+        _ => "",
+    };
+
+    /// <summary>
+    /// 安装、退回时挪开的旧数据目录（<c>C:\ProgramData\PrivateChat.&lt;32 位十六进制&gt;.untrusted</c>）：名字对得上才算我们挪的。
+    /// 只删、不读也不合并；删之前还要看所有者和权限是不是和数据目录一样（<c>InstallData.Clear</c>），普通用户建的同名目录不碰。
+    /// </summary>
+    internal static bool QuarantineName(string name, string rootName) =>
+        name.Length == rootName.Length + 1 + 32 + ".untrusted".Length
+        && name.StartsWith(rootName + ".", StringComparison.OrdinalIgnoreCase)
+        && name.EndsWith(".untrusted", StringComparison.OrdinalIgnoreCase)
+        && Guid.TryParseExact(name.Substring(rootName.Length + 1, 32), "N", out _);
 }
+
+internal enum RecoverNotice { None, RolledBack, Running, NotRunning, StillPending }
 
 internal enum KeyVerdict { Ok, Repair, Reject }
 

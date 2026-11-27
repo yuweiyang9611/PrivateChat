@@ -202,7 +202,10 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         }
     }
 
-    private static async Task<bool> RecoverFirstRun(Guid transaction)
+    /// <summary>
+    /// true：退回成了没有服务，接着按用户运行。false：这次不按用户运行（没答应；或者还有服务，提权的那一方已经弹窗说了结果）。
+    /// </summary>
+    private async Task<bool> RecoverFirstRun(Guid transaction)
     {
         if (MessageBox.Show("上次安装没有完成。要恢复后继续设置这台电脑吗？", "PrivateChat 远程协助",
             MessageBoxButtons.YesNo) != DialogResult.Yes) return false;
@@ -211,9 +214,20 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         start.ArgumentList.Add(transaction.ToString("N"));
         using var source = new FileStream(start.FileName, FileMode.Open, FileAccess.Read, FileShare.Read);
         Installer.VerifyVersion(source);
-        using var child = Process.Start(start) ?? throw new IOException();
-        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2));
-        return child.ExitCode == 0 && ServiceSwitch.Registered() == false;
+        Process child;
+        try { child = Process.Start(start) ?? throw new IOException(); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            Tell("要管理员同意才能恢复。想恢复的时候，再双击一次这个程序。");
+            return false;
+        }
+        using (child)
+        {
+            // 不限时：提权的那一方做完会弹窗说结果，人点了"确定"它才退出（以前两分钟一到就当没恢复，又问一遍）
+            await child.WaitForExitAsync();
+            AgentLog.Info($"恢复上次的安装：退出码 {child.ExitCode}");
+            return child.ExitCode == 0 && ServiceSwitch.Registered() == false;
+        }
     }
 
     private bool _cleanupDone;
@@ -415,11 +429,20 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                     }
                     if (marker.Kind == "setup")
                     {
-                        if (!Headless && DevDirectory is null && registered == true && ServiceSwitch.Pending() &&
-                            await RecoverFirstRun(id))
+                        if (!Headless && DevDirectory is null && registered == true && ServiceSwitch.Pending())
+                        {
+                            if (await RecoverFirstRun(id))
+                            {
+                                File.Delete(Marker);
+                                return false;
+                            }
+                            return true; // 提权的那一方已经说了结果（或者没答应恢复）
+                        }
+                        // 这笔已经结束（退回了、没装成），电脑上照旧是系统服务：记号过时了，和平常双击一样说一声（以前一声不响地退出）
+                        if (DevDirectory is null && registered == true && !ServiceSwitch.Pending() && outcome is > 0)
                         {
                             File.Delete(Marker);
-                            return false;
+                            if (!autostart) Tell(installedText);
                         }
                         return true;
                     }
