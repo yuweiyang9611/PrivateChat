@@ -7,7 +7,9 @@ namespace PrivateChat.Agent.Service;
 /// <summary>
 /// 服务每次启动时补上的两样（安装程序不写，由新装、升级后第一次启动的服务写）：事件日志的来源、本机上限（没有这个值、也没记过就写成默认，只写一次）。
 /// 安装事务动手之前记下这两样原来的样子（<see cref="InstallTransaction"/> 的 RawCeiling、HadEventSource），
-/// 退回时照原样放回：全新安装退回不留下，升级退回不动管理员设过的上限。卸载时删掉（<see cref="Remove"/>）。
+/// 退回时照原样放回：全新安装退回不留下，升级退回不动管理员设过的上限。卸载时只删本机上限（<see cref="Remove"/>）：
+/// 事件日志来源留着（几个值，指向系统自带的 .NET EventLogMessages.dll），不然以前记下的事件在事件查看器里只剩"操作成功完成。"
+/// （2026-11-27 虚拟机第三轮）；只有全新安装没装成、退回时才删它（那时还没有记过我们的事件）。
 /// </summary>
 internal static class ServiceFixups
 {
@@ -60,7 +62,7 @@ internal static class ServiceFixups
 
     public static void Remove()
     {
-        Registry.LocalMachine.DeleteSubKeyTree(EventKey, false);
+        // 事件日志来源故意不删（见上面）
         ProductRegistry.Delete(ProductKey.Agent);
         ProductRegistry.DeleteRootIfEmpty();
     }

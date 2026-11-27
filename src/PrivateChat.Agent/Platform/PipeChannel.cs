@@ -31,10 +31,17 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     public static async Task<PipeChannel> ListenAsync(string name, PipeSecurity security, int? expectedClientPid, CancellationToken ct)
         => await ListenForProcessAsync(name, security, Task.FromResult(expectedClientPid), ct);
 
-    internal static async Task<PipeChannel> ListenForProcessAsync(string name, PipeSecurity security, Task<int?> expectedClientPid, CancellationToken ct)
+    /// <summary>
+    /// mediumLabel：提权的进程建、中完整性的进程（没提权的发起方）来连的管道。管道带上"中"的完整性标签，在建的那一下就写进去
+    /// （原生 CreateNamedPipeW + 从 SDDL 转来的安全描述符：标签不高于自己的完整性时不要特权）。
+    /// 不能用 .NET 的 PipeSecurity 加 Audit 那一节写标签：那条路要 SeSecurityPrivilege，提权的管理员没有打开它，
+    /// 建管道直接 0x80070522 失败（2026-11-27 虚拟机第三轮）。
+    /// </summary>
+    internal static async Task<PipeChannel> ListenForProcessAsync(string name, PipeSecurity security, Task<int?> expectedClientPid, CancellationToken ct,
+        bool mediumLabel = false)
     {
-        var server = NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
-            64 * 1024, 64 * 1024, security);
+        var server = mediumLabel ? CreateWithMediumLabel(name, security)
+            : NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 64 * 1024, 64 * 1024, security);
         try
         {
             while (true)
@@ -83,6 +90,24 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     }
 
     public static SecurityIdentifier LocalSystem { get; } = new(WellKnownSidType.LocalSystemSid, null);
+
+    private static NamedPipeServerStream CreateWithMediumLabel(string name, PipeSecurity security)
+    {
+        // DACL 照 security 的（受保护、拒绝 NETWORK、只放给指定的账号），SACL 里只有"中"的标签、不许往上写（NW）
+        var sddl = security.GetSecurityDescriptorSddlForm(AccessControlSections.Access) + "S:(ML;;NW;;;ME)";
+        if (!Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out var descriptor, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "没能建管道的权限");
+        try
+        {
+            var attributes = new Native.SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<Native.SECURITY_ATTRIBUTES>(), lpSecurityDescriptor = descriptor };
+            // 双向、重叠 IO、第一个实例（名字被别人先占了就建不起来）；字节流、不接受别的电脑连
+            var handle = Native.CreateNamedPipeW(@"\\.\pipe\" + name, Native.PIPE_ACCESS_DUPLEX | Native.FILE_FLAG_OVERLAPPED | Native.FILE_FLAG_FIRST_PIPE_INSTANCE,
+                Native.PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0, ref attributes);
+            if (handle.IsInvalid) throw new IOException($"没能建管道（{Marshal.GetLastWin32Error()}）");
+            return new NamedPipeServerStream(PipeDirection.InOut, isAsync: true, isConnected: false, handle);
+        }
+        finally { Native.LocalFree(descriptor); }
+    }
 
     public PipeStream Stream => _stream;
 
@@ -164,6 +189,14 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     private static class Native
     {
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
+        public const uint PIPE_ACCESS_DUPLEX = 0x3, FILE_FLAG_OVERLAPPED = 0x40000000, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 0x8;
+        [StructLayout(LayoutKind.Sequential)] public struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern Microsoft.Win32.SafeHandles.SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances,
+            uint outSize, uint inSize, uint timeout, ref SECURITY_ATTRIBUTES attributes);
+        [DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr memory);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetNamedPipeClientSessionId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint sessionId);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
     }

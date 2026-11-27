@@ -601,6 +601,8 @@ export class RemoteClient {
       case 'desktop':
         this.on.desktop?.({
           epoch: f.epoch, kind: f.kind, see: f.see, operate: f.operate, sas: f.sas, fresh: f.fresh, reason: f.reason, fromTimestamp: f.fromTimestamp,
+          // 一样一样抄过去：以前漏了这一位，UAC 提示的标签一直写成"Ctrl+Alt+Del 等"（2026-11-27 虚拟机第三轮）
+          uac: f.uac ?? false,
         })
         this.seen.desktop(f, performance.now())
         return

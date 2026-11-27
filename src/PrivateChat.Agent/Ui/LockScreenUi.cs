@@ -88,7 +88,9 @@ public sealed partial class TrayUi : ILockScreenUi
             };
             var column = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Padding = new Padding(18) };
             column.Controls.Add(new Label { Text = text, AutoSize = true, MaximumSize = new Size(420, 0) });
-            var ok = new Button { Text = "知道了", AutoSize = true, DialogResult = DialogResult.OK };
+            var ok = new Button { Text = "知道了", AutoSize = true };
+            // 窗口是 Show() 打开的（不是对话框）：DialogResult 关不掉它，要自己关（2026-11-27 虚拟机：点"知道了"没反应）
+            ok.Click += (_, _) => form.Close();
             column.Controls.Add(ok);
             form.Controls.Add(column);
             form.AcceptButton = ok;

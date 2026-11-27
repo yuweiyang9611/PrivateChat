@@ -107,6 +107,19 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         return true;
     });
 
+    /// <summary>
+    /// 把窗口带到最前面：后台程序 Activate() 常常不管用（Windows 不让它抢前台，2026-11-27 虚拟机上设备码窗口一直在资源管理器后面）。
+    /// 先置顶一下、再放开（同意窗口一直置顶；这些窗口只是这一次弹到上面，之后电脑前的人点别的窗口照样能盖住它）。
+    /// </summary>
+    internal static void BringUp(Form form)
+    {
+        form.Show();
+        form.WindowState = FormWindowState.Normal;
+        form.TopMost = true;
+        form.Activate();
+        form.BeginInvoke(() => { if (!form.IsDisposed) form.TopMost = false; });
+    }
+
     internal void SwitchNotice(string message) => Ui(() =>
         _tray.ShowBalloonTip(5000, "PrivateChat 远程协助", message, ToolTipIcon.Info));
 
@@ -381,12 +394,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
 
         public void SetStatus(string text) => _status.Text = text;
 
-        public void ShowAndActivate()
-        {
-            Show();
-            WindowState = FormWindowState.Normal;
-            Activate();
-        }
+        public void ShowAndActivate() => BringUp(this);
 
         // 关掉只是藏起来，托盘菜单"显示设备码"还能打开
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -470,12 +478,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
                 $"时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         }
 
-        public void ShowAndActivate()
-        {
-            Show();
-            WindowState = FormWindowState.Normal;
-            Activate();
-        }
+        public void ShowAndActivate() => BringUp(this);
 
         // 关掉只是藏起来，托盘菜单"为什么连不上…"还能打开
         protected override void OnFormClosing(FormClosingEventArgs e)

@@ -6,6 +6,20 @@ namespace PrivateChat.Api.Tests;
 
 public class AgentFirstRunTests
 {
+    /// <summary>2026-11-27 虚拟机第三轮：装成系统服务没成时，首次运行窗口、托盘都要用一小句话说清原因。</summary>
+    [Fact]
+    public void A_failed_service_install_is_explained_in_one_short_sentence()
+    {
+        var reported = "没能把设置交给系统服务：读写文件或注册表时出错（0x80070522）。\r\n详细记录在「事件查看器 → Windows 日志 → 应用程序」里（来源 PrivateChatAgent）。";
+        Assert.Equal("读写文件或注册表时出错（0x80070522）", FirstRunRules.ShortReason(reported, InstallerExit.HandoverFailed));
+        Assert.Equal("没能装成系统服务（读写文件或注册表时出错（0x80070522）），先只在这个账户里运行。",
+            FirstRunRules.FellBackToUser(FirstRunRules.ShortReason(reported, InstallerExit.HandoverFailed)));
+        // 只有退出码的说法、没有冒号、什么都没有
+        Assert.Equal("没能把设置交给系统服务", FirstRunRules.ShortReason("没能把设置交给系统服务", InstallerExit.HandoverFailed));
+        Assert.Equal(InstallerExit.Message(InstallerExit.ServiceStartFailed), FirstRunRules.ShortReason(null, InstallerExit.ServiceStartFailed));
+        Assert.Equal(InstallerExit.Message(InstallerExit.Failed), FirstRunRules.ShortReason("  ", InstallerExit.Failed));
+    }
+
     [Theory]
     [InlineData(FirstRunOffer.Offer)]
     [InlineData(FirstRunOffer.Disabled)]

@@ -166,9 +166,11 @@ internal static partial class Installer
                 var hint = (await channel.ReceiveAsync(handshake.Token))?["sid"]?.GetValue<string>() ?? throw new HandoverException();
                 var expectedSid = new SecurityIdentifier(hint);
                 acl.AddAccessRule(new PipeAccessRule(expectedSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
-                acl.SetSecurityDescriptorSddlForm("S:(ML;;NW;;;ME)", AccessControlSections.Audit);
+                // 没提权的发起方要往这个管道里写：管道带"中"的完整性标签，在建的那一下用原生接口写进去（mediumLabel，不要特权）。
+                // 以前用 .NET 的 Audit 那一节写，要 SeSecurityPrivilege，建管道直接失败（0x80070522，2026-11-27 虚拟机第三轮：
+                // 命令行安装、首次运行、托盘切换都卡在这里）。谁能连还是看 DACL（这个账户 + 管理员）、进程号和管道上的身份
                 string? sid = null;
-                await using (var identity = new HandoverListener(acl, handshake.Token, Task.FromResult<int?>(tray.Pid)))
+                await using (var identity = new HandoverListener(acl, handshake.Token, Task.FromResult<int?>(tray.Pid), mediumLabel: true))
                 {
                     using var self = Process.GetCurrentProcess();
                     await channel.SendAsync(new JsonObject { ["created"] = self.StartTime.ToFileTimeUtc(), ["cmd"] = "identify", ["pipe"] = identity.Name, ["transaction"] = id }, handshake.Token);

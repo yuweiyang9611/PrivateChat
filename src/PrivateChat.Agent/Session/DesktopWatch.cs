@@ -200,6 +200,7 @@ internal sealed class DesktopWatch
         DesktopAccess access;
         RemoteDesktopReason reason;
         int epoch;
+        bool uac;
         lock (_gateLock)
         {
             before = _gate.Kind;
@@ -211,6 +212,7 @@ internal sealed class DesktopWatch
             }
             applied = _gate.Observe(s, kind, now);
             (after, access, reason, epoch) = (_gate.Kind, _gate.Access, _gate.Reason, _gate.Epoch);
+            uac = _gate.RequiresConsentForeground;
             _locked(before, after, applied);
         }
         if (applied)
@@ -221,7 +223,9 @@ internal sealed class DesktopWatch
                 _countedKind = after;
             }
             _applied();
-            var state = $"输入桌面 {s.Name ?? "打不开"}，第 {epoch} 段，" + (access.See ? access.Operate ? "能看能操作" : "只能看" : $"暂停：{reason}");
+            // 安全提示是哪一种：认准了的 UAC 提示（前台要是 consent.exe），还是 Ctrl+Alt+Del 之类 LogonUI 画的界面
+            var which = after == RemoteDesktopKind.SecurePrompt ? uac ? "，UAC 提示" : "，不是 UAC（Ctrl+Alt+Del 之类）" : "";
+            var state = $"输入桌面 {s.Name ?? "打不开"}{which}，第 {epoch} 段，" + (access.See ? access.Operate ? "能看能操作" : "只能看" : $"暂停：{reason}");
             Say(!known ? $"桌面：一开始是{Describe(after)}（{state}）"
                 : before == after ? $"桌面：还是{Describe(after)}，重新算一段（{state}）"
                 : $"桌面：{Describe(before)} → {Describe(after)}（{state}）");

@@ -85,8 +85,13 @@ public sealed partial class TrayUi
             if (!SwitchDecision.CanOffer(elevation == ElevationKind.Full, agent.InSession)) return null;
             return offer.Launch(start, ct, out refusal);
         }, ct), ct);
-        if (!result.Committed && !_invoker.IsDisposed)
-            SwitchNotice(refusal is { } reason ? FirstRunRules.Refusal(reason) : result.Message);
+        // 没装成要让人看见（托盘气泡可能被"专注助手"藏起来，2026-11-27 虚拟机上什么都没看到）：弹窗说原因；Windows 那边点了"否"不算失败
+        if (!result.Committed && !_invoker.IsDisposed && result.Code != InstallerExit.Cancelled)
+        {
+            var text = refusal is { } reason ? FirstRunRules.Refusal(reason) : $"没能装成系统服务（{FirstRunRules.ShortReason(result.Message, result.Code)}）。这台电脑照旧只在这个账户里运行。";
+            AgentLog.Warn($"托盘里装成系统服务没成：{result.Message}");
+            MessageBox.Show(text, "PrivateChat 远程协助", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
     }
 
     private bool AskInstall(string prompt, Func<bool> current)

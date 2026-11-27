@@ -90,7 +90,8 @@ public sealed partial class HeadlessUi(string dataDir, string? serverUrl, string
             return await AskSetupAsync(error, ct);
         if (isReset) File.WriteAllText(Path.Combine(dataDir, "reset-setup.txt"), "");
         if (await firstRun.CheckAsync(isReset, ct) != FirstRunOffer.Offer) return serverUrl;
-        var (outcome, refusal) = await firstRun.RunAsync(serverUrl, 0, ct);
+        var (outcome, refusal, reason) = await firstRun.RunAsync(serverUrl, 0, ct);
+        if (outcome == FirstRunOutcome.Resume && reason is not null) AgentLog.Info(FirstRunRules.FellBackToUser(reason));
         if (outcome == FirstRunOutcome.Resume || refusal is not null) return serverUrl;
         _serviceTookOver?.Invoke();
         return null;

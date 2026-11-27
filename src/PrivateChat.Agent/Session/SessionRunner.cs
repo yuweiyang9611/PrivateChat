@@ -1611,7 +1611,7 @@ public sealed partial class SessionRunner : ISessionHost
                 lock (_desktop)
                     // UAC：这个线程挂在 Winlogon 上，前台（键鼠落到的）也要是 consent.exe 的；对不上就盖住、重新确认
                     if (gate.SawConsentProcess && !observed.ConsentRunning || gate.TopWindow != 0 && observed.TopWindow != gate.TopWindow
-                        || epochKind == RemoteDesktopKind.SecurePrompt && !videoProbe.InputTarget(observed).Consent)
+                        || epochKind == RemoteDesktopKind.SecurePrompt && gate.RequiresConsentForeground && !videoProbe.InputTarget(observed).Consent)
                     {
                         _watch!.RequestRecheck();
                         return false;

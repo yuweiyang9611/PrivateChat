@@ -57,6 +57,14 @@ public sealed class DesktopGate
     private nint _topWindow;
     private long? _physicalAt;
     internal bool SawConsentProcess => _hadConsent;
+
+    /// <summary>
+    /// 现在这个"安全提示"是认准了的 UAC 提示（Winlogon 上最上面的是系统的 consent.exe，或者平常桌面上前台是它）：
+    /// 采集、注入之前都要前台也是 consent.exe 的。Winlogon 上认不出是 UAC 的（Ctrl+Alt+Del 界面，LogonUI 画的，只给能看锁屏的远程）不要求：
+    /// 以前一律要求，Ctrl+Alt+Del 界面上每一帧、每一下点击和按键都被丢掉，只剩鼠标移动（2026-11-27 虚拟机第三轮：黑屏、点不了）。
+    /// </summary>
+    internal bool RequiresConsentForeground => Kind == RemoteDesktopKind.SecurePrompt
+        && (_hadConsent || !SameName(Name, DesktopPolicy.WinlogonDesktop));
     /// <summary>Winlogon 上看准了的那个最上面的窗口（采集线程核对用；不在 Winlogon 上是 0）。</summary>
     internal nint TopWindow => _topWindow;
 

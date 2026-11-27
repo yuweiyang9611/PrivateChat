@@ -65,10 +65,11 @@ internal sealed class FirstRunInstall : IDisposable
         catch (HandoverException) { return false; }
     }
 
-    internal async Task<(FirstRunOutcome Outcome, FirstRunOffer? Refusal)> RunAsync(string text, nint owner, CancellationToken ct)
+    /// <summary>Reason：没装成时给人看的一小句原因（装成了、被拒绝了没有）。</summary>
+    internal async Task<(FirstRunOutcome Outcome, FirstRunOffer? Refusal, string? Reason)> RunAsync(string text, nint owner, CancellationToken ct)
     {
-        if (!TryPayload(text, out _)) return (FirstRunOutcome.Stuck, FirstRunOffer.CheckFailed);
-        if (Interlocked.Exchange(ref _switching, 1) != 0) return (FirstRunOutcome.Stuck, FirstRunOffer.Busy);
+        if (!TryPayload(text, out _)) return (FirstRunOutcome.Stuck, FirstRunOffer.CheckFailed, null);
+        if (Interlocked.Exchange(ref _switching, 1) != 0) return (FirstRunOutcome.Stuck, FirstRunOffer.Busy, null);
 
         bool retiring = false;
         FirstRunOffer? refusal = null;
@@ -87,9 +88,11 @@ internal sealed class FirstRunInstall : IDisposable
                 result = HandoverResult.FromCode(InstallerExit.HandoverFailed);
             }
 
-            if (refusal is not null) return (FirstRunOutcome.Stuck, refusal);
+            if (refusal is not null) return (FirstRunOutcome.Stuck, refusal, null);
             retiring = true;
-            if (result.Committed) return (FirstRunOutcome.Committed, null);
+            if (result.Committed) return (FirstRunOutcome.Committed, null, null);
+            var reason = FirstRunRules.ShortReason(result.Message, result.Code);
+            AgentLog.Warn($"首次运行没装成系统服务：{result.Message}");
             bool noService, noTransaction;
             try
             {
@@ -99,11 +102,11 @@ internal sealed class FirstRunInstall : IDisposable
                     && result.ReceiptCode != InstallerExit.Cancelled
                     && _devDirectory is null && result.TransactionOutcome is null && InstallTransaction.Current() is null;
             }
-            catch (Exception) { return (FirstRunOutcome.Stuck, null); }
+            catch (Exception) { return (FirstRunOutcome.Stuck, null, reason); }
 
             var outcome = FirstRunRules.Outcome(result, noService, result.PayloadRequested, result.ReceiptCode, result.TransactionOutcome, noTransaction);
             retiring = outcome == FirstRunOutcome.Stuck;
-            return (outcome, null);
+            return (outcome, null, reason);
         }
         finally
         {

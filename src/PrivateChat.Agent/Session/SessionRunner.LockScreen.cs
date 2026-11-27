@@ -145,8 +145,8 @@ public sealed partial class SessionRunner
             || (gate.TopWindow != 0 && o.Snapshot.TopWindow != gate.TopWindow) || (gate.SawConsentProcess && !o.Snapshot.ConsentRunning))
             return Mismatch(item);
         if (gate.Kind == RemoteDesktopKind.Normal) return true;
-        // UAC：前台（键鼠落到的）是系统的 consent.exe 的，不光是最上面看得见的窗口
-        if (gate.Kind == RemoteDesktopKind.SecurePrompt && !o.Consent) return Mismatch(item);
+        // UAC：前台（键鼠落到的）是系统的 consent.exe 的，不光是最上面看得见的窗口（Ctrl+Alt+Del 界面上没有 consent.exe，不要求）
+        if (gate.RequiresConsentForeground && !o.Consent) return Mismatch(item);
         if (_inputWindow is { } bound && bound.Epoch == gate.Epoch)
         {
             if (bound.Window != o.Window)

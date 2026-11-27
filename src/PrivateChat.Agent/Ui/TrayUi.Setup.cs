@@ -24,11 +24,18 @@ public sealed partial class TrayUi
     {
         try
         {
-            var text = await Task.Run(FirstRunClipboard.ReadSetup, ct).WaitAsync(TimeSpan.FromMilliseconds(200), ct);
-            return text is not null && text.StartsWith("PCA1.", StringComparison.Ordinal) && FirstRunRules.SetupAddress(text).Length > 0
-                ? text : null;
+            // 刚启动时线程池、剪贴板都可能慢一点（虚拟机上 200 ms 不够）：最多等 1 秒
+            var text = await Task.Run(FirstRunClipboard.ReadSetup, ct).WaitAsync(TimeSpan.FromSeconds(1), ct);
+            // 只认网页「添加电脑」里复制的配置串（PCA1. 开头、解得出服务器地址）：剪贴板里别的东西（包括单独一个网址）不往窗口里填
+            if (text is not null && text.StartsWith("PCA1.", StringComparison.Ordinal) && FirstRunRules.SetupAddress(text).Length > 0) return text;
+            AgentLog.Info(text is null ? "剪贴板里没有文字，不预先填配置串" : "剪贴板里不是网页「添加电脑」里的配置串，不预先填");
+            return null;
         }
-        catch (TimeoutException) { return null; }
+        catch (TimeoutException)
+        {
+            AgentLog.Info("读剪贴板超过 1 秒，不预先填配置串");
+            return null;
+        }
     }
 
     private async Task<string?> ShowSetupAsync(string? error, bool isReset, bool offer, string? initialText, CancellationToken ct)
@@ -78,7 +85,7 @@ public sealed partial class TrayUi
             installing.Controls.Add(column);
             bool finished = false;
             installing.FormClosing += (_, e) => e.Cancel = !finished;
-            (FirstRunOutcome Outcome, FirstRunOffer? Refusal) result;
+            (FirstRunOutcome Outcome, FirstRunOffer? Refusal, string? Reason) result;
             setup.Hide();
             try
             {
@@ -101,7 +108,10 @@ public sealed partial class TrayUi
             }
             if (result.Outcome == FirstRunOutcome.Resume)
             {
-                _tray.ShowBalloonTip(8000, setup.Text, "没装成系统服务。先只在这个账户里运行。", ToolTipIcon.Info);
+                // 点的是"装成系统服务"：没装成要说清楚再接着按用户运行，不能悄悄换成别的（2026-11-27 虚拟机第三轮）
+                setup.Show();
+                MessageBox.Show(setup, FirstRunRules.FellBackToUser(result.Reason ?? FirstRunRules.ShortReason(null, Service.InstallerExit.HandoverFailed)),
+                    setup.Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 setup.Choose(text);
                 return null;
             }

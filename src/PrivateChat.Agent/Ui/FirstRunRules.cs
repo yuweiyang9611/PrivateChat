@@ -51,6 +51,22 @@ internal static class FirstRunRules
             _ => "需要家里管电脑的人输入管理员密码。" + ConfirmInstall,
         });
 
+    /// <summary>
+    /// 没装成时给人看的一小句原因：交回来的话（"没能把设置交给系统服务：读写文件或注册表时出错（0x80070522）。\n详细记录在……"）只取第一行冒号后面那段，
+    /// 去掉句号；没有冒号就整行；什么都没有就用退出码的说法。
+    /// </summary>
+    internal static string ShortReason(string? message, int code)
+    {
+        var line = (message ?? "").Split('\n')[0].Trim().TrimEnd('\r').Trim();
+        var colon = line.IndexOf('：');
+        if (colon >= 0 && colon + 1 < line.Length) line = line[(colon + 1)..].Trim();
+        line = line.TrimEnd('。', '.');
+        return line.Length > 0 ? line : InstallerExit.Message(code);
+    }
+
+    /// <summary>首次运行时装成系统服务没成、接着只在这个账户里运行：一句话说清楚。</summary>
+    internal static string FellBackToUser(string reason) => $"没能装成系统服务（{reason}），先只在这个账户里运行。";
+
     internal static string SetupAddress(string text)
     {
         if (text.Length > MaxSetupChars || !AgentConfig.TryParseSetup(text, out var url, out _, out _)) return "";

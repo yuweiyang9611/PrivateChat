@@ -192,7 +192,11 @@ internal static class ServiceSwitch
         bool removed = false;
         try { removed = stateDir is null ? !ServiceControl.Registered(ServicePaths.ServiceName) : !File.Exists(Path.Combine(stateDir, "installed")); }
         catch (Exception) { }
-        return HandoverResult.FromCode(code, result?.DeviceId, removed) with { ReceiptCode = result?.Code, TransactionOutcome = outcome };
+        var final = HandoverResult.FromCode(code, result?.DeviceId, removed) with { ReceiptCode = result?.Code, TransactionOutcome = outcome };
+        // 没装成：用提权后那一方说的原因（它记了日志、写了事件日志），不要只剩"没能把设置交给系统服务"这一句
+        if (code is not (InstallerExit.Ok or InstallerExit.Cancelled) && result is { Committed: false, Message.Length: > 0 } && result.Code != InstallerExit.Ok)
+            final = final with { Message = result.Message };
+        return final;
 
         async Task<Process?> StartAsync(string pipe)
         {

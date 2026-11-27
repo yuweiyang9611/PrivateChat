@@ -25,10 +25,11 @@ internal sealed class HandoverListener : IAsyncDisposable
     private readonly CancellationTokenSource _stop;
     internal Task<PipeChannel> Connection { get; }
 
-    internal HandoverListener(PipeSecurity security, CancellationToken ct, Task<int?>? expected = null)
+    /// <param name="mediumLabel">提权的一方建、没提权的一方来连（见 <see cref="PipeChannel.ListenForProcessAsync"/>）。</param>
+    internal HandoverListener(PipeSecurity security, CancellationToken ct, Task<int?>? expected = null, bool mediumLabel = false)
     {
         _stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Connection = PipeChannel.ListenForProcessAsync(Name, security, expected ?? Task.FromResult<int?>(null), _stop.Token);
+        Connection = PipeChannel.ListenForProcessAsync(Name, security, expected ?? Task.FromResult<int?>(null), _stop.Token, mediumLabel);
         if (Connection.IsFaulted)
         {
             _stop.Dispose();

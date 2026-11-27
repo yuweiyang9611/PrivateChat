@@ -238,5 +238,8 @@ it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），�
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
   expect(hellos()).toHaveLength(2)
   agent.onmessage?.({ data: Uint8Array.of(FrameType.Desktop, 7, 0, DesktopKind.LockScreen, 0, DesktopReason.NotYet, 0, 0, 0, 0).buffer })
-  expect(desktop).toHaveBeenCalledWith({ epoch: 7, kind: DesktopKind.LockScreen, see: false, operate: false, sas: false, fresh: false, reason: DesktopReason.NotYet, fromTimestamp: 0 })
+  expect(desktop).toHaveBeenCalledWith({ epoch: 7, kind: DesktopKind.LockScreen, see: false, operate: false, sas: false, fresh: false, reason: DesktopReason.NotYet, fromTimestamp: 0, uac: false })
+  // 认出了是 UAC 提示（标志位 4）：页面拿到的也要带着
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Desktop, 8, 0, DesktopKind.SecurePrompt, 1 | 2 | 16, 0, 0, 0, 0, 0).buffer })
+  expect(desktop).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 8, kind: DesktopKind.SecurePrompt, see: true, operate: true, uac: true }))
 })
