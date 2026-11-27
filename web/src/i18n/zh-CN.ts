@@ -547,6 +547,7 @@ export default {
       secureDesktopHint: '请对方在电脑上解锁或处理 Windows 安全提示。回到桌面后会自动恢复。',
       userModePaused: '这台电脑的远程协助没装成系统服务，弹出管理员确认（UAC）或锁屏时这边看不到，也点不了。',
       serviceSwitchHint: '可以请对方在托盘图标上点右键 →「装成系统服务…」。',
+      serviceSwitching: '对方正在把这台电脑的远程协助装成系统服务。装好后这次远程会断开，过几秒就能重新连接。',
       // 对方电脑说了为什么停的（装成系统服务的远程协助程序才会说）
       desktopHints: {
         notYet: '这个版本还不支持，请对方在电脑上解锁或处理 Windows 安全提示。',

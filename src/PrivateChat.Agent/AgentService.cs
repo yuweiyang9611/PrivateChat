@@ -142,6 +142,16 @@ public sealed partial class AgentService
         if (_hub is { } hub) _ = ReportAsync(hub);
     }
 
+    private readonly object _switchReportLock = new();
+    private Task _switchReport = Task.CompletedTask;
+
+    /// <summary>开始 / 结束装成系统服务：重报一次功能（见 <see cref="TrayUi.SwitchingFeature"/>），网页据此换提示。排队发，后一次不会被前一次盖掉。</summary>
+    internal void SwitchStateChanged()
+    {
+        if (_hooks.Features is null || _hub is not { } hub) return;
+        lock (_switchReportLock) _switchReport = _switchReport.ContinueWith(_ => ReportAsync(hub), TaskScheduler.Default).Unwrap();
+    }
+
     /// <summary>电脑正在播放的声音；测试画面配测试音（一直响的 440 Hz），不碰声卡。</summary>
     private IAudioSource CreateAudioSource() => _options.UsePattern ? new TestToneSource() : new WasapiLoopback();
 

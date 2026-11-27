@@ -118,11 +118,15 @@ public sealed partial class TrayUi
         return form.ShowDialog(_invoker) == DialogResult.Yes;
     }
 
+    internal const string SwitchingFeature = "serviceSwitching";
+
     internal static IReadOnlyList<string> Features(string dataDir, string? devDirectory = null)
     {
         try
         {
-            if (!FirstRunInstall.Enabled || SwitchCoordinator.InProgress) return [];
+            if (!FirstRunInstall.Enabled) return [];
+            // 正在装成系统服务（问过"是"以后，装好或没装成之前）：控制端的网页据此说"正在装"，不再叫人去点「装成系统服务…」
+            if (SwitchCoordinator.InProgress) return [SwitchingFeature];
             using var offer = new FirstRunInstall(dataDir, devDirectory, existing: true);
             return offer.CheckAsync(false, CancellationToken.None).GetAwaiter().GetResult() == FirstRunOffer.Offer ? ["serviceSwitch"] : [];
         }

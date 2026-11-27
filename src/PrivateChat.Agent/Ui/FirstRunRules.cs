@@ -64,8 +64,20 @@ internal static class FirstRunRules
         return line.Length > 0 ? line : InstallerExit.Message(code);
     }
 
-    /// <summary>首次运行时装成系统服务没成、接着只在这个账户里运行：一句话说清楚。</summary>
-    internal static string FellBackToUser(string reason) => $"没能装成系统服务（{reason}），先只在这个账户里运行。";
+    /// <summary>
+    /// 首次运行时没装成的原因：Windows 的管理员确认没点「是」（没打开安装窗口，所以没有回执）、
+    /// 安装窗口点了「取消」或放着没点（回执是"已取消"，两种分不开），其余用安装窗口自己说的原因。
+    /// </summary>
+    internal static string FailureReason(int code, int? receipt, string? message) => code switch
+    {
+        InstallerExit.Cancelled when receipt is null => "Windows 弹出的管理员确认没有点「是」",
+        InstallerExit.Cancelled => "安装窗口点了「取消」，或者放着没点、过两分钟自己关了",
+        _ => ShortReason(message, code),
+    };
+
+    /// <summary>首次运行时装成系统服务没成、接着只在这个账户里运行：说清楚为什么、现在怎样、以后怎么再装。</summary>
+    internal static string FellBackToUser(string reason) =>
+        $"没能装成系统服务：{reason}。\n\n现在先只在这个账户里运行，远程协助照样能用。以后想再装，可以在屏幕右下角的托盘图标上点右键，选「装成系统服务…」。";
 
     internal static string SetupAddress(string text)
     {

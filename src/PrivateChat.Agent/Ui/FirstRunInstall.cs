@@ -91,7 +91,7 @@ internal sealed class FirstRunInstall : IDisposable
             if (refusal is not null) return (FirstRunOutcome.Stuck, refusal, null);
             retiring = true;
             if (result.Committed) return (FirstRunOutcome.Committed, null, null);
-            var reason = FirstRunRules.ShortReason(result.Message, result.Code);
+            var reason = FirstRunRules.FailureReason(result.Code, result.ReceiptCode, result.Message);
             AgentLog.Warn($"首次运行没装成系统服务：{result.Message}");
             bool noService, noTransaction;
             try

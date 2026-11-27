@@ -394,7 +394,40 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
 
         public void SetStatus(string text) => _status.Text = text;
 
-        public void ShowAndActivate() => BringUp(this);
+        private System.Windows.Forms.Timer? _forward;
+        private int _forwardTries;
+
+        /// <summary>
+        /// 服务开的界面进程没被人点过，BringUp 换不了前台（只闪任务栏）。刚装完时安装窗口会把换前台的权利让过来
+        /// （<see cref="Platform.ForegroundGrant"/>），可能比这里晚一点：没到前面就隔一会儿再试，最多 20 秒，到了前面或窗口藏起来就停。
+        /// 没人让过权利时（开机、自动升级后）Windows 不答应，和以前一样只闪任务栏。
+        /// </summary>
+        public void ShowAndActivate()
+        {
+            BringUp(this);
+            _forwardTries = 0;
+            if (Platform.ForegroundGrant.IsForeground(Handle)) return;
+            if (_forward is null)
+            {
+                _forward = new System.Windows.Forms.Timer { Interval = Platform.ForegroundGrantRules.RetryMilliseconds };
+                _forward.Tick += (_, _) =>
+                {
+                    if (!Visible || Platform.ForegroundGrant.IsForeground(Handle) || ++_forwardTries > Platform.ForegroundGrantRules.MaxRetries)
+                    {
+                        _forward.Stop();
+                        return;
+                    }
+                    if (Platform.ForegroundGrant.TrySet(Handle)) Activate();
+                };
+            }
+            _forward.Start();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _forward?.Dispose();
+            base.Dispose(disposing);
+        }
 
         // 关掉只是藏起来，托盘菜单"显示设备码"还能打开
         protected override void OnFormClosing(FormClosingEventArgs e)

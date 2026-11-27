@@ -117,6 +117,8 @@ public sealed partial class TrayUi
             }
             if (result.Outcome == FirstRunOutcome.Stuck)
                 MessageBox.Show("还没确定装好没有。请让家里管电脑的人重新运行安装程序，或卸载后再装。", setup.Text);
+            // 装好了：安装窗口关掉后前台可能回到这里，退出前把换前台的权利让给服务开的界面进程，设备码窗口才能到最前面
+            else Platform.ForegroundGrant.GrantToInstalled(Service.ServicePaths.ProgramExe);
             serviceTakesOver = true;
             setup.Close();
             return null;

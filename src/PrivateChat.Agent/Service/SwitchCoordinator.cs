@@ -67,6 +67,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
             if (held != Watching) return HandoverResult.FromCode(InstallerExit.Failed);
             await Task.Delay(25);
         }
+        agent?.SwitchStateChanged();
         PendingSwitch? pending = null;
         PendingSwitch? prior = null;
         ServiceSwitch.Attempt? attempt = null;
@@ -193,7 +194,11 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         finally
         {
             try { if (suspended && agent?.RetiredForHandover != true && !_cleanupDone) await Visible(true); }
-            finally { Volatile.Write(ref _busy, 0); }
+            finally
+            {
+                Volatile.Write(ref _busy, 0);
+                if (agent?.RetiredForHandover != true) agent?.SwitchStateChanged();
+            }
         }
     }
 

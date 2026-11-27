@@ -18,6 +18,8 @@ internal static partial class Installer
         catch (HandoverException) { return InstallerExit.Usage; }
         var result = Task.Run(() => ServiceSwitch.RunAsync(() => Task.FromResult(payload), new Progress<string>(Console.WriteLine),
             0, CancellationToken.None, devDirectory, preview: () => HandoverPreview.From(payload))).GetAwaiter().GetResult();
+        // 装好了：前台可能回到发起安装的这一方，退出前把换前台的权利让给服务开的界面进程（设备码窗口，见 ForegroundGrant）
+        if (result.Committed && devDirectory is null) ForegroundGrant.GrantToInstalled(ServicePaths.ProgramExe);
         if (result.Code == InstallerExit.Cancelled) MessageBox.Show("要管理员同意才能继续。", Title);
         // 没装成都要说一声（以前只有"操作失败"才弹窗，交接失败时提权后的窗口一关就什么都没有了）
         else if (result.Code != InstallerExit.Ok && devDirectory is null)
@@ -144,7 +146,26 @@ internal static partial class Installer
                 _cancel.Focus();
                 if (!result.Committed && result.Code != InstallerExit.RollbackIncomplete) Close();
                 else _close.Start();
+                if (result.Committed) GrantForeground();
             };
+        }
+
+        /// <summary>
+        /// 装好了：这个窗口刚被点过「安装」，拿着前台。服务在用户桌面上开的界面进程马上要弹设备码窗口，
+        /// 但它没有换前台的权利。这个窗口开着、还在最前面的这几秒里，每隔一会儿把权利让给它（它可能还没起来），见 <see cref="ForegroundGrant"/>。
+        /// </summary>
+        private void GrantForeground()
+        {
+            var timer = new System.Windows.Forms.Timer { Interval = 300 };
+            void Grant()
+            {
+                if (IsDisposed || !ForegroundGrant.IsForeground(Handle)) return;
+                ForegroundGrant.GrantToInstalled(ServicePaths.ProgramExe);
+            }
+            timer.Tick += (_, _) => Grant();
+            FormClosing += (_, _) => { Grant(); timer.Dispose(); };
+            Grant();
+            timer.Start();
         }
 
         private void Cancel() { _choice.TrySetResult(false); _reading.Cancel(); }

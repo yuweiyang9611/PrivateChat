@@ -1017,7 +1017,10 @@ watch(textOpen, (open) => {
           <div class="text-lg">{{ t('remote.viewer.secureDesktop') }}</div>
           <div class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-hint">{{ pausedHint }}</div>
           <el-button v-if="canFast && fast" size="small" data-testid="remote-paused-standard" @click="setFast(false)">{{ t('remote.viewer.lineUseStandard') }}</el-button>
-          <div v-if="pausedInUserMode" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-user-mode">
+          <div v-if="pausedInUserMode && targetDevice?.agentFeatures?.includes('serviceSwitching')" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-switching">
+            {{ t('remote.viewer.serviceSwitching') }}
+          </div>
+          <div v-else-if="pausedInUserMode" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-user-mode">
             {{ t('remote.viewer.userModePaused') }}
             <div v-if="targetDevice?.agentFeatures?.includes('serviceSwitch')" data-testid="remote-blocked-service-switch">
               {{ t('remote.viewer.serviceSwitchHint') }}

@@ -253,6 +253,7 @@ it('从空设备列表加载运行方式，暂停时只给在线的按用户运�
   const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
   const userLine = () => root.querySelector('[data-testid="remote-blocked-user-mode"]')
   const switchLine = () => root.querySelector('[data-testid="remote-blocked-service-switch"]')
+  const switchingLine = () => root.querySelector('[data-testid="remote-blocked-switching"]')
   const userDevice = { id: 'target', online: true, agentMode: 'user', agentFeatures: [] }
   load.mockClear()
   try {
@@ -273,6 +274,18 @@ it('从空设备列表加载运行方式，暂停时只给在线的按用户运�
 
     devices.value = [{ ...userDevice, agentFeatures: ['serviceSwitch'] }]
     await nextTick()
+    expect(switchLine()?.textContent).toContain('装成系统服务')
+
+    // 对方正在装成系统服务：说正在装，不再叫人去点「装成系统服务…」
+    devices.value = [{ ...userDevice, agentFeatures: ['serviceSwitching'] }]
+    await nextTick()
+    expect(switchingLine()?.textContent).toContain('正在把这台电脑的远程协助装成系统服务')
+    expect(userLine()).toBeNull()
+    expect(switchLine()).toBeNull()
+
+    devices.value = [{ ...userDevice, agentFeatures: ['serviceSwitch'] }]
+    await nextTick()
+    expect(switchingLine()).toBeNull()
     expect(switchLine()?.textContent).toContain('装成系统服务')
 
     devices.value = [{ ...userDevice, online: false, agentFeatures: null }]

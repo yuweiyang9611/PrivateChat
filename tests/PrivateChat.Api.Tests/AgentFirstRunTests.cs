@@ -12,12 +12,29 @@ public class AgentFirstRunTests
     {
         var reported = "没能把设置交给系统服务：读写文件或注册表时出错（0x80070522）。\r\n详细记录在「事件查看器 → Windows 日志 → 应用程序」里（来源 PrivateChatAgent）。";
         Assert.Equal("读写文件或注册表时出错（0x80070522）", FirstRunRules.ShortReason(reported, InstallerExit.HandoverFailed));
-        Assert.Equal("没能装成系统服务（读写文件或注册表时出错（0x80070522）），先只在这个账户里运行。",
-            FirstRunRules.FellBackToUser(FirstRunRules.ShortReason(reported, InstallerExit.HandoverFailed)));
+        Assert.Equal("读写文件或注册表时出错（0x80070522）", FirstRunRules.FailureReason(InstallerExit.HandoverFailed, InstallerExit.HandoverFailed, reported));
+        var fellBack = FirstRunRules.FellBackToUser(FirstRunRules.FailureReason(InstallerExit.HandoverFailed, InstallerExit.HandoverFailed, reported));
+        Assert.StartsWith("没能装成系统服务：读写文件或注册表时出错（0x80070522）。", fellBack);
+        Assert.Contains("现在先只在这个账户里运行", fellBack);
+        Assert.Contains("「装成系统服务…」", fellBack);
         // 只有退出码的说法、没有冒号、什么都没有
         Assert.Equal("没能把设置交给系统服务", FirstRunRules.ShortReason("没能把设置交给系统服务", InstallerExit.HandoverFailed));
         Assert.Equal(InstallerExit.Message(InstallerExit.ServiceStartFailed), FirstRunRules.ShortReason(null, InstallerExit.ServiceStartFailed));
         Assert.Equal(InstallerExit.Message(InstallerExit.Failed), FirstRunRules.ShortReason("  ", InstallerExit.Failed));
+    }
+
+    /// <summary>2026-11-27 虚拟机第五轮：只说"（已取消）"看不出是哪一步没点，分开说。</summary>
+    [Fact]
+    public void A_cancelled_service_install_says_which_step_was_not_confirmed()
+    {
+        // Windows 的管理员确认点了"否"：安装窗口没打开，没有回执
+        Assert.Equal("Windows 弹出的管理员确认没有点「是」", FirstRunRules.FailureReason(InstallerExit.Cancelled, null, InstallerExit.Message(InstallerExit.Cancelled)));
+        // 安装窗口点了「取消」或放着没点：回执是"已取消"
+        Assert.Equal("安装窗口点了「取消」，或者放着没点、过两分钟自己关了",
+            FirstRunRules.FailureReason(InstallerExit.Cancelled, InstallerExit.Cancelled, InstallerExit.Message(InstallerExit.Cancelled)));
+        // 安装出错：用安装窗口自己说的原因
+        Assert.Equal("系统服务没能启动", FirstRunRules.FailureReason(InstallerExit.ServiceStartFailed, InstallerExit.ServiceStartFailed, null));
+        Assert.DoesNotContain("已取消", FirstRunRules.FellBackToUser(FirstRunRules.FailureReason(InstallerExit.Cancelled, null, null)));
     }
 
     [Theory]
