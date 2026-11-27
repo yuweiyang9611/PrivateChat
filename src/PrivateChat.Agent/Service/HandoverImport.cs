@@ -247,7 +247,12 @@ internal static class HandoverImport
         if (dev is not null) return false;
         using var self = System.Security.Principal.WindowsIdentity.GetCurrent();
         if (!self.IsSystem) return false;
-        InstallTransaction.RecordAuthentication(proof, accepted);
+        try { InstallTransaction.RecordAuthentication(proof, accepted); }
+        catch (ProductRegistryException ex)
+        {
+            AgentLog.Warn($"没能记下交接后服务器的答复：{ex.Message}");
+            return false;
+        }
         return true;
     }
 

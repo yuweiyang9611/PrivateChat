@@ -5,7 +5,6 @@ namespace PrivateChat.Agent.Platform;
 
 internal static class ServiceDeviceMarker
 {
-    private const string Parent = @"SOFTWARE\PrivateChat";
     private const string Key = Installer.UninstallKey;
     internal static Action<Guid?>? Publisher(bool developmentService)
     {
@@ -71,9 +70,7 @@ internal static class ServiceDeviceMarker
     internal static void ClearRegistration()
     {
         Publish(null);
-        Registry.LocalMachine.DeleteSubKeyTree(Parent + @"\Agent", throwOnMissingSubKey: false);
-        using var parent = Registry.LocalMachine.OpenSubKey(Parent);
-        if (parent is { SubKeyCount: 0, ValueCount: 0 })
-            Registry.LocalMachine.DeleteSubKey(Parent, throwOnMissingSubKey: false);
+        ProductRegistry.Delete(ProductKey.Agent);
+        ProductRegistry.DeleteRootIfEmpty();
     }
 }

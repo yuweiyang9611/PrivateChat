@@ -232,18 +232,49 @@ public static class AgentLog
     private static readonly Lock Gate = new();
     private static string? _path;
     private static bool _console;
+    /// <summary>服务启动时日志文件还没打开（数据目录可能还要恢复）：先攒在这里，打开时补写；没打开就退出时写进事件日志。</summary>
+    private static List<string>? _early;
+    private const int EarlyLimit = 400;
+
+    /// <summary>从现在起、到 <see cref="Init"/> 之前写的日志先攒着（服务用）。</summary>
+    internal static void HoldUntilInit()
+    {
+        lock (Gate) _early ??= [];
+    }
+
+    /// <summary>日志文件打开了没有。</summary>
+    internal static bool FileOpen
+    {
+        get { lock (Gate) return _path is not null; }
+    }
+
+    /// <summary>日志文件打开之前攒下的最后几行（服务没打开日志就要退出时写进事件日志）。</summary>
+    internal static string EarlyText(int lines = 30)
+    {
+        lock (Gate) return _early is { } early ? string.Join(Environment.NewLine, early.TakeLast(lines)) : "";
+    }
 
     /// <summary>日志写到 dirileName（超过 2 MB 换成 .old）；console：同时打印到标准输出（无界面模式）。</summary>
     public static void Init(string dir, bool console, string fileName = "agent.log")
     {
         Directory.CreateDirectory(dir);
-        _path = Path.Combine(dir, fileName);
-        _console = console;
+        var path = Path.Combine(dir, fileName);
         try
         {
-            if (File.Exists(_path) && new FileInfo(_path).Length > 2 << 20) File.Move(_path, _path + ".old", overwrite: true);
+            if (File.Exists(path) && new FileInfo(path).Length > 2 << 20) File.Move(path, path + ".old", overwrite: true);
         }
         catch (IOException) { }
+        lock (Gate)
+        {
+            _path = path;
+            _console = console;
+            if (_early is { Count: > 0 } early)
+            {
+                try { File.AppendAllLines(path, early); }
+                catch (Exception) { }
+            }
+            _early = null;
+        }
     }
 
     public static void Info(string message) => Write("INF", message);
@@ -257,7 +288,12 @@ public static class AgentLog
         lock (Gate)
         {
             if (_console) Console.WriteLine(line);
-            if (_path is null) { System.Diagnostics.Trace.WriteLine(line); return; }
+            if (_path is null)
+            {
+                System.Diagnostics.Trace.WriteLine(line);
+                if (_early is { Count: < EarlyLimit } early) early.Add(line);
+                return;
+            }
             // 写不进日志不能把调用的线程带崩（有些调用来自别的库的线程，异常漏出去整个程序就退了）
             try { File.AppendAllText(_path, line + Environment.NewLine); }
             catch (Exception) { }

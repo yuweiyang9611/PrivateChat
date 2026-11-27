@@ -42,6 +42,9 @@ internal static class ServiceHost
     private static Func<ChannelReader<SessionChange>, CancellationToken, Task<int>>? _body;
     private static string _name = "";
 
+    /// <summary>服务主体抛出异常退出时（SCM 只会说"函数不正确"）：用的一方把原因写到看得见的地方（事件日志）。</summary>
+    public static Action<Exception>? Crashed { get; set; }
+
     public static int Run(string name, Func<ChannelReader<SessionChange>, CancellationToken, Task<int>> body)
     {
         _name = name;
@@ -78,6 +81,8 @@ internal static class ServiceHost
         catch (Exception ex)
         {
             AgentLog.Error("服务异常退出", ex);
+            try { Crashed?.Invoke(ex); }
+            catch (Exception) { }
             exit = 1;
         }
         SetState(Native.SERVICE_STOPPED, exitCode: exit);

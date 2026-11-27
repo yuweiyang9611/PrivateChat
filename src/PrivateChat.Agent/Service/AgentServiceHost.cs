@@ -24,9 +24,16 @@ internal static class AgentServiceHost
 
     public static int Run()
     {
+        // 日志文件要等安装记录处理完（可能要恢复数据目录）才打开：之前的先攒着，出错退出时连同原因写进事件日志
+        AgentLog.HoldUntilInit();
+        ServiceHost.Crashed = ex => EventLogWriter.Write(BootText($"PrivateChat 远程协助服务出错退出：{ex.Message}"), EventLogWriter.Error);
         return ServiceHost.Run(ServicePaths.ServiceName, (changes, ct) =>
             RunCore(ServicePaths.DataDir, ServicePaths.LogDir, Environment.MachineName, dev: null, changes, ct));
     }
+
+    /// <summary>事件日志里的说明：日志文件还没打开时，把之前攒下的几行也附上（service.log 里看不到它们）。</summary>
+    private static string BootText(string summary) => AgentLog.FileOpen ? $"{summary}{Environment.NewLine}详细情况在 {Path.Combine(ServicePaths.LogDir, "service.log")}。"
+        : $"{summary}{Environment.NewLine}这时 service.log 还没打开，之前的记录：{Environment.NewLine}{AgentLog.EarlyText()}";
 
 #if DEBUG
     public static int RunDev(DevOptions dev)
@@ -60,7 +67,14 @@ internal static class AgentServiceHost
         System.Threading.Channels.ChannelReader<ServiceHost.SessionChange> changes, CancellationToken ct)
     {
         {
-            if (await HandoverImport.BeforeStartAsync(dev, dataDir, ct) is { } exit) return exit;
+            if (await HandoverImport.BeforeStartAsync(dev, dataDir, ct) is { } exit)
+            {
+                // 按安装记录这次不接着跑（上次安装、卸载没做完，或者交接没成）：日志文件没打开，原因写进事件日志
+                if (dev is null)
+                    EventLogWriter.Write(BootText($"PrivateChat 远程协助服务这次没有接着运行（{InstallerExit.Message(exit)}，退出码 {exit}）。" +
+                        "多半是上次安装或卸载没有做完：请以管理员身份重新运行一次安装程序或卸载。"), exit == InstallerExit.Ok ? EventLogWriter.Information : EventLogWriter.Warning);
+                return exit;
+            }
             if (dev is null) AgentLog.Init(logDir, console: false, fileName: "service.log");
             AgentLog.Info($"PrivateChat Agent {AgentService.Version} 服务启动{(dev is null ? "" : "（开发模式，不是真的服务）")}，数据目录 {dataDir}");
             if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
@@ -80,16 +94,16 @@ internal static class AgentServiceHost
                 Features: () => WorkerSessionHost.SasAvailable() ? ["sas"] : [],
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
                     () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, dev?.BusyPattern ?? false, dev?.DryInputPath, dev?.TestElevated,
-                        TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0, Owner: dev is null ? InstallTransaction.ReadOwner() : null, Approved: agent.SessionLogin),
+                        TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0, Owner: dev is null ? InstallTransaction.OwnerForService() : null, Approved: agent.SessionLogin),
                     bridge, logDir, SecureDesktopGrant.ForSession(request, settings.Read()) with { CanSendSas = WorkerSessionHost.SasAvailable() },
                     agent!.SessionConsole, login => agent.AskNewLoginAsync(request, login),
                     // 别的账户登录在电脑前时先问（服务自己也看着：问着的时候一帧都不批）；开发模式和工作进程一样不看
-                    owner: dev is null ? InstallTransaction.ReadOwner() : null, approvedLogin: agent.SessionLogin, consoleIdentity: Identity),
+                    owner: dev is null ? InstallTransaction.OwnerForService() : null, approvedLogin: agent.SessionLogin, consoleIdentity: Identity),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
                 ApplyUpdate: ServiceUpdate.Begin,
                 DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null),
-                AskBeforeActive: login => SwitchDecision.AskBeforeActive(dev is null ? InstallTransaction.ReadOwner() : agent!.OwnerSid, login?.Sid),
+                AskBeforeActive: login => SwitchDecision.AskBeforeActive(dev is null ? InstallTransaction.OwnerForService() : agent!.OwnerSid, login?.Sid),
                 ConsoleIdentity: Identity,
                 RecordConnection: (config, server, accepted) => HandoverImport.RecordConnection(config, server, dev, accepted));
             ConsoleLogin Identity(uint session)

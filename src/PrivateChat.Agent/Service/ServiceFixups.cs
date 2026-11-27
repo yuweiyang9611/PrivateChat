@@ -45,9 +45,13 @@ internal static class ServiceFixups
         var info = File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))?.AsObject() ?? throw new InvalidDataException("安装记录为空") : new JsonObject();
         var recorded = info.ContainsKey("secureDesktopDefault");
         if (recorded) return;
-        using var key = Registry.LocalMachine.CreateSubKey(SecureDesktopSettings.Key);
+        using var key = ProductRegistry.OpenWritable(ProductKey.Agent);
         if (SecureDesktopRules.NeedsInstallDefault(recorded, key.GetValueNames().Contains(SecureDesktopSettings.Value, StringComparer.OrdinalIgnoreCase)))
+        {
             key.SetValue(SecureDesktopSettings.Value, (int)SecureDesktopSettings.Default, RegistryValueKind.DWord);
+            key.Flush();
+            SessionAudit.Write($"本机的远程上限设成了默认的 {(int)SecureDesktopSettings.Default}（装好或升级后第一次启动）");
+        }
         info["secureDesktopDefault"] = (int)SecureDesktopSettings.Default;
         info["version"] = AgentService.Version;
         File.WriteAllText(path + ".tmp", info.ToJsonString());
@@ -57,8 +61,8 @@ internal static class ServiceFixups
     public static void Remove()
     {
         Registry.LocalMachine.DeleteSubKeyTree(EventKey, false);
-        using var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key, writable: true);
-        key?.DeleteValue(SecureDesktopSettings.Value, false);
+        ProductRegistry.Delete(ProductKey.Agent);
+        ProductRegistry.DeleteRootIfEmpty();
     }
 
     internal static bool EventSourceExists()
@@ -69,7 +73,7 @@ internal static class ServiceFixups
 
     internal static InstallTransaction.SavedValue? ReadCeiling()
     {
-        using var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key);
+        using var key = ProductRegistry.OpenRead(ProductKey.Agent);
         return InstallTransaction.SavedValue.Read(key, SecureDesktopSettings.Value);
     }
 
@@ -79,18 +83,19 @@ internal static class ServiceFixups
         if (!hadEventSource) Registry.LocalMachine.DeleteSubKeyTree(EventKey, false);
         if (ceiling is not null)
         {
-            using var key = Registry.LocalMachine.CreateSubKey(SecureDesktopSettings.Key);
+            using var key = ProductRegistry.OpenWritable(ProductKey.Agent);
             key.SetValue(SecureDesktopSettings.Value, ceiling.Decode(), ceiling.Kind);
             key.Flush();
             return;
         }
-        using (var key = Registry.LocalMachine.OpenSubKey(SecureDesktopSettings.Key, writable: true))
+        using (var key = ProductRegistry.OpenExisting(ProductKey.Agent))
         {
             if (key is null) return;
             key.DeleteValue(SecureDesktopSettings.Value, false);
             key.Flush();
             if (key.ValueCount > 0 || key.SubKeyCount > 0) return;
         }
-        Registry.LocalMachine.DeleteSubKey(SecureDesktopSettings.Key, false);
+        ProductRegistry.Delete(ProductKey.Agent);
+        ProductRegistry.DeleteRootIfEmpty();
     }
 }

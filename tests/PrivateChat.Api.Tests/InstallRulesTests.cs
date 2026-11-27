@@ -328,12 +328,94 @@ public sealed class InstallRulesTests
     [InlineData(101, false)]
     public void A_delayed_importer_cannot_commit_after_the_sender_can_resume(long now, bool expected) =>
         Assert.Equal(expected, RecoveryRules.MayImport(100, now));
+    private const string Users = RegistryKeyRules.Users;
+    private const int KeyAll = RegistryKeyRules.KeyAll, KeyRead = RegistryKeyRules.KeyRead;
+
+    // HKLM\SOFTWARE 下新建一项默认继承来的权限（虚拟机上 2026-11-27 读到的那一份）：
+    // O:BA D:AI(A;CIID;KR;;;BU)(A;CIID;KA;;;BA)(A;CIID;KA;;;SY)(A;CIIOID;KA;;;CO)(A;CIID;KR;;;AC)(A;CIID;KR;;;S-1-15-3-1024-…)
+    private static readonly FileAce[] InheritedSoftwareAcl =
+    [
+        new(Users, false, KeyRead), new(Admins, false, KeyAll), new(SafeDirectoryRules.System, false, KeyAll),
+        new(CreatorOwner, false, 0x10000000, InheritOnly: true), new("S-1-15-2-1", false, KeyRead),
+        new("S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681", false, KeyRead),
+    ];
+
+    private static readonly FileAce[] ProtectedPublic = [new(SafeDirectoryRules.System, false, KeyAll), new(Admins, false, KeyAll), new(Users, false, KeyRead)];
+    private static readonly FileAce[] ProtectedPrivate = [new(SafeDirectoryRules.System, false, KeyAll), new(Admins, false, KeyAll)];
+
     [Fact]
-    public void Delegated_registry_writes_cannot_supply_owner_or_transfer_proof()
+    public void The_default_inherited_software_acl_is_repaired_not_rejected()
     {
-        Assert.True(RecoveryRules.RegistryAccess(Admins, [new(User, false, 0x20019)], true));
-        Assert.False(RecoveryRules.RegistryAccess(Admins, [new(User, false, 0x20019)], false));
-        Assert.False(RecoveryRules.RegistryAccess(Admins, [new(User, false, 2)], true));
-        Assert.False(RecoveryRules.RegistryAccess(User, [], true));
+        // 普通用户建不了、改不了它（只有只对子项生效的 CREATOR OWNER 和只读的 ACE）：改成本来的那一份，不当成被人动过
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, InheritedSoftwareAcl, isProtected: false, usersRead: true));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, InheritedSoftwareAcl, isProtected: false, usersRead: false));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(SafeDirectoryRules.System, InheritedSoftwareAcl, isProtected: false, usersRead: true));
+    }
+
+    [Fact]
+    public void The_protected_acl_the_installer_sets_is_accepted_unchanged()
+    {
+        Assert.Equal(KeyVerdict.Ok, RegistryKeyRules.Judge(Admins, ProtectedPublic, isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Ok, RegistryKeyRules.Judge(Admins, ProtectedPrivate, isProtected: true, usersRead: false));
+        Assert.Equal(KeyVerdict.Ok, RegistryKeyRules.Judge(TrustedInstaller, ProtectedPublic, isProtected: true, usersRead: true));
+    }
+
+    [Fact]
+    public void Anything_short_of_the_intended_protected_acl_is_repaired()
+    {
+        // 恢复记录那一项不能让 Users 读：先改好再写
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, ProtectedPublic, isProtected: true, usersRead: false));
+        // 公开的项少了 Users 只读、没受保护、多一条拒绝、多一条应用容器只读、管理员不是全权
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, ProtectedPrivate, isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, ProtectedPublic, isProtected: false, usersRead: true));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, new(User, true, KeyAll)], isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, new("S-1-15-2-1", false, KeyRead)], isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins,
+            [new(SafeDirectoryRules.System, false, KeyAll), new(Admins, false, KeyRead), new(Users, false, KeyRead)], isProtected: true, usersRead: true));
+        // 没有 SYSTEM 那一条：服务自己都写不了，也要改
+        Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, [new(Admins, false, KeyAll), new(Users, false, KeyRead)], isProtected: true, usersRead: true));
+    }
+
+    [Theory]
+    [InlineData(Users, 0x20019 | 0x2)]        // Users 能写值
+    [InlineData(Users, 0x20019 | 0x4)]        // 能建子项
+    [InlineData(User, 0x10000)]               // 某个用户能删
+    [InlineData(User, 0x40000)]               // 能改权限
+    [InlineData(User, 0x80000)]               // 能改所有者
+    [InlineData("S-1-1-0", 0x40000000)]       // Everyone：GENERIC_WRITE
+    [InlineData("S-1-5-11", 0x10000000)]      // 已验证的用户：GENERIC_ALL
+    [InlineData("S-1-15-2-1", 0xF003F)]       // 应用容器全权
+    public void A_write_right_for_anyone_else_is_rejected(string sid, int mask)
+    {
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, new(sid, false, mask)], isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Admins, [.. InheritedSoftwareAcl, new(sid, false, mask)], isProtected: false, usersRead: true));
+        // 只对子项生效的也算：我们自己建的子项都带着自己的权限，但别的子项会继承它
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, new(sid, false, mask, InheritOnly: true)], isProtected: true, usersRead: true));
+    }
+
+    [Fact]
+    public void A_foreign_owner_or_an_unreadable_ace_is_rejected()
+    {
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(User, ProtectedPublic, isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(null, ProtectedPublic, isProtected: true, usersRead: true));
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Users, InheritedSoftwareAcl, isProtected: false, usersRead: true));
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, default], isProtected: true, usersRead: true));
+        // CREATOR OWNER 只有只对子项生效时才不算
+        Assert.Equal(KeyVerdict.Reject, RegistryKeyRules.Judge(Admins, [.. ProtectedPublic, new(CreatorOwner, false, KeyAll)], isProtected: true, usersRead: true));
+    }
+
+    [Fact]
+    public void Read_only_rights_for_others_never_reject()
+    {
+        // KEY_READ、GENERIC_READ、GENERIC_EXECUTE、SYNCHRONIZE 都只是读
+        foreach (var mask in new[] { KeyRead, unchecked((int)0x80000000), 0x20000000, 0x00100000 | KeyRead, 0x1 })
+            Assert.Equal(KeyVerdict.Repair, RegistryKeyRules.Judge(Admins, [.. ProtectedPrivate, new(User, false, mask)], isProtected: true, usersRead: false));
+    }
+
+    [Fact]
+    public void An_unreadable_owner_record_counts_as_unknown_and_asks_everyone()
+    {
+        Assert.True(SwitchDecision.AskBeforeActive(RecoveryRules.UnknownOwner, "S-1-5-21-1-2-3-1001"));
+        Assert.False(SwitchDecision.AskBeforeActive(RecoveryRules.UnknownOwner, null));
     }
 }

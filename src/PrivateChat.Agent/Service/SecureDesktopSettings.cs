@@ -5,7 +5,6 @@ namespace PrivateChat.Agent.Service;
 
 internal sealed class SecureDesktopSettings(AgentServiceHost.DevOptions? dev)
 {
-    internal const string Key = @"SOFTWARE\PrivateChat\Agent";
     internal const string Value = "SecureDesktopCeiling";
     internal const SecureDesktopLevel Default = SecureDesktopLevel.LockScreen;
 
@@ -14,7 +13,7 @@ internal sealed class SecureDesktopSettings(AgentServiceHost.DevOptions? dev)
         if (dev is not null) return dev.Ceiling;
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(Key);
+            using var key = ProductRegistry.OpenRead(ProductKey.Agent);
             return SecureDesktopRules.FromRegistry(key?.GetValue(Value));
         }
         catch (Exception ex)
@@ -27,8 +26,9 @@ internal sealed class SecureDesktopSettings(AgentServiceHost.DevOptions? dev)
     public void Write(int level)
     {
         if (dev is not null || level is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(level));
-        using var key = Registry.LocalMachine.CreateSubKey(Key);
+        using var key = ProductRegistry.OpenWritable(ProductKey.Agent);
         key.SetValue(Value, level, RegistryValueKind.DWord);
+        key.Flush();
     }
 
     public static SecureDesktopLevel Parse(string? value) => value switch

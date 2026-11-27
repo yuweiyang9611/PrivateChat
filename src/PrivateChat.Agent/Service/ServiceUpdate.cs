@@ -61,6 +61,7 @@ internal static class ServiceUpdate
     {
         AgentLog.Init(ServicePaths.LogDir, console: false, fileName: "update.log");
         AgentLog.Info($"换版本：{fromVersion} → {version}");
+        PreloadReferences();
         var target = ServicePaths.ProgramExe;
         var old = target + ".old";
         try
@@ -129,15 +130,22 @@ internal static class ServiceUpdate
             return 1;
         }
 
-        if (StartAndWait(ready))
+        var clock = Stopwatch.StartNew();
+        var started = StartAndWait(ready);
+        if (started == ReadyResult.Ready)
         {
-            AgentLog.Info($"新版本 {version} 起来了");
+            AgentLog.Info($"新版本 {version} 起来了（{clock.Elapsed.TotalSeconds:0.0} 秒）");
             try { File.Delete(FailedPath); }
             catch (Exception) { }
             return 0;
         }
 
-        AgentLog.Warn($"新版本 {version} {ReadyTimeout.TotalSeconds:0} 秒没起来，换回 {fromVersion}");
+        AgentLog.Warn(started switch
+        {
+            ReadyResult.Stopped => $"新版本 {version} 启动后 {clock.Elapsed.TotalSeconds:0.0} 秒就停了，没报起来，换回 {fromVersion}",
+            ReadyResult.StartFailed => $"新版本 {version} 启动不了，换回 {fromVersion}",
+            _ => $"新版本 {version} {ReadyTimeout.TotalSeconds:0} 秒没报起来，换回 {fromVersion}",
+        });
         try
         {
             ServiceControl.Stop(ServicePaths.ServiceName, TimeSpan.FromSeconds(30));
@@ -165,7 +173,9 @@ internal static class ServiceUpdate
         SafeDirectory.Replace(FailedPath + ".tmp", FailedPath);
     }
 
-    private static bool StartAndWait(EventWaitHandle ready)
+    private enum ReadyResult { Ready, Stopped, StartFailed, TimedOut }
+
+    private static ReadyResult StartAndWait(EventWaitHandle ready)
     {
         try
         {
@@ -174,15 +184,29 @@ internal static class ServiceUpdate
         catch (Exception ex)
         {
             AgentLog.Error("启动新服务失败", ex);
-            return false;
+            return ReadyResult.StartFailed;
         }
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < ReadyTimeout)
         {
-            if (ready.WaitOne(500)) return true;
-            if (ServiceControl.State(ServicePaths.ServiceName) is null or ServiceControl.Stopped) return false;
+            if (ready.WaitOne(500)) return ReadyResult.Ready;
+            if (ServiceControl.State(ServicePaths.ServiceName) is null or ServiceControl.Stopped) return ready.WaitOne(0) ? ReadyResult.Ready : ReadyResult.Stopped;
         }
-        return false;
+        return ReadyResult.TimedOut;
+    }
+
+    /// <summary>
+    /// 换版本的进程跑的就是马上要被改名成 .old 的那个 exe。单文件程序之后第一次用到的程序集要按原来的路径去读，改了名就找不到
+    /// （0.8.12.2 在虚拟机里换回旧版本时就是这样：ServiceControl.Stop 要用的 System.Threading.Thread 装不进来，没换回去）。
+    /// 所以改名之前先把这个程序直接引用的程序集都装进来。
+    /// </summary>
+    private static void PreloadReferences()
+    {
+        foreach (var name in typeof(ServiceUpdate).Assembly.GetReferencedAssemblies())
+        {
+            try { System.Reflection.Assembly.Load(name); }
+            catch (Exception ex) { AgentLog.Warn($"预先装入 {name.Name} 失败：{ex.Message}"); }
+        }
     }
 
     private static void TryStart()

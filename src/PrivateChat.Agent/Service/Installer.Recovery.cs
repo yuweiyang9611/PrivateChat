@@ -71,6 +71,8 @@ internal static partial class Installer
 
     private static bool RecoverPrevious(Action<string> progress)
     {
+        // 管理员要安装、卸载：注册表里那几项权限不对的先改好，别的账户能改的删掉重建（之后的记录才可信）
+        ProductRegistry.ResetUnsafe(progress);
         if (InstallTransaction.Read() is not { } previous) { InstallTransaction.CompleteSetup(); return false; }
         if (previous.RestoreBlocked) progress(BlockedMessage);
         progress("正在处理上次没有结束的操作……");
@@ -89,8 +91,10 @@ internal static partial class Installer
 
     internal static void RecoverExpiredPreflight()
     {
-        if (InstallTransaction.Current() is not { } id || !InstallTransaction.Expired(id) ||
-            !ServiceControl.IsElevatedAdministrator()) return;
+        Guid? pending;
+        try { pending = InstallTransaction.Current() is { } current && InstallTransaction.Expired(current) ? current : null; }
+        catch (ProductRegistryException) { return; } // 之后的安装、卸载先把这几项修好（RecoverPrevious）
+        if (pending is not { } id || !ServiceControl.IsElevatedAdministrator()) return;
         Microsoft.Win32.SafeHandles.SafeFileHandle guard;
         try { guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false); }
         catch (IOException) { return; }
@@ -122,11 +126,21 @@ internal static partial class Installer
 
     internal static int? RecoverForBoot()
     {
-        if (InstallTransaction.Read() is not { } first)
+        InstallTransaction? first;
+        try
         {
-            InstallTransaction.CompleteSetup();
+            first = InstallTransaction.Read();
+            if (first is null) InstallTransaction.CompleteSetup();
+        }
+        catch (Exception ex) when (ex is ProductRegistryException or System.Text.Json.JsonException or InvalidDataException
+            or System.Security.SecurityException or UnauthorizedAccessException or NotSupportedException)
+        {
+            var text = $"读不了注册表里的安装记录（{ex.Message}）。这次启动不处理安装记录，照常运行；请管理员重新运行一次安装程序或卸载，把它修好。";
+            AgentLog.Error(text);
+            EventLogWriter.Write("PrivateChat 远程协助服务：" + text, EventLogWriter.Warning);
             return null;
         }
+        if (first is null) return null;
         Microsoft.Win32.SafeHandles.SafeFileHandle guard;
         try { guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false); }
         catch (IOException)

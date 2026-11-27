@@ -75,7 +75,13 @@ internal static class ServiceSwitch
             return File.Exists(path) ? System.Text.Json.JsonSerializer.Deserialize<TransferProof>(File.ReadAllText(path)) : null;
         }
 #endif
-        return InstallTransaction.Proof(id, currentOnly);
+        // 那一项被改成别的账户也能修改：里面的确认不可信，按没有确认算（服务照常跑，按用户运行的那一方照旧留着凭据）
+        try { return InstallTransaction.Proof(id, currentOnly); }
+        catch (ProductRegistryException ex)
+        {
+            AgentLog.Warn($"读不了交接的确认记录，按没有确认算：{ex.Message}");
+            return null;
+        }
     }
 
     internal static bool Stopped()

@@ -198,17 +198,54 @@ internal static class RecoveryRules
     internal static bool Permit(Guid requested, Guid? active, Guid granted, string pipe, string grantedPipe, int pid, int grantedPid, int? outcome) =>
         requested == active && requested == granted && pipe == grantedPipe && pid == grantedPid && outcome is null;
 
-    internal static bool RegistryAccess(string? owner, IEnumerable<FileAce> rules, bool readable) =>
-        SafeDirectoryRules.Trusted(owner) && rules.All(a => a.Sid is not null && (a.Deny || SafeDirectoryRules.Trusted(a.Sid)
-            || readable && (a.Mask & ~unchecked((int)0x80020019)) == 0));
 
     internal static bool MayImport(long deadline, long now) => now < deadline;
+
+    /// <summary>归属不明（记录不可信）：NULL SID，不会和任何登录的人对上，所以谁登录都先问。</summary>
+    internal const string UnknownOwner = "S-1-0-0";
 
     internal static bool RestoredTree(string? current, string? original, string? restored) =>
         current is not null && current == (restored ?? original);
 
     internal static bool CanBoot(bool blocked, bool restored, bool published, bool special, int? outcome) =>
         !blocked && (restored || published && (!special && outcome is null || outcome == InstallerExit.Ok));
+}
+
+internal enum KeyVerdict { Ok, Repair, Reject }
+
+/// <summary>
+/// HKLM\SOFTWARE\PrivateChat 下各项的权限怎么看（ProductRegistry 用）。在这个产品的威胁模型里，只有 SYSTEM、管理员、
+/// TrustedInstaller 能改的项不算威胁（普通用户既建不了它、也改不了它）。所以：
+/// - Reject：所有者不是这三个之一，或者别的账户有改动类的权限（写值、建子项、删除、改权限、改所有者……）。只读的不算。
+///   只对子项生效的 CREATOR OWNER（HKLM\SOFTWARE 默认就有的那条）不算：它只用在那三个账户自己建的子项上。认不出来的 ACE 一律算。
+/// - Repair：不是安装程序本来会设的那一份（受保护、只有 SYSTEM 和管理员全权；公开的项再加 Users 只读），比如继承来的默认权限、
+///   多出来的只读 ACE（应用容器、Users）、拒绝 ACE。打开它的是 SYSTEM 或提权后的管理员时就地改成本来的那一份。
+/// - Ok：就是本来的那一份。
+/// </summary>
+internal static class RegistryKeyRules
+{
+    internal const string Users = "S-1-5-32-545";
+    internal const string CreatorOwner = "S-1-3-0";
+    /// <summary>KEY_ALL_ACCESS、KEY_READ。</summary>
+    internal const int KeyAll = 0xF003F, KeyRead = 0x20019;
+    /// <summary>只读的那些位：KEY_READ（READ_CONTROL、查询值、列举子项、通知）、SYNCHRONIZE、GENERIC_READ、GENERIC_EXECUTE（注册表上等于读）。</summary>
+    private const int ReadOnly = unchecked((int)0xA0120019);
+
+    internal static KeyVerdict Judge(string? owner, IReadOnlyList<FileAce> aces, bool isProtected, bool usersRead)
+    {
+        if (!SafeDirectoryRules.Trusted(owner)) return KeyVerdict.Reject;
+        foreach (var ace in aces)
+        {
+            if (ace.Sid is null) return KeyVerdict.Reject;
+            if (ace.Deny || SafeDirectoryRules.Trusted(ace.Sid) || ace.Sid == CreatorOwner && ace.InheritOnly) continue;
+            if ((ace.Mask & ~ReadOnly) != 0) return KeyVerdict.Reject;
+        }
+        var intended = isProtected
+            && aces.All(a => !a.Deny && !a.InheritOnly && (SafeDirectoryRules.Trusted(a.Sid) && a.Mask == KeyAll || usersRead && a.Sid == Users && a.Mask == KeyRead))
+            && aces.Any(a => a.Sid == SafeDirectoryRules.System) && aces.Any(a => a.Sid == SafeDirectoryRules.Admins)
+            && aces.Any(a => a.Sid == Users) == usersRead;
+        return intended ? KeyVerdict.Ok : KeyVerdict.Repair;
+    }
 }
 
 internal static class InstallerExit

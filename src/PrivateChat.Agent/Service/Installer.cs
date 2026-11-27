@@ -51,6 +51,7 @@ internal static partial class Installer
         {
             if (!elevated) return InstallerExit.NotElevated;
             using var guard = SafeDirectory.TransactionLock(Guid.Empty);
+            ProductRegistry.ResetUnsafe(AgentLog.Info);
             if (InstallTransaction.Read() is { } abandoned && (abandoned.DeletionPending || abandoned is { Handover: true, Service.Registered: false }) &&
                 abandoned.Id == id && InstallTransaction.Outcome(id) != InstallerExit.Ok) RecoverPrevious(AgentLog.Info);
             return ServiceControl.Registered(Name) ? InstallerExit.HandoverFailed : InstallerExit.Ok;

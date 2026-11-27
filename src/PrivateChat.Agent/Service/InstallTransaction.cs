@@ -8,9 +8,8 @@ namespace PrivateChat.Agent.Service;
 // 私有记录保留核对过的旧数据。普通用户只读另一项里的事务号和结果，用于决定是否退出托盘。
 internal sealed class InstallTransaction
 {
-    private const string Private = @"SOFTWARE\PrivateChat\InstallRecovery";
-    private const string Public = @"SOFTWARE\PrivateChat\InstallState";
-    private const string Access = "O:BAG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
+    private const ProductKey Private = ProductKey.Recovery;
+    private const ProductKey Public = ProductKey.State;
     public Guid Id { get; init; }
     public byte[]? OriginalServiceAccess { get; init; }
     public string? OriginalImage { get; set; }
@@ -84,44 +83,10 @@ internal sealed class InstallTransaction
 
     internal sealed record Permit(Guid Transaction, HandoverEndpoint Endpoint, long InstallerCreated, bool Replace);
 
-    private static void CheckAccess(RegistryKey key, bool readable)
-    {
-        var security = key.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
-        var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-        if (descriptor.DiscretionaryAcl is null || !RecoveryRules.RegistryAccess(descriptor.Owner?.Value,
-            descriptor.DiscretionaryAcl.Cast<GenericAce>().Select(a => a is CommonAce ace &&
-                ace.AceType is AceType.AccessAllowed or AceType.AccessDenied
-                    ? new FileAce(ace.SecurityIdentifier.Value, ace.AceType == AceType.AccessDenied, ace.AccessMask)
-                    : default), readable)) throw new IOException("安装记录的权限不安全，请让管理员检查。");
-    }
+    // 两项都经 ProductRegistry 开：权限只是不对（比如继承来的默认权限）当场改好，别的账户能改就抛 ProductRegistryException
+    private static RegistryKey? OpenRead(ProductKey path) => ProductRegistry.OpenRead(path);
 
-    private static RegistryKey? OpenRead(string path)
-    {
-        using var parent = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\PrivateChat");
-        if (parent is null) return null;
-        CheckAccess(parent, readable: true);
-        var key = parent.OpenSubKey(Path.GetFileName(path));
-        try
-        {
-            if (key is not null) CheckAccess(key, path == Public);
-            return key;
-        }
-        catch { key?.Dispose(); throw; }
-    }
-
-    private static RegistryKey OpenWritable(string path, bool readable)
-    {
-        var security = new RegistrySecurity();
-        security.SetSecurityDescriptorSddlForm(Access + (readable ? "(A;CI;KR;;;BU)" : ""));
-        // 中间项必须允许用户读取设备标记和事务状态。
-        var parentSecurity = new RegistrySecurity();
-        parentSecurity.SetSecurityDescriptorSddlForm(Access + "(A;CI;KR;;;BU)");
-        using var parent = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\PrivateChat", RegistryKeyPermissionCheck.ReadWriteSubTree, parentSecurity);
-        CheckAccess(parent, readable: true);
-        var key = parent.CreateSubKey(Path.GetFileName(path), RegistryKeyPermissionCheck.ReadWriteSubTree, security);
-        try { CheckAccess(key, readable); return key; }
-        catch { key.Dispose(); throw; }
-    }
+    private static RegistryKey OpenWritable(ProductKey path) => ProductRegistry.OpenWritable(path);
 
     internal void Save() => Set(Private, "Recovery", JsonSerializer.Serialize(this));
     internal static InstallTransaction? Read()
@@ -173,7 +138,7 @@ internal sealed class InstallTransaction
 
     internal static void Finish(Guid id, int code, HandoverPayload? payload = null)
     {
-        using var key = OpenWritable(Public, true);
+        using var key = OpenWritable(Public);
         var name = id.ToString("N");
         if (payload?.RequesterSid is { } requester && key.GetValue(name + ".proof") is null)
             key.SetValue(name + ".proof", JsonSerializer.Serialize(new TransferProof(id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester)));
@@ -219,8 +184,8 @@ internal sealed class InstallTransaction
 
     internal static void RemoveState()
     {
-        Registry.LocalMachine.DeleteSubKeyTree(Public, false);
-        Registry.LocalMachine.DeleteSubKeyTree(Private, false);
+        ProductRegistry.Delete(Public);
+        ProductRegistry.Delete(Private);
         ServiceDeviceMarker.ClearRegistration();
     }
 
@@ -270,7 +235,7 @@ internal sealed class InstallTransaction
 
     internal static Permit Consume(Guid id, HandoverEndpoint endpoint) => Locked(id, () =>
     {
-        using var key = Registry.LocalMachine.OpenSubKey(Private, writable: true);
+        using var key = ProductRegistry.OpenExisting(Private);
         if (Expired(id) || key?.GetValue("Permit") is not string json || JsonSerializer.Deserialize<Permit>(json) is not { } permit
             || !RecoveryRules.Permit(id, Current(), permit.Transaction, endpoint.Name, permit.Endpoint.Name, endpoint.Pid, permit.Endpoint.Pid, Outcome(id)))
             throw new HandoverException();
@@ -317,9 +282,25 @@ internal sealed class InstallTransaction
 
     internal static void WriteOwner(string? sid) => Set(Private, "OwnerSid", sid);
 
-    private static void Set(string path, string name, object? value, RegistryValueKind kind = RegistryValueKind.Unknown)
+    private static int _ownerUnsafeLogged;
+
+    /// <summary>
+    /// 服务里用的归属账户（别的账户登录时要不要先问）：恢复记录那一项被改成别的账户也能修改时，里面写的归属不可信，
+    /// 按"归属不明"算（RecoveryRules.UnknownOwner），这样谁登录在电脑前都先问；记一次日志，不让远程请求出错。
+    /// </summary>
+    internal static string? OwnerForService()
     {
-        using var key = OpenWritable(path, path == Public);
+        try { return ReadOwner(); }
+        catch (ProductRegistryException ex)
+        {
+            if (Interlocked.Exchange(ref _ownerUnsafeLogged, 1) == 0) AgentLog.Warn($"读不了归属账户，按归属不明处理（谁登录都先问）：{ex.Message}");
+            return RecoveryRules.UnknownOwner;
+        }
+    }
+
+    private static void Set(ProductKey path, string name, object? value, RegistryValueKind kind = RegistryValueKind.Unknown)
+    {
+        using var key = OpenWritable(path);
         if (value is null) key.DeleteValue(name, false);
         else key.SetValue(name, value, kind);
         key.Flush();
