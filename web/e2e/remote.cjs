@@ -1203,8 +1203,17 @@ async function moveOnCanvas(page, fx, fy) {
   if (SERVICE_DEV) {
     const desktopFile = path.join(dir, 'desktop.json')
     let physicalCount = 0
-    const setDesktop = (state = {}) => fs.writeFileSync(desktopFile,
-      JSON.stringify({ name: 'Default', locked: false, console: true, active: true, loggedOn: true, consent: false, physical: physicalCount, ...state }))
+    // 工作进程、开发模式的服务都在不停地读这个文件：正好读着时 Windows 不让写（EBUSY / EPERM），等一下再写
+    const setDesktop = (state = {}) => {
+      const text = JSON.stringify({ name: 'Default', locked: false, console: true, active: true, loggedOn: true, consent: false, physical: physicalCount, ...state })
+      for (let attempt = 0; ; attempt++) {
+        try { return fs.writeFileSync(desktopFile, text) }
+        catch (e) {
+          if (!['EBUSY', 'EPERM'].includes(e.code) || attempt >= 100) throw e
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+        }
+      }
+    }
     setDesktop()
     // 记下这个页面的控制连接：页面暂停时自己不发键鼠，要绕过它直接发，看被控端自己挡不挡
     await admin.addInitScript(() => {
