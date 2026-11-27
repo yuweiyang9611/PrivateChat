@@ -412,7 +412,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
                 _forward = new System.Windows.Forms.Timer { Interval = Platform.ForegroundGrantRules.RetryMilliseconds };
                 _forward.Tick += (_, _) =>
                 {
-                    if (!Visible || Platform.ForegroundGrant.IsForeground(Handle) || ++_forwardTries > Platform.ForegroundGrantRules.MaxRetries)
+                    if (!Platform.ForegroundGrantRules.KeepTrying(Visible, Platform.ForegroundGrant.IsForeground(Handle), ++_forwardTries))
                     {
                         _forward.Stop();
                         return;

@@ -218,6 +218,17 @@ internal static class RecoveryRules
     internal static bool RecoverAfterHandover(int? exit, bool installerGone) => exit is > 0 && installerGone;
 
     /// <summary>
+    /// 上面那次自己退回以后，程序文件还是不是新装的那份：这次安装换了程序（newImage：新程序的编号），退回以后 Program Files 里的还是它。
+    /// 退回的就是正在跑的这个新程序，它换不掉自己（<c>RestoreMachine</c> 开机时的 runningNewImage），只放回了设置。
+    /// </summary>
+    internal static bool ProgramStaysNew(string? newImage, string? current) => newImage is not null && current == newImage;
+
+    /// <summary>自己退回做完、接着运行时，日志和事件日志里记的那句（复查：程序没换回去时不能说成全都退回了）。</summary>
+    internal static string SelfRollbackText(bool programStaysNew) => programStaysNew
+        ? "安装程序中途退出了：服务已经把设置退回到安装之前；程序本身已经是新版本，没有换回去。服务接着运行。"
+        : "安装程序中途退出了：服务已经退回到安装之前的设置，接着运行。";
+
+    /// <summary>
     /// 双击程序问"上次安装没有完成，要恢复吗"、点了"是"以后（<c>--recover-install</c>，提权的那个人在电脑前）这次退不退回记录里那笔安装：
     /// 原来的规矩（首次运行装成服务没做完：退回到没有服务；卸载已经提交了删除：做完卸载），
     /// 加上装在已有的服务上、没做完的安装（升级、重装被打断）：退回到装之前的样子，原来的服务接着跑（2026-11-27 虚拟机第六轮：以前这种一律不动，什么都没发生）。
@@ -227,11 +238,21 @@ internal static class RecoveryRules
         sameAttempt && outcome != InstallerExit.Ok && (deletionPending || handover && !hadService || hadService && !uninstall);
 
     /// <summary>
-    /// 上面那次恢复做完以后跟电脑前的人说哪句（<see cref="RecoverText"/>）。没有服务了 = 退回成按用户运行，那边的托盘接着起来，不用另外说。
+    /// 上面那次恢复做完以后要不要启动服务。退回了的：只在装之前服务是在跑的时候（记录里的 WasRunning）；没退回、也没有没做完的：照旧启动。
+    /// 被设成禁用的一律不启动（复查：以前不管管理员是不是故意停的、禁用的都去启动）。
     /// </summary>
-    internal static RecoverNotice AfterRecoverRequest(bool rolledBack, bool stillPending, bool registered, bool running) =>
+    internal static bool StartAfterRecover(bool rolledBack, bool wasRunning, bool stillPending, bool registered, bool disabled) =>
+        registered && !stillPending && !disabled && (!rolledBack || wasRunning);
+
+    /// <summary>
+    /// 上面那次恢复做完以后跟电脑前的人说哪句（<see cref="RecoverText"/>）。没有服务了 = 退回成按用户运行，那边的托盘接着起来，不用另外说。
+    /// 服务没在跑：被禁用的、装之前就停着又退回成停着的，照实说；本该跑起来的才说"没有运行起来"。
+    /// </summary>
+    internal static RecoverNotice AfterRecoverRequest(bool rolledBack, bool stillPending, bool registered, bool running,
+        bool wasRunning = true, bool disabled = false) =>
         stillPending ? RecoverNotice.StillPending : !registered ? RecoverNotice.None
-        : !running ? RecoverNotice.NotRunning : rolledBack ? RecoverNotice.RolledBack : RecoverNotice.Running;
+        : running ? rolledBack ? RecoverNotice.RolledBack : RecoverNotice.Running
+        : disabled ? RecoverNotice.Disabled : rolledBack && !wasRunning ? RecoverNotice.RolledBackStopped : RecoverNotice.NotRunning;
 
     internal static string RecoverText(RecoverNotice notice) => notice switch
     {
@@ -239,6 +260,9 @@ internal static class RecoveryRules
         RecoverNotice.Running => "上次的安装已经处理好了，远程协助正在运行。屏幕右下角的托盘图标过一会儿就会出来。",
         RecoverNotice.NotRunning => "上次没装完的已经处理过了，但远程协助服务没有运行起来。请重启一次电脑；还不行的话，重新运行一次安装程序。",
         RecoverNotice.StillPending => "上次的安装还没有恢复完。请重启一次电脑；还不行的话，重新运行一次安装程序。",
+        RecoverNotice.RolledBackStopped => "上次没装完的已经撤回，恢复成了安装之前的样子。远程协助服务在安装之前就是停着的，现在也停着，这里没有启动它。",
+        RecoverNotice.Disabled => "上次没装完的已经处理过了。远程协助服务被设成了禁用，这里没有启动它；要用的话，请管理员把它改回自动启动，或者重新运行一次安装程序。",
+        RecoverNotice.Busy => "现在有安装、卸载或恢复正在进行。请过一会儿再双击一次这个程序；如果开着安装或卸载的窗口，请先在那个窗口里做完或者把它关掉。",
         _ => "",
     };
 
@@ -253,7 +277,44 @@ internal static class RecoveryRules
         && Guid.TryParseExact(name.Substring(rootName.Length + 1, 32), "N", out _);
 }
 
-internal enum RecoverNotice { None, RolledBack, Running, NotRunning, StillPending }
+/// <summary>删挪开的旧数据目录时认哪些（<c>InstallData.Clear</c>、<c>InstallData.ClearQuarantine</c>）。</summary>
+internal static class QuarantineRules
+{
+    /// <summary>
+    /// 安装程序判定"这个挪开的目录可以删"（里面的记录已经核对过、写进了现在用的目录）、当场却没删掉时，在目录里放的记号，内容是目录自己的编号。
+    /// 目录只有 SYSTEM 和管理员能写，记号也就只能是它们放的。
+    /// </summary>
+    internal const string Marker = "disposable.id";
+
+    /// <summary>Scope：在 Agent 下的哪一层（和 <see cref="InstallFiles.Known"/> 一样，Agent 里面是 ""）；null = 目录最上面一层。</summary>
+    internal sealed record Entry(string? Scope, string Name, bool Directory, bool Removable);
+
+    /// <summary>
+    /// 整棵树每一项都认得（最上面只有 Agent 和记号，Agent 里面是 <see cref="InstallFiles.Known"/> 认得的），所有者、权限、链接也都对（Removable），才删。
+    /// 有一项不认得就一个都不删（复查：以前先删认得的，删到目录时才因为不空失败）。
+    /// </summary>
+    internal static bool OnlyKnown(IEnumerable<Entry> entries) => entries.All(e => e.Removable && (e.Scope is null
+        ? e.Directory ? e.Name == "Agent" : string.Equals(e.Name, Marker, StringComparison.OrdinalIgnoreCase)
+        : InstallFiles.Known(e.Scope, e.Name, out var directory) && directory == e.Directory));
+
+    /// <summary>
+    /// 以后清理时删不删这个旧数据目录：名字对得上、不是这次刚说过"保留在……"的、里面有记号而且记号写的就是这个目录的编号。
+    /// 没有记号的不删：那是说过"已保留在……"的（原来的记录不完整、核对不了，里面可能是旧设置唯一的一份）、或者以前的版本留下的。
+    /// </summary>
+    internal static bool Sweep(bool nameMatches, bool keptThisTime, string? marker, string? identity) =>
+        nameMatches && !keptThisTime && identity is not null && marker is not null && marker == identity;
+
+    /// <summary>这次挪开的目录没删掉时说哪句。marked：已经放了记号，下次会再删。rollback：退回做完时说的。</summary>
+    internal static string KeptText(string path, bool marked, bool rollback) => (marked, rollback) switch
+    {
+        (true, false) => $"有些旧文件暂时删不掉，留在 {path}，下次安装时会再试着删掉。",
+        (true, true) => $"上次的旧文件暂时删不掉，留在 {path}，下次安装时会再试着删掉。",
+        (false, false) => $"有些旧文件无法清理，已保留在 {path}。",
+        (false, true) => $"上次的旧文件保留在 {path}。",
+    };
+}
+
+internal enum RecoverNotice { None, RolledBack, Running, NotRunning, StillPending, RolledBackStopped, Disabled, Busy }
 
 internal enum KeyVerdict { Ok, Repair, Reject }
 

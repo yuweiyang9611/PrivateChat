@@ -30,6 +30,61 @@ internal static class ProcessList
         finally { CloseHandle(snapshot); }
     }
 
+    /// <summary>进程号、父进程号、会话、启动时间（FILETIME）和程序名。</summary>
+    internal sealed record Info(int Pid, int Parent, int Session, long Created, string Name);
+
+    /// <summary>
+    /// 这台电脑上所有进程的进程号、父进程号、会话和启动时间（NtQuerySystemInformation 的 SystemProcessInformation）。
+    /// 不用打开进程，所以普通用户也看得到 SYSTEM 服务进程的启动时间（OpenProcess 打不开它）。
+    /// </summary>
+    internal static List<Info> Snapshot()
+    {
+        const int SystemProcessInformation = 5;
+        const int InfoLengthMismatch = unchecked((int)0xC0000004);
+        var size = 1 << 20;
+        while (true)
+        {
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                var status = NtQuerySystemInformation(SystemProcessInformation, buffer, size, out var needed);
+                if (status == InfoLengthMismatch)
+                {
+                    size = Math.Max(size * 2, needed + (1 << 16));
+                    if (size > 64 << 20) throw new InvalidDataException("进程列表太大");
+                    continue;
+                }
+                if (status < 0) throw new Win32Exception(RtlNtStatusToDosError(status));
+                return ParseSnapshot(buffer);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+
+    // SYSTEM_PROCESS_INFORMATION：CreateTime 在 32；ImageName（UNICODE_STRING）在 56；之后 BasePriority、UniqueProcessId、
+    // InheritedFromUniqueProcessId、HandleCount、SessionId，按指针宽度对齐。
+    private static List<Info> ParseSnapshot(IntPtr buffer)
+    {
+        var pointer = IntPtr.Size;
+        const int created = 32, image = 56;
+        var priority = image + 2 * pointer;
+        var pid = (priority + 4 + pointer - 1) / pointer * pointer;
+        var parent = pid + pointer;
+        var session = parent + pointer + 4;
+        var list = new List<Info>();
+        for (var entry = buffer; ; )
+        {
+            var length = (ushort)Marshal.ReadInt16(entry, image);
+            var text = Marshal.ReadIntPtr(entry, image + pointer);
+            var name = text == IntPtr.Zero ? "" : Marshal.PtrToStringUni(text, length / 2);
+            list.Add(new((int)Marshal.ReadIntPtr(entry, pid), (int)Marshal.ReadIntPtr(entry, parent), Marshal.ReadInt32(entry, session),
+                Marshal.ReadInt64(entry, created), name));
+            var next = Marshal.ReadInt32(entry);
+            if (next == 0) return list;
+            entry += next;
+        }
+    }
+
     /// <summary>一个进程的详情。进程已经退出：null。打不开（权限不够）：抛 Win32Exception。</summary>
     internal static (string? Image, string? CommandLine, string? OwnerSid)? Inspect(int pid)
     {
@@ -140,6 +195,8 @@ internal static class ProcessList
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder name, ref int size);
+    [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(int infoClass, IntPtr info, int length, out int returned);
+    [DllImport("ntdll.dll")] private static extern int RtlNtStatusToDosError(int status);
     [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(SafeProcessHandle process, int infoClass, IntPtr info, int length, ref int returned);
     [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out nint token);
     [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(nint process, uint access, out nint token);

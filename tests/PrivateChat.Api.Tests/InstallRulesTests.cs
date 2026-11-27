@@ -36,6 +36,111 @@ public sealed class InstallRulesTests
         Assert.Equal(notice == RecoverNotice.None, RecoveryRules.RecoverText(notice).Length == 0);
     }
 
+    // 复查：--recover-install 以前不管怎样都去启动服务
+    [Theory]
+    [InlineData(true, true, false, true, false, true)]    // 退回了、装之前在跑：启动
+    [InlineData(true, false, false, true, false, false)]  // 退回了、装之前就停着：不启动
+    [InlineData(false, false, false, true, false, true)]  // 没退回、没有没做完的：照旧启动
+    [InlineData(false, true, false, true, true, false)]   // 禁用的：一律不启动
+    [InlineData(true, true, false, true, true, false)]
+    [InlineData(true, true, true, true, false, false)]    // 还没恢复完：不启动
+    [InlineData(true, true, false, false, false, false)]  // 没有服务了
+    public void Recovering_on_request_starts_the_service_only_when_it_should_run(bool rolledBack, bool wasRunning, bool pending,
+        bool registered, bool disabled, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.StartAfterRecover(rolledBack, wasRunning, pending, registered, disabled));
+
+    [Theory]
+    [InlineData(true, false, true, false, false, false, "RolledBackStopped")] // 装之前就停着：照实说，不说"没有运行起来"
+    [InlineData(true, false, true, false, true, true, "Disabled")]
+    [InlineData(false, false, true, false, true, true, "Disabled")]
+    [InlineData(true, false, true, false, true, false, "NotRunning")]       // 本该跑起来的
+    [InlineData(false, false, true, false, false, false, "NotRunning")]
+    [InlineData(true, false, true, true, false, false, "RolledBack")]       // 在跑就说在跑
+    [InlineData(true, true, true, false, false, true, "StillPending")]
+    public void Recovering_on_request_says_the_service_is_stopped_or_disabled_on_purpose(bool rolledBack, bool pending, bool registered,
+        bool running, bool wasRunning, bool disabled, string expected)
+    {
+        var notice = RecoveryRules.AfterRecoverRequest(rolledBack, pending, registered, running, wasRunning, disabled);
+        Assert.Equal(expected, notice.ToString());
+        Assert.NotEmpty(RecoveryRules.RecoverText(notice));
+        Assert.DoesNotContain("没有运行起来", RecoveryRules.RecoverText(RecoverNotice.Disabled));
+        Assert.DoesNotContain("没有运行起来", RecoveryRules.RecoverText(RecoverNotice.RolledBackStopped));
+    }
+
+    /// <summary>拿不到安装锁时分不清是服务自己在退回还是另一个安装窗口开着：不能只说"还有一个窗口开着"。</summary>
+    [Fact]
+    public void Recovering_on_request_while_something_else_holds_the_lock_says_so_neutrally()
+    {
+        var text = RecoveryRules.RecoverText(RecoverNotice.Busy);
+        Assert.Contains("恢复", text);
+        Assert.Contains("过一会儿", text);
+        Assert.DoesNotContain("还有一个安装或卸载的窗口开着", text);
+    }
+
+    // 复查：服务自己退回时，正在跑的就是新程序，换不掉自己，只放回了设置
+    [Theory]
+    [InlineData("new", "new", true)]
+    [InlineData("new", "old", false)]  // 旧程序真放回去了
+    [InlineData(null, "same", false)]  // 这次没换程序
+    [InlineData("new", null, false)]   // 查不到现在的程序
+    public void Self_rollback_text_says_whether_the_program_was_put_back(string? newImage, string? current, bool staysNew)
+    {
+        Assert.Equal(staysNew, RecoveryRules.ProgramStaysNew(newImage, current));
+        var text = RecoveryRules.SelfRollbackText(staysNew);
+        Assert.Equal(staysNew, text.Contains("程序本身已经是新版本"));
+        Assert.Contains("设置", text);
+    }
+
+    // 复查：以前从目录自己身上取编号再核对，永远对得上，说过"已保留在……"的目录也删了
+    [Theory]
+    [InlineData(true, false, "A-1", "A-1", true)]   // 当时判定可以删、放了记号
+    [InlineData(true, false, null, "A-1", false)]   // 说过"已保留在……"的（没有记号）、以前的版本留下的
+    [InlineData(true, false, "B-2", "A-1", false)]  // 记号写的是别的目录
+    [InlineData(true, true, "A-1", "A-1", false)]   // 这次刚说过"留在……"的
+    [InlineData(false, false, "A-1", "A-1", false)] // 名字不对
+    [InlineData(true, false, "A-1", null, false)]
+    public void Only_folders_marked_disposable_when_decided_are_swept(bool name, bool kept, string? marker, string? identity, bool expected) =>
+        Assert.Equal(expected, QuarantineRules.Sweep(name, kept, marker, identity));
+
+    private static QuarantineRules.Entry E(string? scope, string name, bool directory = false, bool removable = true) => new(scope, name, directory, removable);
+
+    [Fact]
+    public void A_data_folder_is_cleared_only_when_every_entry_is_known()
+    {
+        QuarantineRules.Entry[] known =
+        [
+            E("", "config.json"), E("", "install.json"), E("logs", "service.log"), E("", "logs", true),
+            E("runtime/PrivateChat.Agent", "abcdefABCDEF", true), E("runtime/PrivateChat.Agent/abcdefABCDEF", "x.dll"),
+            E(null, "Agent", true), E(null, QuarantineRules.Marker),
+        ];
+        Assert.True(QuarantineRules.OnlyKnown(known));
+        Assert.True(QuarantineRules.OnlyKnown([]));
+        // 有一项不认得：一个都不删（以前先删认得的，删到目录才失败）
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E("", "notes.txt")]));
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E(null, "backup.zip")]));
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E(null, "Other", true)]));
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E("", QuarantineRules.Marker)])); // 记号只认最上面那层
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E(null, QuarantineRules.Marker, directory: true)]));
+        // 名字认得、但类型、所有者、权限或链接不对
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E("", "logs")]));
+        Assert.False(QuarantineRules.OnlyKnown([.. known, E("", "config.json", directory: true)]));
+        Assert.False(QuarantineRules.OnlyKnown([E("", "config.json", removable: false)]));
+        Assert.False(QuarantineRules.OnlyKnown([E(null, "Agent", true, removable: false)]));
+    }
+
+    [Theory]
+    [InlineData(true, false, "下次安装时会再试着删掉")]
+    [InlineData(true, true, "下次安装时会再试着删掉")]
+    [InlineData(false, false, "已保留在")]
+    [InlineData(false, true, "保留在")]
+    public void A_folder_left_behind_says_whether_it_will_be_deleted_later(bool marked, bool rollback, string expected)
+    {
+        var text = QuarantineRules.KeptText(@"C:\ProgramData\PrivateChat.x.untrusted", marked, rollback);
+        Assert.Contains(expected, text);
+        Assert.Contains(@"C:\ProgramData\PrivateChat.x.untrusted", text);
+        if (!marked) Assert.DoesNotContain("删掉", text);
+    }
+
     [Theory]
     [InlineData(5, true, true)]
     [InlineData(5, false, false)]  // 安装程序还在：由它退回

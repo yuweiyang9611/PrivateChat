@@ -267,10 +267,13 @@ internal static class HandoverImport
     {
         if (!RecoveryRules.RecoverAfterHandover(code, InstallerGone(id))) return code;
         AgentLog.Warn("发起这次安装的程序已经退出了，服务自己退回这次没做完的安装");
+        string? newImage = null;
+        try { if (InstallTransaction.Read() is { ChangingImage: true } journal) newImage = journal.NewImage; }
+        catch (Exception) { } // 读不了的话 RecoverForBoot 自己会说
         var exit = Installer.RecoverForBoot();
         if (exit is null)
         {
-            const string text = "安装程序中途退出了：服务已经退回到安装之前的设置，接着运行。";
+            var text = RecoveryRules.SelfRollbackText(RecoveryRules.ProgramStaysNew(newImage, SafeDirectory.Identity(ServicePaths.ProgramExe)));
             AgentLog.Info(text);
             try { EventLogWriter.Write("PrivateChat 远程协助服务：" + text, EventLogWriter.Warning); }
             catch (Exception) { }

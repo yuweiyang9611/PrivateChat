@@ -104,10 +104,11 @@ internal static partial class Installer
             AgentLog.Info(line);
             notes.Add(line);
         }
-        var rolledBack = false;
+        bool rolledBack = false, wasRunning = true;
         try
         {
-            // 服务启动时也会短暂拿着这把锁（处理安装记录）：等几秒；一直拿不到才是另一个安装窗口开着
+            // 服务启动时也会拿着这把锁（处理安装记录，交接没成时还会自己退回那笔安装）：等几秒。
+            // 一直拿不到时分不清是服务在退回、还是另一个安装窗口开着，只照实说"有别的在进行"
             Microsoft.Win32.SafeHandles.SafeFileHandle? guard = null;
             for (var clock = System.Diagnostics.Stopwatch.StartNew(); guard is null; Thread.Sleep(250))
             {
@@ -115,7 +116,7 @@ internal static partial class Installer
                 catch (IOException) when (clock.Elapsed < TimeSpan.FromSeconds(10)) { }
                 catch (IOException)
                 {
-                    ShowOnTop("还有一个安装或卸载的窗口开着：请在那个窗口里做完，或者把它关掉，再双击一次这个程序。");
+                    ShowOnTop(RecoveryRules.RecoverText(RecoverNotice.Busy));
                     return InstallerExit.Failed;
                 }
             }
@@ -127,6 +128,7 @@ internal static partial class Installer
                 if (InstallTransaction.Read() is { } abandoned && RecoveryRules.RecoverOnRequest(abandoned.Id == id, InstallTransaction.Outcome(id),
                     abandoned.DeletionPending, abandoned.Handover, abandoned.Service.Registered, abandoned.Uninstall))
                 {
+                    wasRunning = abandoned.Service.WasRunning;
                     RecoverPrevious(Note);
                     rolledBack = true;
                 }
@@ -140,18 +142,28 @@ internal static partial class Installer
 
         var pending = ServiceSwitch.Pending();
         var registered = ServiceControl.Registered(Name);
-        var running = registered && WaitUntilRunning(start: !pending);
-        var notice = RecoveryRules.AfterRecoverRequest(rolledBack, pending, registered, running);
+        var disabled = registered && ServiceDisabled();
+        var start = RecoveryRules.StartAfterRecover(rolledBack, wasRunning, pending, registered, disabled);
+        var running = registered && WaitUntilRunning(start);
+        var notice = RecoveryRules.AfterRecoverRequest(rolledBack, pending, registered, running, wasRunning, disabled);
         AgentLog.Info($"恢复上次的安装结束：{notice}");
         if (notice == RecoverNotice.None) return InstallerExit.Ok; // 退回成按用户运行：发起的那一方接着起托盘
         var text = RecoveryRules.RecoverText(notice);
         if (notice is RecoverNotice.NotRunning or RecoverNotice.StillPending)
             text = string.Join(Environment.NewLine, notes.Prepend(text).Append(InstallerFailure.WhereToLook));
         ShowOnTop(text);
-        return running ? InstallerExit.Ok : pending ? InstallerExit.RollbackIncomplete : InstallerExit.ServiceStartFailed;
+        return running || notice is RecoverNotice.Disabled or RecoverNotice.RolledBackStopped ? InstallerExit.Ok
+            : pending ? InstallerExit.RollbackIncomplete : InstallerExit.ServiceStartFailed;
     }
 
-    /// <summary>等服务跑起来（最多 30 秒）。start：停着的话先启动它（没有没做完的安装时；电脑前的人就是要它恢复运行）。</summary>
+    /// <summary>服务的启动类型是"禁用"（注册表 Start = 4）。</summary>
+    private static bool ServiceDisabled()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{Name}");
+        return key?.GetValue("Start") is 4;
+    }
+
+    /// <summary>等服务跑起来（最多 30 秒）。start：停着的话先启动它（见 <see cref="RecoveryRules.StartAfterRecover"/>）。</summary>
     private static bool WaitUntilRunning(bool start)
     {
         if (start && ServiceControl.State(Name) == ServiceControl.Stopped)
@@ -279,20 +291,7 @@ internal static partial class Installer
                 throw new DirectoryUntrustedException();
             ServiceControl.SetEnvironment(Name, new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = ServicePaths.RuntimeDir });
         }
-        string? kept = null;
-        if (journal.Aside is { } aside && (journal.Parked || Path.Exists(aside)))
-        {
-            try
-            {
-                if (journal.Previous?.Complete != true || journal.OriginalIdentity is null) throw new DirectoryUntrustedException();
-                InstallData.Clear(aside, journal.OriginalIdentity);
-            }
-            catch (Exception)
-            {
-                kept = aside;
-                progress($"有些旧文件无法清理，已保留在 {aside}。");
-            }
-        }
+        var kept = journal.Aside is { } aside && (journal.Parked || Path.Exists(aside)) ? DisposeAside(journal, aside, progress, rollback: false) : null;
         foreach (var file in new[] { journal.Backup, journal.UnsafeBackup })
         {
             try { if (File.Exists(file)) DeleteOrDefer(file); }
@@ -308,22 +307,31 @@ internal static partial class Installer
     /// </summary>
     private static void CompleteRollback(InstallTransaction journal, Action<string> progress)
     {
-        string? kept = null;
-        if (journal.Aside is { } aside && Path.Exists(aside))
-        {
-            try
-            {
-                if (journal.Previous?.Complete != true || journal.OriginalIdentity is null) throw new DirectoryUntrustedException();
-                InstallData.Clear(aside, journal.OriginalIdentity);
-            }
-            catch (Exception)
-            {
-                kept = aside;
-                progress($"上次的旧文件保留在 {aside}。");
-            }
-        }
+        var kept = journal.Aside is { } aside && Path.Exists(aside) ? DisposeAside(journal, aside, progress, rollback: true) : null;
         InstallTransaction.CompleteRollback(journal.Id);
         InstallData.ClearQuarantine(kept);
+    }
+
+    /// <summary>
+    /// 删这一笔挪开的原数据目录。原来的记录不完整、核对不了的不删，说"保留在……"（里面可能是旧设置唯一的一份，以后也不自动删）。
+    /// 记录完整、只是这次删不掉（有文件开着）的：放个记号（<see cref="InstallData.MarkDisposable"/>），说下次再删。
+    /// 里面有不认得的文件（<see cref="InstallData.Clear"/> 一个都不删）也当保留。返回没删掉的那个。
+    /// </summary>
+    private static string? DisposeAside(InstallTransaction journal, string aside, Action<string> progress, bool rollback)
+    {
+        try
+        {
+            if (journal.Previous?.Complete != true || journal.OriginalIdentity is null) throw new DirectoryUntrustedException();
+            InstallData.Clear(aside, journal.OriginalIdentity);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            var marked = ex is not DirectoryUntrustedException && journal.Previous?.Complete == true && journal.OriginalIdentity is { } original
+                && InstallData.MarkDisposable(aside, original);
+            progress(QuarantineRules.KeptText(aside, marked, rollback));
+            return aside;
+        }
     }
 
     private static void Rollback(InstallTransaction journal, Action<string> progress)

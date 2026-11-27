@@ -195,27 +195,96 @@ internal sealed class InstallData
         }
     }
 
+    /// <summary>
+    /// 删一个旧数据目录（挪开的原目录、没用上的临时目录）。先把整棵树看一遍、每一项的句柄都拿在手里（不穿过联接，核对所有者、权限和链接数），
+    /// 全都认得（<see cref="QuarantineRules.OnlyKnown"/>）才动手，子项先删、目录后删；有一项不认得就一个都不删，抛 DirectoryUntrustedException。
+    /// </summary>
     internal static void Clear(string path, string identity)
     {
         using var root = SafeDirectory.OpenRoot(path, deleting: true);
         if (SafeDirectory.Identity(root) != identity || SafeDirectory.Verdict(root) != DirectoryVerdict.Ok)
             throw new DirectoryUntrustedException();
-        using (var agent = SafeDirectory.OpenChild(root, "Agent", deleting: true))
+        var found = new List<(QuarantineRules.Entry Entry, SafeFileHandle Handle)>();
+        try
         {
-            if (agent is not null)
+            Collect(root, null, 0, found);
+            if (!QuarantineRules.OnlyKnown(found.Select(f => f.Entry))) throw new DirectoryUntrustedException();
+            foreach (var (_, handle) in found)
             {
-                if (SafeDirectory.Verdict(agent) != DirectoryVerdict.Ok) throw new DirectoryUntrustedException();
-                ClearAgent(agent);
+                SafeDirectory.Remove(handle);
+                handle.Dispose(); // 关掉才真删：删父目录之前里面要已经空了
             }
         }
+        finally { foreach (var (_, handle) in found) handle.Dispose(); }
         SafeDirectory.Remove(root);
     }
 
+    /// <summary>逐层用已经打开的句柄往下看，子项排在父目录前面。遇到不认得的记下来就停（反正一个都不删了）。</summary>
+    private static bool Collect(SafeFileHandle directory, string? scope, int depth, List<(QuarantineRules.Entry, SafeFileHandle)> found)
+    {
+        if (depth > 8) throw new DirectoryUntrustedException();
+        foreach (var name in SafeDirectory.Names(directory).ToArray())
+        {
+            var handle = SafeDirectory.OpenChild(directory, name, deleting: true);
+            if (handle is null) continue;
+            try
+            {
+                var folder = File.GetAttributes(handle).HasFlag(FileAttributes.Directory);
+                // 最上面的 Agent 还要和数据目录一样是受保护的那两条权限（和以前一样）
+                var removable = SafeDirectory.CanRemove(handle) && (scope is not null || !folder || SafeDirectory.Verdict(handle) == DirectoryVerdict.Ok);
+                var entry = new QuarantineRules.Entry(scope, name, folder, removable);
+                var known = QuarantineRules.OnlyKnown([entry]);
+                if (known && folder && !Collect(handle, scope is null ? "" : scope.Length == 0 ? name : $"{scope}/{name}", depth + 1, found)) known = false;
+                found.Add((entry, handle));
+                if (!known) return false;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+        return true;
+    }
+
     /// <summary>
-    /// 删掉以前的安装、退回挪开后留下的旧数据目录（<c>C:\ProgramData\PrivateChat.&lt;编号&gt;.untrusted</c>；2026-11-27 虚拟机第六轮：每次被打断的安装留一个，越积越多）。
-    /// 安装做完、退回做完、拿着安装锁的时候调。只删、不读也不合并：名字对得上（<see cref="RecoveryRules.QuarantineName"/>），
-    /// 所有者和权限和数据目录一样（<see cref="Clear"/> 看 Verdict：普通用户建的、改过权限的、联接都不碰），也只删认得的文件；删不掉的留着、记一行。
-    /// keep：这一次刚说过"保留在……"的那个，这次先不删。
+    /// 这个挪开的目录确定可以删（原来的记录完整、核对过、已经写进了现在用的目录），只是这次没删掉（多半是有文件正开着）：
+    /// 在里面放个记号（<see cref="QuarantineRules.Marker"/>，写上目录自己的编号），以后 <see cref="ClearQuarantine"/> 只删有这个记号的。放好了返回 true。
+    /// </summary>
+    internal static bool MarkDisposable(string path, string identity)
+    {
+        try
+        {
+            using var root = SafeDirectory.OpenRoot(path);
+            if (SafeDirectory.Identity(root) != identity || SafeDirectory.Verdict(root) != DirectoryVerdict.Ok) return false;
+            if (ReadMarker(root) is { } existing) return existing == identity; // 上次收尾已经放过
+            using var file = SafeDirectory.CreateFile(Path.Combine(path, QuarantineRules.Marker));
+            file.Write(System.Text.Encoding.UTF8.GetBytes(identity));
+            file.Flush(true);
+            return true;
+        }
+        catch (Exception ex) when (InstallCarry.ReadError(ex))
+        {
+            AgentLog.Info($"没能在 {path} 里放可以删的记号（{ex.GetType().Name}）");
+            return false;
+        }
+    }
+
+    private static string? ReadMarker(SafeFileHandle root)
+    {
+        using var marker = SafeDirectory.OpenChild(root, QuarantineRules.Marker);
+        if (marker is null || File.GetAttributes(marker).HasFlag(FileAttributes.Directory) || !SafeDirectory.CanRemove(marker)) return null;
+        using var stream = new FileStream(marker, FileAccess.Read);
+        if (stream.Length > 256) return null;
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    /// <summary>
+    /// 删掉以前的安装、退回挪开后没删掉的旧数据目录（<c>C:\ProgramData\PrivateChat.&lt;编号&gt;.untrusted</c>；2026-11-27 虚拟机第六轮：每次被打断的安装留一个，越积越多）。
+    /// 安装做完、退回做完、拿着安装锁的时候调。只删、不读也不合并，而且只删当时判定过可以删、放了记号的（<see cref="QuarantineRules.Sweep"/>）：
+    /// 说过"已保留在……"的不删（复查：里面可能是旧设置唯一的一份）。所有者和权限要和数据目录一样，也要全都认得（<see cref="Clear"/>）；删不掉的留着、记一行。
+    /// keep：这一次刚说过"留在……"的那个，这次先不删。
     /// </summary>
     internal static void ClearQuarantine(string? keep)
     {
@@ -225,10 +294,17 @@ internal sealed class InstallData
             var name = Path.GetFileName(root);
             foreach (var path in Directory.EnumerateDirectories(Path.GetDirectoryName(root)!, name + ".*.untrusted").ToArray())
             {
-                if (!RecoveryRules.QuarantineName(Path.GetFileName(path), name) || string.Equals(path, keep, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!RecoveryRules.QuarantineName(Path.GetFileName(path), name)) continue;
                 try
                 {
-                    if (SafeDirectory.Identity(path) is not { } identity) continue;
+                    string identity;
+                    string? marker;
+                    using (var folder = SafeDirectory.OpenRoot(path))
+                    {
+                        identity = SafeDirectory.Identity(folder);
+                        marker = SafeDirectory.Verdict(folder) == DirectoryVerdict.Ok ? ReadMarker(folder) : null;
+                    }
+                    if (!QuarantineRules.Sweep(true, string.Equals(path, keep, StringComparison.OrdinalIgnoreCase), marker, identity)) continue;
                     Clear(path, identity);
                     AgentLog.Info($"删掉了以前留下的旧数据目录 {path}");
                 }
