@@ -113,11 +113,14 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
 
     public int RemoteProcessId => _stream is NamedPipeServerStream server ? ClientProcessId(server) : ServerProcessId((NamedPipeClientStream)_stream);
 
-    /// <summary>服务端：以连上来的进程的身份跑 action（对方要用 Impersonation 级别连），跑完换回自己。</summary>
-    public void RunAsClient(Action action)
+    /// <summary>
+    /// 服务端：连上来的进程是谁（账户、管理员组是不是生效的）。不在模拟着对方的时候跑托管代码，见 <see cref="PipeClientIdentity"/>；
+    /// 以前的 RunAsClient（在模拟着对方时跑一段托管代码）去掉了。
+    /// </summary>
+    public PipeClient Client()
     {
-        if (_stream is not NamedPipeServerStream server) throw new InvalidOperationException("只有服务端能代表对方");
-        server.RunAsClient(() => action());
+        if (_stream is not NamedPipeServerStream server) throw new InvalidOperationException("只有服务端能看对方是谁");
+        return PipeClientIdentity.Read(server.SafePipeHandle);
     }
 
     public Task SendAsync(JsonObject message, CancellationToken ct) => SendAsync(message, ct, ct);

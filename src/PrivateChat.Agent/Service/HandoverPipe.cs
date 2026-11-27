@@ -105,7 +105,11 @@ internal static class HandoverPipe
                     if (message["code"]?.GetValue<int>() is not { } code || code is < 0 or > InstallerExit.UnreadablePairing
                         || message["committed"]?.GetValue<bool>() != (code == InstallerExit.Ok) || (!served && code == InstallerExit.Ok))
                         throw new HandoverException();
-                    return HandoverResult.FromCode(code, message["deviceId"]?.GetValue<Guid>(), message["serviceRemoved"]?.GetValue<bool>() == true);
+                    var received = HandoverResult.FromCode(code, message["deviceId"]?.GetValue<Guid>(), message["serviceRemoved"]?.GetValue<bool>() == true);
+                    // 提权那一方说的原因也带上（以前这里只按退出码重建，原因丢了，只剩"没能把设置交给系统服务"，2026-11-27 虚拟机第四轮）
+                    if (code != InstallerExit.Ok && message["message"]?.GetValue<string>() is { Length: > 0 } said)
+                        received = received with { Message = said.Length > 1000 ? said[..1000] : said };
+                    return received;
                 default:
                     throw new HandoverException();
             }

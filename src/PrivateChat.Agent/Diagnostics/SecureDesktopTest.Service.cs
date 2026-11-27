@@ -375,7 +375,8 @@ internal static partial class SecureDesktopTest
                                     SasPolicy.SendSAS(false);
                                     break;
                                 case "service-as-worker":
-                                    worker.Channel.RunAsClient(() => SasPolicy.SendSAS(false));
+                                    // 实验：以工作进程（SYSTEM）的身份调 SendSAS，看行不行（只在这个实验里模拟对方）
+                                    ((System.IO.Pipes.NamedPipeServerStream)worker.Channel.Stream).RunAsClient(() => SasPolicy.SendSAS(false));
                                     break;
                                 case "worker":
                                     attempt["call"] = await Safe(() => worker.Call("sas", ct: ct));

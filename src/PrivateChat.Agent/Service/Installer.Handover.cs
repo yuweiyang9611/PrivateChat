@@ -21,7 +21,13 @@ internal static partial class Installer
         if (result.Code == InstallerExit.Cancelled) MessageBox.Show("要管理员同意才能继续。", Title);
         // 没装成都要说一声（以前只有"操作失败"才弹窗，交接失败时提权后的窗口一关就什么都没有了）
         else if (result.Code != InstallerExit.Ok && devDirectory is null)
-            MessageBox.Show($"安装没有完成：{result.Message}", Title);
+        {
+            // 命令行起的、没有自己的窗口：用一个置顶的空窗口当主人，不然这个框会压在资源管理器后面（虚拟机第四轮）
+            using var owner = new Form { TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen, Size = new Size(1, 1), Opacity = 0 };
+            owner.Show();
+            var shown = result.Message.Contains(InstallerFailure.WhereToLook, StringComparison.Ordinal) ? result.Message : $"{result.Message}{Environment.NewLine}{InstallerFailure.WhereToLook}";
+            MessageBox.Show(owner, $"安装没有完成：{shown}", Title);
+        }
         return result.Code;
     }
 
@@ -85,9 +91,8 @@ internal static partial class Installer
 
             Task<HandoverPayload> Provide()
             {
-                bool system = false;
-                channel.RunAsClient(() => { using var client = WindowsIdentity.GetCurrent(true); system = client?.IsSystem == true; });
-                if (!system || first.HasExited) throw new HandoverException();
+                // 来要配置的是 SYSTEM（服务）：从管道上看它的令牌（不在模拟着它的时候跑托管代码，见 PipeClientIdentity）
+                if (!channel.Client().System || first.HasExited) throw new HandoverException();
                 return Task.FromResult(payload);
             }
         }
@@ -176,7 +181,8 @@ internal static partial class Installer
                     await channel.SendAsync(new JsonObject { ["created"] = self.StartTime.ToFileTimeUtc(), ["cmd"] = "identify", ["pipe"] = identity.Name, ["transaction"] = id }, handshake.Token);
                     var client = await identity.Connection;
                     if ((await client.ReceiveAsync(handshake.Token))?["cmd"]?.GetValue<string>() != "identity") throw new HandoverException();
-                    client.RunAsClient(() => { using var peer = WindowsIdentity.GetCurrent(true); sid = peer?.User?.Value; });
+                    // 从管道上看发起方的账户（Windows 核对的）；以前在模拟着它的时候用 WindowsIdentity，第一次装程序集失败（虚拟机第四轮）
+                    sid = client.Client().Sid;
                 }
                 if (expectedSid.Value != sid) throw new HandoverException();
                 var preview = await HandoverPipe.PreviewAsync(channel, handshake.Token);

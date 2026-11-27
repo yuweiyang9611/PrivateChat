@@ -125,15 +125,8 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
     /// <summary>以连上来的进程的身份看它的令牌：提权了、而且是管理员组的。</summary>
     private static string? ElevatedRequester(PipeChannel channel)
     {
-        string? sid = null;
-        channel.RunAsClient(() =>
-        {
-            // 以对方的身份查（CheckTokenMembership 用这个线程现在的模拟令牌，不用复制令牌）
-            using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-            if (Elevation.IsAdministrator() == true || identity.IsSystem)
-                sid = identity.User?.Value;
-        });
-        return sid;
+        var client = channel.Client();
+        return client.Administrator || client.System ? client.Sid : null;
     }
 
     /// <summary>管理员这边（安装程序、--configure）：连上服务的管理管道（等它起来，最多 timeout）。</summary>

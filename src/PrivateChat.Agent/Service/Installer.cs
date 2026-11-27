@@ -490,6 +490,28 @@ internal static partial class Installer
         catch (Exception ex) { AgentLog.Warn($"没能去掉程序副本的下载标记：{ex.Message}"); }
     }
 
+    internal const string PerUserNotice = "这台电脑上按用户运行的远程协助会被关掉，装好后在网页上是一台新设备，要重新输设备码（原来那台可以移除）。"
+        + "想沿用原来的设备，请点「取消」，改从那份程序的托盘菜单里选「装成系统服务…」。";
+
+    /// <summary>
+    /// 有没有按用户运行的远程协助在跑（不是 SYSTEM 的、也不是装服务、卸载这些命令起的）。查不出来就当没有（只是少一句提醒）。
+    /// </summary>
+    private static bool PerUserAgentRunning()
+    {
+        try
+        {
+            foreach (var entry in ProcessList.Named("PrivateChat.Agent"))
+            {
+                if (entry.Pid == Environment.ProcessId) continue;
+                if (ProcessList.Inspect(entry.Pid) is not { } process || process.OwnerSid is null || process.OwnerSid == SafeDirectoryRules.System) continue;
+                var mode = System.Text.RegularExpressions.Regex.Match(process.CommandLine ?? "", @"^\s*(?:""[^""]*""|\S+)\s+(--[\w-]+)").Groups[1].Value;
+                if (mode is "" or "--autostart") return true;
+            }
+        }
+        catch (Exception ex) { AgentLog.Warn($"没能看有没有按用户运行的远程协助：{ex.Message}"); }
+        return false;
+    }
+
     private static HandoverApproval DescribeSetup(string setup, AgentConfig? previous, bool registered)
     {
         if (!AgentConfig.TryParseSetup(setup, out var url, out var id, out var secret))
@@ -528,6 +550,8 @@ internal static partial class Installer
             var endpoint = new Label { AutoSize = true, MaximumSize = new Size(520, 0) };
             var cancel = new Button { AutoSize = true, Text = "取消" };
             HandoverApproval? approved = null;
+            // 这台电脑上已经有按用户运行的那一份在跑：直接装会把它关掉、在网页上变成一台新设备（老的命令行安装就是这样）。点"安装"之前说清楚
+            var perUserRunning = PerUserAgentRunning();
             void Preview()
             {
                 approved = null;
@@ -539,7 +563,8 @@ internal static partial class Installer
                     var journal = InstallTransaction.Read();
                     var saved = journal is null ? InstallData.ReadConfig(service.Image) : journal.Previous?.Config;
                     approved = DescribeSetup(_setup.Text.Trim(), saved, service.Registered);
-                    endpoint.Text = $"这台电脑将连接到：{approved.Address}" + (approved.Replace ? "\r\n继续安装会替换原有配对或连接凭据。" : "");
+                    endpoint.Text = $"这台电脑将连接到：{approved.Address}" + (approved.Replace ? "\r\n继续安装会替换原有配对或连接凭据。" : "")
+                        + (perUserRunning ? "\r\n" + PerUserNotice : "");
                 }
                 catch (DirectoryUntrustedException ex) { endpoint.Text = ex.Message; _install.Enabled = false; }
                 catch (Exception) { endpoint.Text = "无法核对配置串或现有配对。"; _install.Enabled = false; }
