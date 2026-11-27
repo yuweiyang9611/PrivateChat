@@ -64,9 +64,12 @@ public enum RemoteDesktopReason : byte
     LockNeedsPin = 6, LocalUser = 7, SignIn = 8, Unknown = 9, CannotFollow = 10,
 }
 
-/// <summary>Desktop 帧里的标志：See 能看；Operate 能操作；Sas 能按 Ctrl+Alt+Del；Fresh 这一段已经有新画面了（时间戳在 FromTimestamp）。</summary>
+/// <summary>
+/// Desktop 帧里的标志：See 能看；Operate 能操作；Sas 能按 Ctrl+Alt+Del；Fresh 这一段已经有新画面了（时间戳在 FromTimestamp）；
+/// UacPrompt 这个 SecurePrompt 认出了是 UAC 提示（没有这一位的 SecurePrompt 是 Ctrl+Alt+Del 之类的 Windows 安全界面；老网页不看这一位）。
+/// </summary>
 [Flags]
-public enum RemoteDesktopFlags : byte { None = 0, See = 1, Operate = 2, Sas = 4, Fresh = 8 }
+public enum RemoteDesktopFlags : byte { None = 0, See = 1, Operate = 2, Sas = 4, Fresh = 8, UacPrompt = 16 }
 
 /// <summary>
 /// 控制端说自己能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方电脑在哪种界面上、为什么停了）。

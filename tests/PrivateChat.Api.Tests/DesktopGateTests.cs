@@ -49,6 +49,56 @@ public class DesktopGateTests
         _ => (DesktopAccess.None, RemoteDesktopReason.NotYet),
     };
 
+    /// <summary>
+    /// 2026-11-27 虚拟机：点同意、没勾 UAC（或者本机关了）的远程遇到认不出是 UAC 的 Winlogon，盖住时说的是"为什么这次远程不能看 UAC"，
+    /// 不是"认不出来"；网页靠这个说清楚该请对方做什么。
+    /// </summary>
+    [Fact]
+    public void Covering_an_unconfirmed_winlogon_tells_the_policy_reason_when_uac_is_not_allowed_anyway()
+    {
+        static (DesktopAccess, RemoteDesktopReason) NotTicked(RemoteDesktopKind kind) => kind switch
+        {
+            RemoteDesktopKind.Normal => (new DesktopAccess(true, true), RemoteDesktopReason.None),
+            RemoteDesktopKind.SecurePrompt => (DesktopAccess.None, RemoteDesktopReason.NeedsUacConsent),
+            RemoteDesktopKind.LockScreen => (DesktopAccess.None, RemoteDesktopReason.LockNeedsPin),
+            _ => (DesktopAccess.None, RemoteDesktopReason.Unknown),
+        };
+        var gate = Started(NotTicked);
+        Assert.True(gate.Observe(Winlogon with { ConsentRunning = false }, RemoteDesktopKind.SecurePrompt, 300));
+        Assert.Equal(RemoteDesktopKind.Unknown, gate.Kind);
+        Assert.Equal(RemoteDesktopReason.NeedsUacConsent, gate.Frame().Reason);
+        Assert.False(gate.CanSee());
+        // 能看 UAC 的远程（勾了）遇到认不出来的：照旧按"认不出来的界面"那条规矩的原因说，不说成没勾
+        var ticked = Started(UacSeeOnly);
+        Assert.True(ticked.Observe(Winlogon with { ConsentRunning = false }, RemoteDesktopKind.SecurePrompt, 300));
+        Assert.Equal(RemoteDesktopKind.Unknown, ticked.Kind);
+        Assert.Equal(UacSeeOnly(RemoteDesktopKind.Unknown).Item2, ticked.Frame().Reason);
+        Assert.NotEqual(RemoteDesktopReason.NeedsUacConsent, ticked.Frame().Reason);
+    }
+
+    /// <summary>认出了系统的 consent.exe 才在 Desktop 帧里标"这是 UAC 提示"；Ctrl+Alt+Del 之类（能看锁屏的远程才给看）不标。</summary>
+    [Fact]
+    public void Only_a_confirmed_consent_prompt_is_flagged_as_uac()
+    {
+        long now = 100;
+        var gate = Started(kind => kind == RemoteDesktopKind.LockScreen ? (new DesktopAccess(true, false), RemoteDesktopReason.None) : UacSeeOnly(kind), clock: () => now);
+        for (now = 150; now <= 2200; now += 50) gate.Observe(Winlogon with { ConsentRunning = false, TopWindow = 700 }, RemoteDesktopKind.SecurePrompt, now);
+        Assert.True(gate.CanSee());
+        Assert.False(gate.Frame().Flags.HasFlag(RemoteDesktopFlags.UacPrompt));
+        // 换成了一个 UAC 提示（另一个进程）：重新确认，认出来以后标上
+        gate.Observe(Winlogon with { TopWindow = 800 }, RemoteDesktopKind.SecurePrompt, now += 50);
+        gate.Observe(Winlogon with { TopWindow = 800 }, RemoteDesktopKind.SecurePrompt, now += 150);
+        gate.Observe(Winlogon with { TopWindow = 800 }, RemoteDesktopKind.SecurePrompt, now += 150);
+        Assert.True(gate.CanSee());
+        Assert.True(gate.Frame().Flags.HasFlag(RemoteDesktopFlags.UacPrompt));
+        // 平常桌面上前台是 consent.exe（PromptOnSecureDesktop=0）也是 UAC 提示
+        var onDefault = Started(UacSeeOnly);
+        onDefault.Observe(ConsentOnDefault, RemoteDesktopKind.SecurePrompt, 300);
+        onDefault.Observe(ConsentOnDefault, RemoteDesktopKind.SecurePrompt, 450);
+        Assert.Equal(RemoteDesktopKind.SecurePrompt, onDefault.Kind);
+        Assert.True(onDefault.Frame().Flags.HasFlag(RemoteDesktopFlags.UacPrompt));
+    }
+
     /// <summary>平常桌面上看准了（两次隔 100 ms）。viewer：控制端的 ViewerHello（默认是以后会回 DesktopSeen 的网页）。</summary>
     private static DesktopGate Started(Func<RemoteDesktopKind, (DesktopAccess, RemoteDesktopReason)>? decide = null, long at = 0, RemoteViewerFeatures viewer = Acks,
         Func<long>? clock = null)

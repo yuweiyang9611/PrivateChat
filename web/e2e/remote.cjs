@@ -1339,7 +1339,7 @@ async function moveOnCanvas(page, fx, fy) {
     await sleep(300)
     const causes = agent.out.slice(unknownMark).match(/桌面：认不出来，先暂停（问不到锁屏标志（输入桌面 Winlogon）[^\r\n]*/g) ?? []
     check('问不到锁屏标志（Winlogon）：认不出来，暂停，原因 Unknown；被控端日志里说了为什么（同样的原因只说一次）',
-      unknown.got?.reason === 'Unknown' && unknown.got.hint.includes(defaultHint) && causes.length === 1,
+      unknown.got?.reason === 'Unknown' && unknown.got.hint.includes('认不出来的 Windows 界面') && causes.length === 1,
       { ms: unknown.ms, cover: unknown.got ?? await coverNow(admin), causes, desk: deskLines(unknownMark) })
     setDesktop()
     check('认得出来以后接着出画面', !!(await waitResumed(admin)))

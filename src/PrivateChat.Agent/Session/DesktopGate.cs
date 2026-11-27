@@ -199,12 +199,20 @@ public sealed class DesktopGate
         if (_lockHeld && kind is RemoteDesktopKind.Normal or RemoteDesktopKind.SecurePrompt) kind = RemoteDesktopKind.LockScreen;
         // Winlogon 上认不出是 UAC 提示（最上面看得见的窗口不是系统的 consent.exe 的：Ctrl+Alt+Del 界面，也可能是锁屏标志还没跟上的锁屏密码框）：
         // 只给本来就能看锁屏的远程（PIN、免同意、档位 3），别的一律按认不出来盖住
+        // 盖住时说真正的原因：这次远程连 UAC 都不能看（没勾、本机关了、主人关了……）就照那条原因说，不说"认不出来"（网页上就能说清该怎么办）
+        RemoteDesktopReason? coverReason = null;
         if (kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop) && !snapshot.ConsentRunning
             && !_decide(RemoteDesktopKind.LockScreen).Access.See)
+        {
+            var prompt = _decide(RemoteDesktopKind.SecurePrompt);
+            if (!prompt.Access.See && prompt.Reason != RemoteDesktopReason.None) coverReason = prompt.Reason;
             kind = RemoteDesktopKind.Unknown;
+        }
         var winlogon = kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop);
         var hold = winlogon && !snapshot.ConsentRunning ? WinlogonWithoutConsentMs : WidenAfterMs;
         var evidenceLost = winlogon && _hadConsent && !snapshot.ConsentRunning;
+        // 同一个界面上后来才认出是 UAC 提示（Ctrl+Alt+Del 界面上点了要管理员的东西不算：那是换了进程，上面会重新确认）：网页的标签跟着改
+        if (winlogon && !_hadConsent && snapshot.ConsentRunning && _known && Kind == kind) _reportPending = true;
         // 最上面的窗口换了（UAC 提示后面接着是锁屏、另一个提示）：同一个界面也重新确认
         var topChanged = winlogon && _topWindow != 0 && snapshot.TopWindow != _topWindow;
         _hadConsent = winlogon && snapshot.ConsentRunning;
@@ -215,6 +223,7 @@ public sealed class DesktopGate
             return true;
         }
         var (access, reason) = Resolve(kind);
+        if (coverReason is { } cover && access == DesktopAccess.None) reason = cover;
         var name = snapshot.Name;
         var sameScreen = _known && kind == Kind && SameName(name, Name);
         if (sameScreen)
@@ -472,7 +481,13 @@ public sealed class DesktopGate
     /// <summary>现在的样子写成 Desktop 帧（这一步还不发"有新画面了"、不发能按 Ctrl+Alt+Del）。</summary>
     public DesktopFrame Frame()
         => new(Epoch, Kind, (Access.See && !_followFailed ? RemoteDesktopFlags.See : 0) | (Access.Operate && !_followFailed ? RemoteDesktopFlags.Operate : 0)
-            | (FreshTimestamp.HasValue && !_followFailed ? RemoteDesktopFlags.Fresh : 0), Reason, FreshTimestamp ?? 0);
+            | (FreshTimestamp.HasValue && !_followFailed ? RemoteDesktopFlags.Fresh : 0) | (UacPrompt ? RemoteDesktopFlags.UacPrompt : 0), Reason, FreshTimestamp ?? 0);
+
+    /// <summary>
+    /// 现在这个"安全提示"确实是 UAC 提示：Winlogon 上最上面的是系统的 consent.exe，或者平常桌面上前台是它（PromptOnSecureDesktop=0）。
+    /// 不是的（Ctrl+Alt+Del 界面等 LogonUI 画的）网页上不写"管理员确认"。
+    /// </summary>
+    private bool UacPrompt => Access.See && Kind == RemoteDesktopKind.SecurePrompt && (!SameName(Name, DesktopPolicy.WinlogonDesktop) || _hadConsent);
 
     /// <summary>
     /// 不会回 DesktopSeen 的控制端（老网页、只说了 FollowsDesktop 的）在平常桌面以外一律看不了：围栏要它来开，它不会开。

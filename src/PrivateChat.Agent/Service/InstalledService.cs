@@ -73,29 +73,26 @@ internal sealed class InstalledService
     // 从「设置 → 应用」卸载时，未提权的父进程仍在等待退出码，不能把它也当成服务子进程。
     private static bool Busy(bool updaterOnly)
     {
-        var locatorType = Type.GetTypeFromProgID("WbemScripting.SWbemLocator", throwOnError: true)!;
-        dynamic locator = Activator.CreateInstance(locatorType)!;
-        dynamic wmi = locator.ConnectServer(".", @"root\cimv2", null, null, null, null, 128);
-        wmi.Security_.Privileges.AddAsString("SeDebugPrivilege", true);
-        foreach (dynamic process in wmi.ExecQuery("SELECT ExecutablePath,CommandLine,ProcessId FROM Win32_Process WHERE Name LIKE 'PrivateChat.Agent%'"))
+        foreach (var entry in ProcessList.Named("PrivateChat.Agent"))
         {
-            if ((uint)process.ProcessId == Environment.ProcessId) continue;
-            // GetOwnerSid 是 WMI 实例方法；先看账号，普通用户启动的同名进程不参与等待。
-            string? sid;
-            try
+            if (entry.Pid == Environment.ProcessId) continue;
+            (string? Image, string? CommandLine, string? OwnerSid)? details;
+            try { details = ProcessList.Inspect(entry.Pid); }
+            catch (System.ComponentModel.Win32Exception ex)
             {
-                dynamic owner = process.ExecMethod_("GetOwnerSid");
-                sid = (uint)owner.ReturnValue == 0 ? (string?)owner.Sid : null;
+                // 管理员（已经打开 SeDebugPrivilege）还打不开：多半是被保护的进程，不是我们的；记一笔，不挡安装
+                AgentLog.Warn($"看不了进程 {entry.Pid}（{entry.Name}）：{ex.Message}");
+                continue;
             }
-            catch (System.Runtime.InteropServices.COMException ex) when ((uint)ex.HResult == 0x80041002) { continue; }
-            if (InstallProcessRules.Busy(sid, InstalledMode, updaterOnly)) return true;
+            if (details is not { } process) continue; // 刚退出
+            // 先看账号，普通用户启动的同名进程不参与等待
+            if (InstallProcessRules.Busy(process.OwnerSid, InstalledMode, updaterOnly)) return true;
 
             string? InstalledMode()
             {
-                string? exe = process.ExecutablePath;
-                if (exe is null) throw new IOException("有远程协助进程的状态查不到，请稍后再试。");
+                var exe = process.Image ?? throw new IOException("有远程协助进程的状态查不到，请稍后再试。");
                 if (!string.Equals(Path.GetDirectoryName(exe), ServicePaths.ProgramDir, StringComparison.OrdinalIgnoreCase)) return null;
-                string args = process.CommandLine ?? throw new IOException("查不到已安装程序的启动方式。");
+                var args = process.CommandLine ?? throw new IOException("查不到已安装程序的启动方式，请稍后再试。");
                 return Regex.Match(args, """^\s*(?:"[^"]*"|\S+)\s+(--[\w-]+)""").Groups[1].Value;
             }
         }

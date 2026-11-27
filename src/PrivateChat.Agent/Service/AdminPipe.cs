@@ -128,8 +128,9 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
         string? sid = null;
         channel.RunAsClient(() =>
         {
+            // 以对方的身份查（CheckTokenMembership 用这个线程现在的模拟令牌，不用复制令牌）
             using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-            if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) || identity.IsSystem)
+            if (Elevation.IsAdministrator() == true || identity.IsSystem)
                 sid = identity.User?.Value;
         });
         return sid;

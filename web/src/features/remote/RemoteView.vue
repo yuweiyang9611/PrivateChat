@@ -149,6 +149,8 @@ const DESKTOP_HINTS: Partial<Record<number, string>> = {
   [DesktopReason.UnattendedUacOff]: 'remote.viewer.desktopHints.unattendedUacOff',
   [DesktopReason.LockNeedsPin]: 'remote.viewer.desktopHints.lockNeedsPin',
   [DesktopReason.LocalUser]: 'remote.viewer.desktopHints.localUser',
+  [DesktopReason.SignIn]: 'remote.viewer.desktopHints.signIn',
+  [DesktopReason.Unknown]: 'remote.viewer.desktopHints.unknown',
 }
 const pausedDesktop = computed(() => (desktop.value && !desktop.value.see ? desktop.value : null))
 const pausedHint = computed(() => t(DESKTOP_HINTS[pausedDesktop.value?.reason ?? -1] ?? 'remote.viewer.secureDesktopHint'))
@@ -847,7 +849,7 @@ watch(textOpen, (open) => {
           v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt"
           :data-desktop-reason="desktopReasonName(desktop!.reason)"
         >
-          {{ t('remote.viewer.securePrompt') }}<template v-if="secureLabelHint"> · {{ secureLabelHint }}</template>
+          {{ t(desktop!.uac ? 'remote.viewer.securePrompt' : 'remote.viewer.secureScreen') }}<template v-if="secureLabelHint"> · {{ secureLabelHint }}</template>
         </span>
         <span
           v-if="lockScreen" class="ml-2 rounded bg-violet-100 px-2 py-1 text-xs text-violet-950" role="status" data-testid="remote-lock-screen"

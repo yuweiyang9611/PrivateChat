@@ -49,7 +49,8 @@ export const DesktopReason = {
 } as const
 
 /** Desktop 帧里的标志：能看、能操作、能按 Ctrl+Alt+Del、这一段已经有新画面了 */
-export const DesktopFlags = { See: 1, Operate: 2, Sas: 4, Fresh: 8 } as const
+/** UacPrompt：这个"安全提示"认出了是 UAC 提示；没有这一位的是 Ctrl+Alt+Del 之类的 Windows 安全界面。 */
+export const DesktopFlags = { See: 1, Operate: 2, Sas: 4, Fresh: 8, UacPrompt: 16 } as const
 
 /**
  * 这个页面能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方在哪种界面上、为什么停了）。
@@ -67,7 +68,7 @@ export function desktopReasonName(reason: number): string {
 }
 
 /** 对方电脑现在的界面（Desktop 帧解出来的）。epoch：第几段（u16，会绕回 0）；fromTimestamp：这一段第一帧新画面的时间戳 */
-export interface DesktopState { epoch: number; kind: number; see: boolean; operate: boolean; sas: boolean; fresh: boolean; reason: number; fromTimestamp: number }
+export interface DesktopState { epoch: number; kind: number; see: boolean; operate: boolean; sas: boolean; fresh: boolean; reason: number; fromTimestamp: number; uac?: boolean }
 
 /** 被控端支持的可选功能（VideoConfig 的最后一个字节；老版本没有，按 0 算）。VideoSettings：认识 SetVideo（被控端 0.8.6 起） */
 export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8, SecureAttention: 16 } as const
@@ -231,7 +232,7 @@ export function parseAgentFrame(buffer: ArrayBuffer): AgentFrame | null {
       return {
         type: 'desktop', epoch: v.getUint16(1, true), kind: b[3]!, reason: b[5]!, fromTimestamp: v.getUint32(6, true),
         see: (flags & DesktopFlags.See) !== 0, operate: (flags & DesktopFlags.Operate) !== 0,
-        sas: (flags & DesktopFlags.Sas) !== 0, fresh: (flags & DesktopFlags.Fresh) !== 0,
+        sas: (flags & DesktopFlags.Sas) !== 0, fresh: (flags & DesktopFlags.Fresh) !== 0, uac: (flags & DesktopFlags.UacPrompt) !== 0,
       }
     }
     default:

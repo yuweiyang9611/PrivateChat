@@ -19,8 +19,9 @@ internal static partial class Installer
         var result = Task.Run(() => ServiceSwitch.RunAsync(() => Task.FromResult(payload), new Progress<string>(Console.WriteLine),
             0, CancellationToken.None, devDirectory, preview: () => HandoverPreview.From(payload))).GetAwaiter().GetResult();
         if (result.Code == InstallerExit.Cancelled) MessageBox.Show("要管理员同意才能继续。", Title);
-        if (result.Code == InstallerExit.Failed && result.Message != InstallerExit.Message(result.Code) && devDirectory is null)
-            MessageBox.Show(result.Message, Title);
+        // 没装成都要说一声（以前只有"操作失败"才弹窗，交接失败时提权后的窗口一关就什么都没有了）
+        else if (result.Code != InstallerExit.Ok && devDirectory is null)
+            MessageBox.Show($"安装没有完成：{result.Message}", Title);
         return result.Code;
     }
 
@@ -227,8 +228,14 @@ internal static partial class Installer
                     TimeoutException or OperationCanceledException or EndOfStreamException => InstallerExit.HandoverFailed,
                     _ => _started ? InstallerExit.Failed : InstallerExit.HandoverFailed,
                 };
-                if (ex is IOException && _started) Progress(ex.Message);
+                // 原因记下来（带堆栈、事件日志），回给发起的那一方的话是说得清的中文
                 result = HandoverResult.FromCode(code);
+                if (code != InstallerExit.Cancelled)
+                {
+                    var reason = InstallerFailure.Report("安装", ex);
+                    Progress(reason);
+                    result = result with { Message = $"{InstallerExit.Message(code)}：{reason}" };
+                }
             }
             if (channel is not null)
             {

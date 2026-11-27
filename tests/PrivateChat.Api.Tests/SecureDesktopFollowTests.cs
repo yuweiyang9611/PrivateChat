@@ -426,9 +426,17 @@ public class SecureDesktopFollowTests
             first.Save(dir);
             second.Save(dir);
             Assert.Equal(2, NoticeRecord.All(dir).Count);
-            Assert.True(first.For(2, logon));
-            Assert.False(first.For(2, logon.AddSeconds(1)));
-            Assert.False(first.For(3, logon));
+            // 没记账户的旧记录：只给那个会话、那一次登录
+            Assert.True(first.For(2, logon, "S-1-5-21-1-2-3-1001"));
+            Assert.False(first.For(2, logon.AddSeconds(1), "S-1-5-21-1-2-3-1001"));
+            Assert.False(first.For(3, logon, "S-1-5-21-1-2-3-1001"));
+            // 记了账户的：重启以后换了会话、换了一次登录，同一个人照样看到；别的账户看不到
+            var owned = first with { UserSid = "S-1-5-21-1-2-3-1001" };
+            Assert.True(owned.For(5, logon.AddHours(3), "s-1-5-21-1-2-3-1001"));
+            Assert.True(owned.For(2, null, "S-1-5-21-1-2-3-1001"));
+            Assert.False(owned.For(2, logon, "S-1-5-21-1-2-3-1002"));
+            Assert.False(owned.For(2, logon, null));
+            Assert.False(owned.For(2, logon, ""));
             // 看过一段只删那一段
             NoticeRecord.Delete(dir, first.Id);
             Assert.Equal([second], NoticeRecord.All(dir));

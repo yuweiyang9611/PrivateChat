@@ -23,7 +23,8 @@ internal sealed class SessionAudit(AgentSessionRequest request)
     private long? _operatingSince;
     private RemoteDesktopKind _operatingKind;
 
-    private static string Place(RemoteDesktopKind kind) => kind == RemoteDesktopKind.LockScreen ? "锁屏界面" : "Windows 安全界面";
+    // 中文和 Windows 之间留一个空格（"进入 Windows 安全界面"）
+    private static string Place(RemoteDesktopKind kind) => kind == RemoteDesktopKind.LockScreen ? "锁屏界面" : " Windows 安全界面";
 
     internal static void Write(string message)
     {

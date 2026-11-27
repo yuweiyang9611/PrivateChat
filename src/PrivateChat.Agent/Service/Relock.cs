@@ -135,9 +135,11 @@ internal static class RelockRules
 }
 
 /// <summary>
-/// 给电脑前的人留的一段话（notice-{Id}.json，一段一个文件）：只给这个会话、这一次登录里的界面进程，它说"看过了"才删这一个。
+/// 给电脑前的人留的一段话（notice-{Id}.json，一段一个文件）：给那个 Windows 账户（UserSid），不管是哪个会话、哪一次登录，
+/// 他下次登录或解锁时看到，他的界面进程说"看过了"才删这一个。重启电脑正是老人家从锁屏里出来的办法（2026-11-27 虚拟机：
+/// 原来绑着那一次登录，重启以后就再也不显示了）。没记下账户的旧记录照旧只给原来那个会话、那一次登录。
 /// </summary>
-internal sealed record NoticeRecord(Guid Id, uint Session, DateTime? LogonTime, string Text, bool Ready = true)
+internal sealed record NoticeRecord(Guid Id, uint Session, DateTime? LogonTime, string Text, bool Ready = true, string? UserSid = null)
 {
     public const string Prefix = "notice-";
 
@@ -168,8 +170,10 @@ internal sealed record NoticeRecord(Guid Id, uint Session, DateTime? LogonTime, 
         return list;
     }
 
-    /// <summary>这一段是不是给这个会话、这一次登录的。</summary>
-    public bool For(uint session, DateTime? logon) => Session == session && LogonTime is { } a && logon is { } b && a == b;
+    /// <summary>这一段是不是给现在登录在这个会话里的这个人的：记了账户就看账户；没记的（旧记录）看会话和那一次登录。</summary>
+    public bool For(uint session, DateTime? logon, string? userSid) => UserSid is { Length: > 0 } owner
+        ? userSid is { Length: > 0 } && string.Equals(owner, userSid, StringComparison.OrdinalIgnoreCase)
+        : Session == session && LogonTime is { } a && logon is { } b && a == b;
 
     public static void Delete(string dataDir, Guid id)
     {

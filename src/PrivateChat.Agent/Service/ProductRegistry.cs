@@ -58,11 +58,7 @@ internal static class ProductRegistry
         return security;
     }
 
-    private static readonly Lazy<bool> CanRepairLazy = new(() =>
-    {
-        using var self = WindowsIdentity.GetCurrent();
-        return self.IsSystem || new WindowsPrincipal(self).IsInRole(WindowsBuiltInRole.Administrator);
-    });
+    private static readonly Lazy<bool> CanRepairLazy = new(Platform.Elevation.IsElevatedAdministratorOrSystem);
 
     /// <summary>这个进程是 SYSTEM 或提权后的管理员（能改这些项的权限）。</summary>
     private static bool CanRepair => CanRepairLazy.Value;
@@ -108,7 +104,9 @@ internal static class ProductRegistry
     private static RegistryKey? OpenKey(ProductKey kind, bool writable)
     {
         var path = PathOf(kind);
-        var check = writable ? RegistryKeyPermissionCheck.ReadWriteSubTree : RegistryKeyPermissionCheck.ReadSubTree;
+        // 要当场改权限的话 .NET 只认按"可写"打开的项（不然 SetAccessControl 抛"Cannot write to the registry key."，2026-11-27 虚拟机上卸载就是这样失败的），
+        // 不管实际要了什么权限；所以能改权限的进程一律按可写打开
+        var check = writable || CanRepair ? RegistryKeyPermissionCheck.ReadWriteSubTree : RegistryKeyPermissionCheck.ReadSubTree;
         var rights = RegistryRights.ReadKey | (writable ? RegistryRights.WriteKey : 0);
         try { return Registry.LocalMachine.OpenSubKey(path, check, rights | (CanRepair ? RegistryRights.ChangePermissions : 0)); }
         catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException) { }

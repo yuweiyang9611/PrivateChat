@@ -38,9 +38,11 @@ describe('Agent 帧解析（与 C# RemoteFrames 的布局一致）', () => {
   it('对方电脑在哪种界面上（Desktop）：段号、界面、标志、原因、新画面的时间戳，小端；不认识的界面、原因原样留着', () => {
     // 段号 0x1234、UAC、能看 + 有新画面、原因 NotYet、时间戳 0x01020304（和 C# 的测试是同一串字节）
     expect(parseAgentFrame(buf([0x0b, 0x34, 0x12, 1, 9, 1, 4, 3, 2, 1]))).toEqual({
-      type: 'desktop', epoch: 0x1234, kind: DesktopKind.SecurePrompt, see: true, operate: false, sas: false, fresh: true,
+      type: 'desktop', epoch: 0x1234, kind: DesktopKind.SecurePrompt, see: true, operate: false, sas: false, fresh: true, uac: false,
       reason: DesktopReason.NotYet, fromTimestamp: 0x01020304,
     })
+    // 位 4：认出了是 UAC 提示
+    expect(parseAgentFrame(buf([0x0b, 0x34, 0x12, 1, 0x19, 1, 4, 3, 2, 1]))).toMatchObject({ kind: DesktopKind.SecurePrompt, see: true, fresh: true, uac: true })
     expect(parseAgentFrame(buf([0x0b, 0xff, 0xff, 0, 6, 0, 0, 0, 0, 0]))).toMatchObject({ epoch: 0xffff, kind: DesktopKind.Normal, see: false, operate: true, sas: true, reason: 0 })
     // 以后加的界面、原因：数原样留着，名字就是数本身
     const later = parseAgentFrame(buf([0x0b, 1, 0, 42, 0, 99, 0, 0, 0, 0]))

@@ -96,6 +96,11 @@ it('管理员确认可看时保留画布，只允许切到主显示器', async (
     events.desktop({ epoch: 3, kind: DesktopKind.SecurePrompt, see: true, operate: false, fresh: true, sas: false, reason: 0, fromTimestamp: 20 })
     await nextTick()
     expect(root.querySelector('[data-testid=remote-secure-prompt]')?.textContent).toContain('现在只能看')
+    // 没认出是 UAC 提示（Ctrl+Alt+Del 之类）：不写"管理员确认"
+    expect(root.querySelector('[data-testid=remote-secure-prompt]')?.textContent).toContain('Windows 安全界面（Ctrl+Alt+Del 等）')
+    events.desktop({ epoch: 3, kind: DesktopKind.SecurePrompt, see: true, operate: false, fresh: true, sas: false, reason: 0, fromTimestamp: 20, uac: true })
+    await nextTick()
+    expect(root.querySelector('[data-testid=remote-secure-prompt]')?.textContent).toContain('Windows 安全提示（管理员确认）')
     expect(root.querySelector<HTMLElement>('[data-testid=remote-canvas]')?.style.display).not.toBe('none')
     expect(root.querySelector('[data-testid=remote-type]')).toBeNull()
     root.querySelector<HTMLButtonElement>('[data-testid=remote-primary]')!.click()
@@ -216,11 +221,16 @@ it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端�
     events.desktop(paused({ reason: DesktopReason.ServerOff }))
     await nextTick()
     expect(hint()).toContain('主人在网页上关掉了')
-    for (const reason of [DesktopReason.Unknown, DesktopReason.SignIn, 99]) {
-      events.desktop(paused({ reason }))
-      await nextTick()
-      expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')
-    }
+    // 认不出来、登录界面也说清楚（以前和不认识的原因一样只有那句笼统的话）
+    events.desktop(paused({ reason: DesktopReason.Unknown }))
+    await nextTick()
+    expect(hint()).toContain('认不出来的 Windows 界面')
+    events.desktop(paused({ reason: DesktopReason.SignIn }))
+    await nextTick()
+    expect(hint()).toContain('登录界面')
+    events.desktop(paused({ reason: 99 }))
+    await nextTick()
+    expect(hint()).toContain('请对方在电脑上解锁或处理 Windows 安全提示')
     expect(cover()?.dataset.desktopReason).toBe('99')
     events.desktop(paused({ kind: 42, reason: DesktopReason.Unknown }))
     await nextTick()

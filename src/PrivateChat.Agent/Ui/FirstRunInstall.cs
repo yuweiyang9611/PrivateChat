@@ -47,6 +47,8 @@ internal sealed class FirstRunInstall : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // 核对条件出错就是"不提供"，记下来；不让它把托盘带崩
+            AgentLog.Warn($"没能核对装成系统服务的条件，这次不提供：{ex.GetType().Name}：{ex.Message}");
             return FirstRunOffer.CheckFailed;
         }
     }

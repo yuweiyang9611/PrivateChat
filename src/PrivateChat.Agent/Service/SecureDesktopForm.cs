@@ -89,6 +89,10 @@ internal sealed class SecureDesktopForm : Form
         {
             if (!IsDisposed) MessageBox.Show(this, "正在处理别的设置，请稍后再试");
         }
-        catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, $"设置没有完成：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            var reason = InstallerFailure.Report("保存本机设置", ex);
+            if (!IsDisposed) MessageBox.Show(this, $"设置没有完成：{reason}");
+        }
     }
 }

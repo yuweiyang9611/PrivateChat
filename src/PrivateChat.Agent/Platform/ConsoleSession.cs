@@ -22,6 +22,12 @@ internal static class ConsoleSession
 
     public static uint ActiveId() => Native.WTSGetActiveConsoleSessionId();
 
+    /// <summary>
+    /// 这个会话里登录的那个人的 SID：没人登录 ""；一时查不到 null。
+    /// 服务（完整的 SYSTEM）用 WTSQueryUserToken 拿那个人的令牌；没有 SeTcbPrivilege 的进程（去特权的工作进程、开发模式）拿不到令牌（1314），
+    /// 改按会话里登录的用户名查 SID（只要读权限）。以前工作进程在这里一律得到 ""，装服务时记下了归属账户的电脑上，
+    /// 工作进程每次都会把电脑前的人当成"别的账户"去问、问不出来就结束远程。
+    /// </summary>
     internal static string? UserSid(uint session)
     {
         if (session == None) return "";
@@ -30,8 +36,16 @@ internal static class ConsoleSession
             using var identity = SessionLauncher.UserIdentity(session);
             return identity.User?.Value ?? "";
         }
-        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1008) { return null; }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1008) { return null; } // ERROR_NO_TOKEN：没人登录
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is 1314 or 5) { return SidByName(session); }
         catch (System.ComponentModel.Win32Exception) { return ""; }
+    }
+
+    private static string? SidByName(uint session)
+    {
+        if (UserName(session) is not { } name) return "";
+        try { return ((System.Security.Principal.SecurityIdentifier)new System.Security.Principal.NTAccount(name).Translate(typeof(System.Security.Principal.SecurityIdentifier))).Value; }
+        catch (Exception ex) when (ex is System.Security.Principal.IdentityNotMappedException or System.ComponentModel.Win32Exception or SystemException) { return null; }
     }
 
     public static uint CurrentProcessSession() => Native.ProcessIdToSessionId((uint)Environment.ProcessId, out var session) ? session : None;

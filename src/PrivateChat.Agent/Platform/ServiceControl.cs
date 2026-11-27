@@ -261,11 +261,7 @@ internal static class ServiceControl
     }
 
     /// <summary>这个进程是提权后的管理员（UAC 下没提权的管理员算 false）。</summary>
-    public static bool IsElevatedAdministrator()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-    }
+    public static bool IsElevatedAdministrator() => Elevation.IsAdministrator() == true;
 
     private static ScHandle OpenManager(uint access)
     {

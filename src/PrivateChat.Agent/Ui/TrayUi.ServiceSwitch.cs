@@ -25,13 +25,18 @@ public sealed partial class TrayUi
         menu.Opening += async (_, _) =>
         {
             installService.Visible = paused.Visible = false;
-            using var offer = new FirstRunInstall(_dataDir, existing: true);
-            var available = await offer.CheckAsync(false, CancellationToken.None) == FirstRunOffer.Offer;
-            if (menu.IsDisposed) return;
-            var localSwitch = LocalSwitchAvailable;
-            installService.Visible = available && localSwitch;
-            paused.Visible = available && !localSwitch;
-            installService.Enabled = !_switchDialog && !SwitchCoordinator.InProgress;
+            // 看能不能提供：出什么错都只是"不提供"（记下来），不能让右键菜单把托盘带崩（2026-11-27 虚拟机）
+            try
+            {
+                using var offer = new FirstRunInstall(_dataDir, existing: true);
+                var available = await offer.CheckAsync(false, CancellationToken.None) == FirstRunOffer.Offer;
+                if (menu.IsDisposed) return;
+                var localSwitch = LocalSwitchAvailable;
+                installService.Visible = available && localSwitch;
+                paused.Visible = available && !localSwitch;
+                installService.Enabled = !_switchDialog && !SwitchCoordinator.InProgress;
+            }
+            catch (Exception ex) { AgentLog.Warn($"没能核对装成系统服务的条件，菜单里先不放：{ex.GetType().Name}：{ex.Message}"); }
         };
         installService.Click += async (_, _) =>
         {
@@ -110,9 +115,17 @@ public sealed partial class TrayUi
 
     internal static IReadOnlyList<string> Features(string dataDir, string? devDirectory = null)
     {
-        if (!FirstRunInstall.Enabled || SwitchCoordinator.InProgress) return [];
-        using var offer = new FirstRunInstall(dataDir, devDirectory, existing: true);
-        return offer.CheckAsync(false, CancellationToken.None).GetAwaiter().GetResult() == FirstRunOffer.Offer ? ["serviceSwitch"] : [];
+        try
+        {
+            if (!FirstRunInstall.Enabled || SwitchCoordinator.InProgress) return [];
+            using var offer = new FirstRunInstall(dataDir, devDirectory, existing: true);
+            return offer.CheckAsync(false, CancellationToken.None).GetAwaiter().GetResult() == FirstRunOffer.Offer ? ["serviceSwitch"] : [];
+        }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"没能核对装成系统服务的条件，不上报 serviceSwitch：{ex.GetType().Name}：{ex.Message}");
+            return [];
+        }
     }
 
     private static string[] OtherAccounts()

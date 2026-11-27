@@ -28,6 +28,9 @@ internal static partial class Installer
 
     public static int Run(string[] args)
     {
+        var what = What(args);
+        // 每种模式（包括提权后的交接窗口、恢复、本机设置）出什么错都记下来、弹窗说明，不会一声不响地退出
+        InstallerFailure.InstallLastResort(what);
         // 父进程等提权结果期间也保持文件打开，安装窗口打开后一直使用同一份内容。
         try
         {
@@ -38,15 +41,27 @@ internal static partial class Installer
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"操作没有完成：{ex.Message}", Title);
-            return InstallerExit.Failed;
+            MessageBox.Show($"{what}没有完成：{InstallerFailure.Report(what, ex)}", Title);
+            return ex is HandoverException error ? error.Code : InstallerExit.Failed;
         }
     }
+
+    private static string What(string[] args) => args switch
+    {
+        ["--install", ..] => "安装",
+        ["--uninstall", ..] => "卸载",
+        ["--configure", ..] => "重新设置",
+        ["--secure-desktop", ..] => "保存本机设置",
+        ["--recover-install", ..] => "恢复上次的安装",
+        _ => "操作",
+    };
 
     private static int Run(string[] args, FileStream? source)
     {
         var command = args[0];
         var elevated = ServiceControl.IsElevatedAdministrator();
+        // 提权后：打开 SeDebugPrivilege，好看清 SYSTEM 启动的远程协助进程（停服务后等它们退出）
+        if (elevated) ProcessList.EnableDebugPrivilege();
         if (args is ["--recover-install", var attempt] && Guid.TryParseExact(attempt, "N", out var id))
         {
             if (!elevated) return InstallerExit.NotElevated;
@@ -115,8 +130,7 @@ internal static partial class Installer
                 }
                 catch (Exception ex)
                 {
-                    AgentLog.Error("卸载出错", ex);
-                    MessageBox.Show($"卸载没有完成：{ex.Message}", Title);
+                    MessageBox.Show($"卸载没有完成：{InstallerFailure.Report("卸载", ex)}", Title);
                     return ex is HandoverException error ? error.Code : InstallerExit.Failed;
                 }
             case "--secure-desktop":
@@ -410,6 +424,9 @@ internal static partial class Installer
     private static string Uninstall()
     {
         using var installLock = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+        // 卸载也记日志（程序目录可信时记在它里面的 install.log；卸干净时跟着删掉，没卸成就留着）
+        if (SafeDirectory.ProgramDirectory(ServicePaths.ProgramDir) == true) InitLog(ServicePaths.ProgramDir);
+        AgentLog.Info($"卸载 {AgentService.Version} 开始");
         var messages = new List<string>();
         if (RecoverPrevious(messages.Add)) return string.Join(Environment.NewLine, messages.Append("已卸载。"));
         var journal = Capture(InstalledService.Capture(), Guid.NewGuid(), false, uninstall: true);
@@ -555,7 +572,7 @@ internal static partial class Installer
                 }
                 catch (Exception ex)
                 {
-                    AgentLog.Error("安装出错", ex);
+                    var reason = InstallerFailure.Report("安装", ex);
                     ExitCode = ex switch
                     {
                         HandoverException error => error.Code,
@@ -563,7 +580,7 @@ internal static partial class Installer
                         DirectoryUntrustedException => InstallerExit.DirectoryUntrusted,
                         _ => InstallerExit.Failed,
                     };
-                    _log.AppendText($"\r\n安装没有完成：{ex.Message}\r\n");
+                    _log.AppendText($"\r\n安装没有完成：{reason}\r\n");
                     cancel.Enabled = _setup.Enabled = true;
                     Preview();
                 }
@@ -615,7 +632,7 @@ internal static partial class Installer
                 }
                 catch (Exception ex)
                 {
-                    status.Text = $"没设置成：{ex.Message}";
+                    status.Text = $"没设置成：{InstallerFailure.Report("重新设置", ex)}";
                     ExitCode = ex is ReleaseSignatureException ? InstallerExit.Signature : InstallerExit.Failed;
                     ok.Enabled = true;
                 }

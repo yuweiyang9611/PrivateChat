@@ -5,8 +5,8 @@ namespace PrivateChat.Agent.Service;
 
 /// <summary>
 /// 锁屏那一步要界面进程（登录用户的身份）做的：锁屏（LockWorkStation）、看电脑前的人有没有动真的键鼠（它自己的原始输入）、给电脑前的人看一段话。
-/// 那段话一段一个文件（notice-{Id}.json，绑着会话和那一次登录），那个会话、那一次登录里的界面进程说"看过了"才删那一个；
-/// 界面进程重连、服务重启后再补发。剪贴板：每次读写都带着服务放行时的作废编号，界面进程真读写之前再对一次（换了界面就作废）。
+/// 那段话一段一个文件（notice-{Id}.json，绑着那个 Windows 账户），那个账户的界面进程说"看过了"才删那一个；
+/// 界面进程重连（那个人下次登录、重启电脑后登录）、服务重启后再补发。剪贴板：每次读写都带着服务放行时的作废编号，界面进程真读写之前再对一次（换了界面就作废）。
 /// </summary>
 internal sealed partial class HelperBridgeUi
 {
@@ -65,7 +65,7 @@ internal sealed partial class HelperBridgeUi
     /// <summary>第一次让远程看到锁屏时先记一段（还不发：Ready = false），服务崩了、重启了也知道要告诉电脑前的人。返回它的编号。</summary>
     public Guid NoteDisclosure(string text, uint session, DateTime? logon)
     {
-        var notice = new NoticeRecord(Guid.NewGuid(), session, logon, text, Ready: false);
+        var notice = new NoticeRecord(Guid.NewGuid(), session, logon, text, Ready: false, UserSid: ConsoleSession.UserSid(session));
         try { notice.Save(DataDir); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AgentLog.Warn($"记不下给电脑前的人的提示：{ex.Message}"); }
         return notice.Id;
@@ -82,10 +82,12 @@ internal sealed partial class HelperBridgeUi
             }
     }
 
-    /// <summary>给 session 会话、logon 那一次登录里电脑前的人留一段话（先存下来，看过了才删这一段）。</summary>
+    /// <summary>给现在登录在 session 会话里的那个人（他的 Windows 账户）留一段话（先存下来，他看过了才删这一段）。</summary>
     public void ShowRemoteNotice(string text, uint session, DateTime? logon, Guid? id = null)
     {
-        var notice = new NoticeRecord(id ?? Guid.NewGuid(), session, logon, text);
+        // 先记下的那一段（NoteDisclosure）已经有账户了：用那个（收尾时会话里可能已经换了人）
+        var sid = (id is { } known ? NoticeRecord.All(DataDir).FirstOrDefault(n => n.Id == known)?.UserSid : null) ?? ConsoleSession.UserSid(session);
+        var notice = new NoticeRecord(id ?? Guid.NewGuid(), session, logon, text, UserSid: sid);
         try { notice.Save(DataDir); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AgentLog.Warn($"存不下给电脑前的人的提示：{ex.Message}"); }
         AgentLog.Info($"给电脑前的人留了一段话（会话 {session}）：{text}");
@@ -97,9 +99,10 @@ internal sealed partial class HelperBridgeUi
     {
         if (PeerIn(session) is not { } peer) return;
         var logon = ConsoleSession.Info(session).LogonTime;
+        var sid = ConsoleSession.UserSid(session);
         foreach (var notice in NoticeRecord.All(DataDir))
         {
-            if (!notice.Ready || !notice.For(session, logon)) continue;
+            if (!notice.Ready || !notice.For(session, logon, sid)) continue;
             lock (_noticeSending)
                 if (!_noticeSending.Add(notice.Id)) continue;
             _ = Task.Run(async () =>
