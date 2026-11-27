@@ -129,6 +129,25 @@ public sealed class SwitchDecisionTests
     }
 
     [Fact]
+    public async Task Timed_out_replacement_leaves_the_old_worker_as_the_exit_barrier()
+    {
+        var teardown = new RunnerTeardown();
+        using var gate = new SemaphoreSlim(1);
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await gate.WaitAsync();
+        _ = teardown.DisposeOutsideGate(new DelayedWorker(exit.Task));
+        await Assert.ThrowsAsync<TimeoutException>(() => teardown.WaitForReplacementAsync(Mine, gate, () => true));
+        Assert.False(teardown.Drained.IsCompleted);
+        Assert.Null(teardown.Replacement);
+        var next = teardown.WaitForReplacementAsync(Other, gate, () => true);
+        Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(1)));
+        gate.Release();
+        exit.SetResult();
+        Assert.True(await next.WaitAsync(TimeSpan.FromSeconds(1)));
+        gate.Release();
+    }
+
+    [Fact]
     public void Approval_is_for_the_same_account_and_logon()
     {
         var login = new ConsoleLogin("owner", DateTime.UnixEpoch);

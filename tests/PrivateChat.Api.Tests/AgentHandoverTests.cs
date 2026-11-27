@@ -127,12 +127,28 @@ public sealed class AgentHandoverTests
         Assert.Equal(expected, SwitchRules.FinalCode(receipt, outcome, exit));
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, false)]
-    public void Tray_waits_for_transaction_to_finish(bool registered, bool pending, bool retire) =>
-        Assert.Equal(retire, SwitchRules.Retire(registered, pending));
+    [InlineData(false, false, false, false, false)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(false, true, false, false, true)]
+    [InlineData(false, false, true, false, true)]
+    [InlineData(true, false, false, true, false)]
+    public void Only_an_unconfirmed_sender_can_resume(bool stopped, bool rejected, bool rolledBack, bool accepted, bool resume)
+    {
+        var proof = new TransferProof(Guid.NewGuid(), Device, "adopt", Adopt.ServerUrl, Sid, Accepted: accepted, Rejected: rejected);
+        Assert.Equal(resume, proof.PermitsResume(stopped, rolledBack));
+    }
+
+    [Fact]
+    public void Older_end_records_and_live_additions_keep_the_newest_ids_in_order()
+    {
+        var ids = Enumerable.Range(0, 140).Select(_ => Guid.NewGuid()).ToArray();
+        var config = AgentConfig.Parse(System.Text.Json.JsonSerializer.Serialize(new AgentConfig { PendingEnds = [.. ids[..138]] }));
+        config.RememberEnd(ids[138]);
+        config.RememberEnd(ids[139]);
+        Assert.Equal(ids[11..139], config.PendingEnds);
+        Assert.Equal(ids[139], config.RetiredSession);
+        Assert.DoesNotContain(ids[0], config.PendingEnds!);
+    }
 
     [Theory]
     [InlineData("HTTPS://User:Secret@Example.Invalid/private?token=x", "https://example.invalid:443")]

@@ -294,7 +294,7 @@ public sealed class SessionRunner : ISessionHost
         if (_telemetry is not null) _telemetryLoop = Task.Run(TelemetryLoopAsync);
     }
 
-    private void Finish(string reason) => _finished.TrySetResult(reason);
+    internal void Finish(string reason) => _finished.TrySetResult(reason);
 
     // ---- 连接 ----
 
@@ -2028,12 +2028,28 @@ public sealed class SessionRunner : ISessionHost
         long timestamp = 0;
         var failures = 0;
         var complained = false;
+        int? audioGeneration = null;
+        int? AllowedGeneration()
+        {
+            if (_gate is null) return 0;
+            lock (_desktop) return _gate.CanSee() ? _gate.Generation : null;
+        }
         try
         {
             while (!_cts.IsCancellationRequested)
             {
-                KeepLineAudioAlive();
-                if (!_audioOn || !_peer || _connection is null)
+                var generation = AllowedGeneration();
+                if (generation != audioGeneration)
+                {
+                    source?.Dispose();
+                    source = null;
+                    filled = 0;
+                    opus = null;
+                    leveler = new AudioLeveler();
+                    audioGeneration = generation;
+                }
+                if (generation.HasValue) KeepLineAudioAlive();
+                if (!generation.HasValue || !_audioOn || !_peer || _connection is null)
                 {
                     source?.Dispose();
                     source = null;
@@ -2090,6 +2106,7 @@ public sealed class SessionRunner : ISessionHost
                         // 网络慢的时候声音也省一点
                         opus.Bitrate = net.TargetKbps >= 800 ? 64000 : 32000;
                         var written = opus.Encode(frame, packet);
+                        if (AllowedGeneration() != generation) break;
                         if (line is not null)
                         {
                             line.Publisher.SendAudio((uint)timestamp, packet.AsSpan(0, written).ToArray());

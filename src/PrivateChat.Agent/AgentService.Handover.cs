@@ -21,6 +21,7 @@ public sealed partial class AgentService
     }
 
     internal bool InSession => Volatile.Read(ref _runner) is not null;
+    internal Guid? CurrentSessionId => Volatile.Read(ref _runner)?.Id;
     internal void SuspendRemoteInput(bool suspend) => _input.SuspendForLocalQuestion(suspend);
     internal string? OwnerSid => _config.OwnerSid;
     internal string SwitchDeviceName => _options.DeviceName;

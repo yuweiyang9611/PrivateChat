@@ -82,7 +82,7 @@ internal static class AgentServiceHost
                 DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null),
                 AskBeforeActive: login => SwitchDecision.AskBeforeActive(dev is null ? InstallTransaction.ReadOwner() : agent!.OwnerSid, login?.Sid),
                 ConsoleIdentity: Identity,
-                Authenticated: (config, server) => HandoverImport.ConfirmConnection(config, server, dev));
+                RecordConnection: (config, server, accepted) => HandoverImport.RecordConnection(config, server, dev, accepted));
             ConsoleLogin Identity(uint session)
             {
 #if DEBUG

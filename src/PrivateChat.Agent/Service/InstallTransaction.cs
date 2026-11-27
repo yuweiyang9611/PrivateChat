@@ -26,12 +26,14 @@ internal sealed class InstallTransaction
     public bool Handover { get; init; }
     public bool Uninstall { get; init; }
     public bool Deleting { get; set; }
+    public bool DeletionPending { get; set; }
     public bool StopAttempted { get; set; }
     public bool MachineSettings { get; set; }
     public bool ChangingService { get; set; }
     public bool ChangingImage { get; set; }
     public bool PublishedForStart { get; set; }
     public string? RestoredData { get; set; }
+    public bool RestoredApps { get; set; }
     public bool RestoreBlocked { get; set; }
     public bool ReadyToResume { get; set; }
     public bool UnsafeImageRestored { get; set; }
@@ -149,18 +151,18 @@ internal sealed class InstallTransaction
         return key?.GetValue(id.ToString("N")) as int?;
     }
 
-    internal static TransferProof? Proof(Guid id)
+    internal static TransferProof? Proof(Guid id, bool currentOnly = true)
     {
         using var key = OpenRead(Public);
         var name = id.ToString("N");
-        if (key is null || (key.GetValue("Latest") as string != name && key.GetValue("Pending") as string != name)) return null;
+        if (key is null || currentOnly && key.GetValue("Latest") as string != name && key.GetValue("Pending") as string != name) return null;
         return key.GetValue(name + ".proof") is string text ? JsonSerializer.Deserialize<TransferProof>(text) : null;
     }
 
-    internal static void Confirm(TransferProof proof) => Locked(proof.Transaction, () =>
+    internal static void RecordAuthentication(TransferProof proof, bool accepted) => Locked(proof.Transaction, () =>
     {
-        if (Proof(proof.Transaction) == proof && Outcome(proof.Transaction) == InstallerExit.Ok)
-            Set(Public, proof.Transaction.ToString("N") + ".proof", JsonSerializer.Serialize(proof with { Accepted = true }));
+        if (Proof(proof.Transaction, currentOnly: false) == proof && Outcome(proof.Transaction) == InstallerExit.Ok)
+            Set(Public, proof.Transaction.ToString("N") + ".proof", JsonSerializer.Serialize(proof with { Accepted = accepted, Rejected = !accepted }));
         return true;
     });
 

@@ -18,7 +18,7 @@ internal sealed class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
-    string logDir, uint? approvedConsole = null, Func<ConsoleLogin, Task<bool>>? askConsole = null) : ISessionHost
+    string logDir, uint? approvedConsole = null, Func<ConsoleLogin, Task<ConsoleLogin?>>? askConsole = null) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -92,7 +92,8 @@ internal sealed class WorkerSessionHost(
         switch (cmd)
         {
             case "askConsole":
-                return new JsonObject { ["accepted"] = askConsole is not null && await askConsole(PipePeer.Body<ConsoleLogin>(message)) };
+                var login = askConsole is null ? null : await askConsole(PipePeer.Body<ConsoleLogin>(message));
+                return new JsonObject { ["accepted"] = login is not null, ["login"] = login is null ? null : PipePeer.With(login) };
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
@@ -128,16 +129,17 @@ internal sealed class WorkerSessionHost(
         await _cts.CancelAsync();
         try { await _run; }
         catch (Exception) { }
+        if (_peer is { } p) await p.Channel.DisposeAsync();
         if (_process is { } process)
         {
             if (!process.WaitForExit(5000))
             {
                 AgentLog.Warn($"远程 {request.SessionId}：工作进程 {process.Id} 5 秒没退出，结束它");
-                process.Kill();
+                if (!process.Kill()) AgentLog.Warn("原来的工作进程无法结束，暂时不能开始新的远程。");
+                await process.WaitForExitAsync(CancellationToken.None);
             }
             process.Dispose();
         }
-        if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
         _cts.Dispose();
     }

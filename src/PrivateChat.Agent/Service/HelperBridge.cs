@@ -182,6 +182,7 @@ internal sealed class HelperBridgeUi : IAgentUi
             catch (Exception ex) when (ex is IOException or TimeoutException or PipeCallException)
             {
                 AgentLog.Warn($"同意窗口没有回答（{ex.GetType().Name}）");
+                if (ex is PipeCallException && PeerIn(session) == peer) return null;
                 await changed.WaitAsync(ct);
             }
         }

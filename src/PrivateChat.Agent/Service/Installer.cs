@@ -50,8 +50,8 @@ internal static partial class Installer
         if (args is ["--recover-install", var attempt] && Guid.TryParseExact(attempt, "N", out var id))
         {
             if (!elevated) return InstallerExit.NotElevated;
-            using var guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false);
-            if (InstallTransaction.Read() is { Handover: true, Service.Registered: false } abandoned &&
+            using var guard = SafeDirectory.TransactionLock(Guid.Empty);
+            if (InstallTransaction.Read() is { } abandoned && (abandoned.DeletionPending || abandoned is { Handover: true, Service.Registered: false }) &&
                 abandoned.Id == id && InstallTransaction.Outcome(id) != InstallerExit.Ok) RecoverPrevious(AgentLog.Info);
             return ServiceControl.Registered(Name) ? InstallerExit.HandoverFailed : InstallerExit.Ok;
         }
@@ -119,6 +119,7 @@ internal static partial class Installer
                     return ex is HandoverException error ? error.Code : InstallerExit.Failed;
                 }
             case "--configure":
+                RecoverExpiredPreflight();
                 using (var form = new ConfigureForm())
                 {
                     Application.Run(form);
@@ -406,17 +407,16 @@ internal static partial class Installer
         if (RecoverPrevious(messages.Add)) return string.Join(Environment.NewLine, messages.Append("已卸载。"));
         var journal = Capture(InstalledService.Capture(), Guid.NewGuid(), false, uninstall: true);
         journal.Begin();
-        bool deletionAccepted = false;
         try
         {
             journal.Service.Stop(() => { journal.StopAttempted = true; journal.Save(); });
             journal.Deleting = true;
             journal.Save();
-            if (journal.Service.Registered) ServiceControl.Delete(Name, () => deletionAccepted = true);
+            if (journal.Service.Registered) DeleteRegistration(journal);
         }
         catch
         {
-            if (!deletionAccepted)
+            if (!journal.DeletionPending)
             {
                 journal.Deleting = false;
                 journal.Save();

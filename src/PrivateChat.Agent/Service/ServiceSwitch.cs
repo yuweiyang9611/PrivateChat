@@ -64,21 +64,27 @@ internal static class ServiceSwitch
         catch (Win32Exception) { return false; }
     }
 
-    internal static TransferProof? Proof(Guid id)
+    internal static TransferProof? Proof(Guid id, bool currentOnly = true)
     {
 #if DEBUG
         if (ServiceDeviceMarker.TestDirectory is { } state)
         {
             var latest = Path.Combine(state, "latest");
-            if (!File.Exists(latest) || File.ReadAllText(latest) != id.ToString("N")) return null;
+            if (currentOnly && (!File.Exists(latest) || File.ReadAllText(latest) != id.ToString("N"))) return null;
             var path = Path.Combine(state, id.ToString("N") + ".proof");
             return File.Exists(path) ? System.Text.Json.JsonSerializer.Deserialize<TransferProof>(File.ReadAllText(path)) : null;
         }
 #endif
-        return InstallTransaction.Proof(id);
+        return InstallTransaction.Proof(id, currentOnly);
     }
 
-    internal static bool ServiceInstalled() => SwitchRules.Retire(Registered() == true, Pending());
+    internal static bool Stopped()
+    {
+#if DEBUG
+        if (ServiceDeviceMarker.TestDirectory is not null) return !Running();
+#endif
+        return ServiceControl.State(ServicePaths.ServiceName) == ServiceControl.Stopped;
+    }
 
     internal static async Task<HandoverResult> RunAsync(Func<Task<HandoverPayload>> provide, IProgress<string> progress,
         nint ownerHwnd, CancellationToken ct, string? devDirectory = null, Action<Attempt>? identified = null, Func<HandoverPreview>? preview = null,
@@ -169,6 +175,7 @@ internal static class ServiceSwitch
             if (!code.HasValue) return false;
             if (code == InstallerExit.Ok)
             {
+                if (Proof(id) is { Kind: "adopt" } proof && (proof.Rejected || Stopped())) return true;
                 confirmationWait ??= Stopwatch.StartNew();
                 if (confirmationWait.Elapsed >= TimeSpan.FromSeconds(30)) return true;
             }

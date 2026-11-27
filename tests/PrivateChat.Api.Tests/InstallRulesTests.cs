@@ -314,13 +314,14 @@ public sealed class InstallRulesTests
         Assert.Equal(message, InstallerExit.Message(code));
     }
     [Theory]
-    [InlineData(null, false)]
-    [InlineData("foreign", false)]
-    [InlineData("original", true)]
-    [InlineData("stage", true)]
-    [InlineData("restored", true)]
-    public void Boot_checks_the_journaled_directory_identity(string? current, bool expected) =>
-        Assert.Equal(expected, RecoveryRules.PublicTree(current, "original", "stage", "restored"));
+    [InlineData(null, null, false)]
+    [InlineData("foreign", null, false)]
+    [InlineData("stage", null, false)]
+    [InlineData("original", null, true)]
+    [InlineData("original", "restored", false)]
+    [InlineData("restored", "restored", true)]
+    public void Boot_checks_the_exact_rollback_directory(string? current, string? restored, bool expected) =>
+        Assert.Equal(expected, RecoveryRules.RestoredTree(current, "original", restored));
     [Theory]
     [InlineData(99, true)]
     [InlineData(100, false)]
