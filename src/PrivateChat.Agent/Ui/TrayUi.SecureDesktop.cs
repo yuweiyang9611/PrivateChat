@@ -7,7 +7,7 @@ public sealed partial class TrayUi
 {
     private ToolStripMenuItem? _secureMenu;
 
-    private void AddSecureDesktopMenu(ContextMenuStrip menu)
+    private void AddSecureDesktopMenu(ContextMenuStrip menu, ToolStripItem before)
     {
         _secureMenu = new ToolStripMenuItem("锁屏和管理员确认时的远程…");
         _secureMenu.Click += (_, _) =>
@@ -15,7 +15,7 @@ public sealed partial class TrayUi
             try { Process.Start(new ProcessStartInfo(ServicePaths.ProgramExe, "--secure-desktop") { UseShellExecute = true }); }
             catch (Exception ex) { MessageBox.Show($"打不开设置：{ex.Message}", "PrivateChat 远程协助"); }
         };
-        menu.Items.Add(_secureMenu);
+        menu.Items.Insert(menu.Items.IndexOf(before), _secureMenu);
     }
 
     internal void ShowSecureCeiling(int ceiling) => Ui(() =>

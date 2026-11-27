@@ -52,8 +52,9 @@ internal sealed partial class WorkerSessionHost
     {
         if (owner is not { Length: > 0 } || consoleIdentity is null || askConsole is null) return true;
         var login = consoleIdentity(_session);
-        if (login.Sid is not { Length: > 0 }) return true;
-        if (string.Equals(login.Sid, owner, StringComparison.OrdinalIgnoreCase) || (_approvedLogin is { } approved && approved.Authorizes(login))) return true;
+        // 账户和登录时间都查不到 = 这个会话里没人登录（登录界面）：和以前一样不问，画面照跟进线的规矩（没有确定的登录不放行）
+        var loggedOn = login.Sid is { Length: > 0 } || login.Logon is not null;
+        if (SwitchDecision.ConsoleLoginAllowed(owner, login, _approvedLogin, loggedOn)) return true;
         // 问着的、没答应的（正在结束）：不再问；答应过别的一次登录、现在又换了：再问
         if (_consoleQuestion is { } asking && (!asking.Answer.IsCompletedSuccessfully || asking.Answer.Result is null)) return false;
         _consoleQuestion = (login, AskConsoleAsync(login));

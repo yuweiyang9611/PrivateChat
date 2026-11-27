@@ -9,6 +9,14 @@ internal static class SwitchDecision
     internal static bool AskBeforeActive(string? owner, string? consoleUser) =>
         !string.IsNullOrEmpty(owner) && consoleUser is not null && !string.Equals(owner, consoleUser, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 远程进行中，电脑前现在这一次登录能不能接着看：没人登录、没有记下归属账户、就是归属账户、就是答应过的那一次登录（账户和登录时间都对上）才能；
+    /// 有人登录却查不到是谁、别的账户，都要先问（工作进程的 LoginProbe 和服务的 WorkerSessionHost 用的是这同一条）。
+    /// </summary>
+    internal static bool ConsoleLoginAllowed(string? owner, ConsoleLogin login, ConsoleLogin? approved, bool loggedOn) =>
+        !loggedOn || string.IsNullOrEmpty(owner)
+        || string.Equals(login.Sid, owner, StringComparison.OrdinalIgnoreCase) || approved?.Authorizes(login) == true;
+
     internal static string InstallPrompt(string server, IReadOnlyList<string> accounts, string? controller, string instructions)
     {
         var lines = new List<string> { $"服务器：{server}", "装好后，家人可以按这台电脑的设置，在弹出管理员确认或锁屏时帮忙。", instructions };

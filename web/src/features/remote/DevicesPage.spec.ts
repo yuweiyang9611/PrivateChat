@@ -54,6 +54,17 @@ it('按上报的运行方式显示服务标签，在线时只给能管理的按�
     await nextTick()
     expect(tag()).toBeNull()
     expect(hint()).toBeNull()
+
+    // 合并后的功能清单：系统服务报 sas，按用户运行的报 serviceSwitch，别的名字不影响提示
+    devices.value = [{ ...fixture, agentMode: 'service', agentFeatures: ['sas'] }]
+    await nextTick()
+    expect(tag()?.textContent).toBe('系统服务')
+    expect(hint()).toBeNull()
+
+    devices.value = [{ ...fixture, agentMode: 'user', agentFeatures: ['sas', 'serviceSwitch', 'later-feature'] }]
+    await nextTick()
+    await vi.waitFor(() => expect(tag()).toBeNull())
+    expect(hint()?.textContent).toContain('装成系统服务')
   } finally {
     app.unmount()
     root.remove()

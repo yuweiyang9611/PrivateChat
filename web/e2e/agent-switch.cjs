@@ -331,11 +331,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       const id = await confirm(await until(() => read(path.join(paired, 'device-code.txt')), '设备码'))
       const row = await online(id)
       check('服务配对后在线，标记是新设备的编号', row.id === id && await until(() => marker(paired) === id, '设备编号'))
-      const schema = read(path.join(root, 'web/src/api/schema.d.ts'))
-      const contracts = read(path.join(root, 'src/PrivateChat.Contracts/RemoteControl.cs'))
-      const hasMode = 'agentMode' in row || /\bagentMode\??:/.test(schema) || /\bAgentMode\b/.test(contracts)
-      if (hasMode) check('网页 API 报告系统服务模式', row.agentMode === 'service')
-      else { console.log('SKIP  此版本的设备 API 没有 agentMode'); results.push({ name: 'agentMode', skipped: true }) }
+      check('网页 API 报告系统服务模式', row.agentMode === 'service')
       await stop(first.proc)
       await until(async () => (await deviceList()).some(d => d.id === id && !d.online), '原来的设备离线')
 
@@ -359,7 +355,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
         && read(configPath) === previous && marker(paired) === id)
       await stop(other.proc)
       await require('./agent-switch-move.cjs')({ work, base, start, stop, until, check, api, confirm, online, deviceList,
-        read, cliDirs, results, hasMode, signal, cookie })
+        read, cliDirs, results, signal, cookie })
       const installed = await cli(cliDir, '')
       const cliId = await confirm(await until(() => read(path.join(cliDir, 'device-code.txt')), '命令行设备码'))
       await online(cliId)
@@ -375,9 +371,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
         && await until(() => marker(serviceDir) === serviceId, '首次运行的服务标记')
         && !read(path.join(userDir, 'device-code.txt')) && !read(path.join(userDir, 'config.json'))
         && !fs.existsSync(path.join(userDir, 'autostart-initialized')))
-      if ('agentMode' in serviceRow || /\bagentMode\??:/.test(schema) || /\bAgentMode\b/.test(contracts))
-        check('首次安装后网页 API 报告系统服务模式', serviceRow.agentMode === 'service')
-      else { console.log('SKIP  此版本的设备 API 没有 agentMode'); results.push({ name: 'firstRunAgentMode', skipped: true }) }
+      check('首次安装后网页 API 报告系统服务模式', serviceRow.agentMode === 'service')
 
       const fallbackDir = path.join(work, 'first-run-fallback')
       const failedServiceDir = path.join(work, 'first-run-failed-service')

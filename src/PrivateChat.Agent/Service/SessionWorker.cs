@@ -375,22 +375,27 @@ internal static class SessionWorker
     private sealed class LoginProbe(IDesktopProbe desktop, uint session, string owner, ConsoleLogin? approved,
         PipePeer peer, CancellationToken stop, Action refuse) : IDesktopProbe
     {
+        private readonly Lock _gate = new();
         private ConsoleLogin? _approved = approved;
         private Task<ConsoleLogin?>? _answer;
 
+        // desktop-watch 和声音线程都会来看（拿着 _gate 读写答复）
         public DesktopSnapshot Snapshot()
         {
             var snapshot = desktop.Snapshot();
             if (!snapshot.LoggedOn || !snapshot.OwnSessionIsConsole) return snapshot;
             var login = new ConsoleLogin(ConsoleSession.UserSid(session), ConsoleSession.Info(session).LogonTime);
-            if (_answer is { IsCompleted: true } done)
+            lock (_gate)
             {
-                _approved = _answer.Result;
-                if (_approved is null) return snapshot with { Name = null, Locked = null, ConnectActive = null };
-                _answer = null;
+                if (_answer is { IsCompletedSuccessfully: true } done)
+                {
+                    _approved = done.Result;
+                    if (_approved is null) return snapshot with { Name = null, Locked = null, ConnectActive = null };
+                    _answer = null;
+                }
+                if (_answer is null && SwitchDecision.ConsoleLoginAllowed(owner, login, _approved, loggedOn: true)) return snapshot;
+                _answer ??= Ask(login);
             }
-            if (_answer is null && (login.Sid == owner || login.Authorizes(_approved))) return snapshot;
-            _answer ??= Ask(login);
             return snapshot with { Name = null, Locked = null, ConnectActive = null };
         }
 

@@ -185,6 +185,27 @@ public sealed class SwitchDecisionTests
         Assert.Equal(ask, SwitchDecision.AskBeforeActive(owner, console));
 
     [Fact]
+    public void A_running_session_keeps_the_console_only_for_the_owner_or_the_approved_logon()
+    {
+        var logon = new DateTime(2026, 11, 27, 8, 0, 0, DateTimeKind.Utc);
+        var other = new ConsoleLogin("S-1-5-21-9-9-9-1002", logon);
+        const string owner = "S-1-5-21-1-2-3-1001";
+        // 没记下归属账户（没切换过的电脑、开发模式）、没人登录：不问
+        Assert.True(SwitchDecision.ConsoleLoginAllowed(null, other, null, loggedOn: true));
+        Assert.True(SwitchDecision.ConsoleLoginAllowed("", other, null, loggedOn: true));
+        Assert.True(SwitchDecision.ConsoleLoginAllowed(owner, new ConsoleLogin(null, null), null, loggedOn: false));
+        // 有人登录却查不到是谁：要问
+        Assert.False(SwitchDecision.ConsoleLoginAllowed(owner, new ConsoleLogin(null, null), null, loggedOn: true));
+        // 归属账户（不分大小写），哪一次登录都行
+        Assert.True(SwitchDecision.ConsoleLoginAllowed("s-1-5-21-1-2-3-1001", new ConsoleLogin(owner, null), null, loggedOn: true));
+        // 别的账户：只有答应过的那一次登录才行；同一个账户换了一次登录、或者查不到登录时间，都要再问
+        Assert.False(SwitchDecision.ConsoleLoginAllowed(owner, other, null, loggedOn: true));
+        Assert.True(SwitchDecision.ConsoleLoginAllowed(owner, other, other, loggedOn: true));
+        Assert.False(SwitchDecision.ConsoleLoginAllowed(owner, other with { Logon = logon.AddMinutes(5) }, other, loggedOn: true));
+        Assert.False(SwitchDecision.ConsoleLoginAllowed(owner, other with { Logon = null }, other with { Logon = null }, loggedOn: true));
+    }
+
+    [Fact]
     public void Confirmation_names_destination_accounts_and_the_session_that_will_end()
     {
         var text = SwitchDecision.InstallPrompt("https://example.invalid/home", ["甲", "乙"], "家人", "请点是。");

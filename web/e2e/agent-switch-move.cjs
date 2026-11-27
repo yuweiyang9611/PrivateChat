@@ -5,7 +5,7 @@ const { setTimeout: sleep } = require('node:timers/promises')
 const { startEntry } = require('./agent-update.cjs')
 
 module.exports = async function moving({ work, base, start, stop, until, check, api, confirm, online, deviceList,
-  read, cliDirs, results, hasMode, signal, cookie }) {
+  read, cliDirs, results, signal, cookie }) {
   const proxy = await startEntry(base)
   const resumeDirs = []
   let browser, releaseManifest
@@ -91,8 +91,7 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
     check('同一设备保留 PIN、免同意名单，交接完成后清理 A', saved(f) && row.hasPin && row.trusted
       && row.trustedControllers.includes(original.ownerId) && configured.trustedControllers.includes(original.ownerId)
       && ids === (await deviceList()).map(d => d.id).sort().join() && !!left && !!joined && left <= joined)
-    if (hasMode || 'agentMode' in row) check('移交后的设备报告系统服务模式', row.agentMode === 'service')
-    else { console.log('SKIP  设备 API 尚无 agentMode'); results.push({ name: '移交后的 agentMode', skipped: true }) }
+    check('移交后的设备报告系统服务模式', row.agentMode === 'service')
     let stable = true
     for (let i = 0; i < 20; i++) {
       await sleep(1000, undefined, { signal })
@@ -121,7 +120,7 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
       const userRow = await online(other.id)
       check('按用户运行时只在入口开放时上报 serviceSwitch（' + choice + '）',
         log(other.user).includes('上报安装入口：' + (expected ? 'serviceSwitch' : '无'))
-        && (!hasMode || userRow.agentFeatures?.includes('serviceSwitch') === expected))
+        && userRow.agentMode === 'user' && userRow.agentFeatures?.includes('serviceSwitch') === expected)
       await api('PATCH', '/api/devices/' + other.id, { pin: '246810' })
       other.go()
       await done(other)

@@ -9,7 +9,8 @@ namespace PrivateChat.Agent.Service;
 /// 管理管道（\\.\pipe\PrivateChat.Agent.Admin）：安装程序、"重新设置"（--configure）、卸载程序跟服务说话的地方。
 /// 只有 SYSTEM 和提权后的管理员能连（DACL 里的 Administrators 只对提权后的令牌生效；连上后还以对方身份再核对一次是不是提权的管理员）。
 /// 服务器地址决定服务装哪个版本、以 SYSTEM 跑什么，所以只能从这里改。命令：
-///   status → {version, state}；setup {text} → 换成这个配置串（重新登记设备码）。
+///   status → {version, state, ceiling}；setup {text} → 换成这个配置串（核对、保存好才回 {saved}）；
+///   getSecureDesktop → {ceiling, sasAllowed}；setSecureDesktop {ceiling} → 存本机上限，回 {ceiling, propagated}。
 /// 一次只处理一个连接；名字被别人先占了（服务重启的空档里）建不起来就过一会儿再试，不让服务崩。
 /// </summary>
 internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, SecureDesktopSettings settings, Func<PrivateChat.Contracts.Remote.SecureDesktopLevel, Task> changed)

@@ -55,7 +55,6 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             });
 
         var menu = new ContextMenuStrip { Font = BodyFont };
-        if (serviceMode) AddSecureDesktopMenu(menu);
         _showCode.Click += (_, _) => _codeForm?.ShowAndActivate();
         _showProblem.Click += (_, _) => _problemForm?.ShowAndActivate();
         _disconnect.Click += (_, _) => DisconnectRequested?.Invoke();
@@ -87,7 +86,9 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         _checkUpdate.Visible = !serviceMode;
         menu.Items.AddRange([_status, new ToolStripSeparator(), _showCode, _showProblem, _disconnect, _autostart, _checkUpdate, setup, logs, new ToolStripSeparator(), exit]);
 
+        // 两种界面各多一项，都放在"重新设置"前面：按用户运行的有"装成系统服务…"（在"检查更新"后面），系统服务的有锁屏和管理员确认的设置
         AddInstallService(menu, serviceMode);
+        if (serviceMode) AddSecureDesktopMenu(menu, before: setup);
         _tray = new NotifyIcon { Icon = _icons[AgentState.Connecting], Text = "PrivateChat 远程协助", ContextMenuStrip = menu, Visible = true };
         _tray.DoubleClick += (_, _) =>
         {
