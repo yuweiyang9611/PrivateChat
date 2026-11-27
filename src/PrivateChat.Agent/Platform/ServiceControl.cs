@@ -51,6 +51,12 @@ internal static class ServiceControl
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { return false; }
     }
 
+    internal static bool MarkedForDeletion(string name)
+    {
+        try { _ = Registered(name); return false; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == Native.ERROR_SERVICE_MARKED_FOR_DELETE) { return true; }
+    }
+
     internal static void SetStartType(string name, uint startType, string? image = null)
     {
         using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);

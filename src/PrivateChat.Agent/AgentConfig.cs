@@ -18,13 +18,19 @@ public sealed class AgentConfig
     public Guid? DeviceId { get; set; }
     public Guid? Adoption { get; set; }
     public Guid? RetiredSession { get; set; }
-    public HashSet<Guid>? PendingEnds { get; set; }
+    public List<Guid>? PendingEnds { get; set; }
+    internal const int MaxPendingEnds = 128;
 
     internal bool MustEnd(Guid id) => RetiredSession == id || PendingEnds?.Contains(id) == true;
 
     internal void RememberEnd(Guid id)
     {
-        if (RetiredSession is { } previous && previous != id) (PendingEnds ??= []).Add(previous);
+        PendingEnds?.Remove(id);
+        if (RetiredSession is { } previous && previous != id)
+        {
+            (PendingEnds ??= []).Add(previous);
+            if (PendingEnds.Count > MaxPendingEnds) PendingEnds.RemoveAt(0);
+        }
         RetiredSession = id;
     }
 
@@ -75,7 +81,14 @@ public sealed class AgentConfig
         }
     }
 
-    internal static AgentConfig Parse(string text) => JsonSerializer.Deserialize<AgentConfig>(text) ?? throw new JsonException("配置是空的");
+    internal static AgentConfig Parse(string text)
+    {
+        var config = JsonSerializer.Deserialize<AgentConfig>(text) ?? throw new JsonException("配置是空的");
+        if (config.PendingEnds is { } pending)
+            config.PendingEnds = pending.Where(id => id != Guid.Empty && id != config.RetiredSession)
+                .Distinct().TakeLast(MaxPendingEnds).ToList();
+        return config;
+    }
 
     internal void Save(Stream file) => JsonSerializer.Serialize(file, this, Json);
 

@@ -27,7 +27,7 @@ internal sealed record AgentHooks(
     Func<SecureDesktopLevel>? LocalCeiling = null,
     Action<Guid?>? DeviceChanged = null,
     Func<Service.ConsoleLogin?, bool>? AskBeforeActive = null,
-    Action<AgentConfig, ServerInfo>? Authenticated = null,
+    Func<AgentConfig, ServerInfo, bool, bool>? RecordConnection = null,
     Func<uint, Service.ConsoleLogin>? ConsoleIdentity = null);
 
 /// <summary>启动参数（Program 解析命令行）。</summary>
@@ -150,7 +150,7 @@ public sealed partial class AgentService
         using var stopUpdates = ct.Register(() => _stopping.Cancel());
         if (_updateStatus is not null)
         {
-            if (_config.HasServer && _config.DeviceId is { } device && _config.DeviceToken.Length > 0)
+            if (!AdoptionRejected && _config.HasServer && _config.DeviceId is { } device && _config.DeviceToken.Length > 0)
                 _updateStatus.Connected(device, ServerFromConfig());
             _ = Task.Run(() => _updateStatus.RunAsync(ct));
         }
@@ -203,6 +203,13 @@ public sealed partial class AgentService
                     finally { _gate.Release(); }
                     if (changedServer) NotifyDeviceChanged(null);
                 }
+                if (AdoptionRejected)
+                {
+                    _updateStatus?.Forget();
+                    if (_updateSettings is { } settings) await settings.CancelAsync();
+                    _ui.SetState(AgentState.NeedsSetup, "服务器没有接受这次交接的配对，请在本机重新设置。");
+                    await Task.Delay(Timeout.Infinite, reset.Token);
+                }
                 if (_config.DeviceToken.Length == 0)
                 {
                     await RegisterAsync(reset.Token);
@@ -245,6 +252,9 @@ public sealed partial class AgentService
     }
 
     // ---- 自动升级 ----
+
+    private bool AdoptionRejected => _hooks.RecordConnection is not null && _config.Adoption is { } adoption &&
+        Service.ServiceSwitch.Proof(adoption, currentOnly: false)?.Rejected == true;
 
     private async Task RequestSetupAsync()
     {
@@ -358,6 +368,7 @@ public sealed partial class AgentService
             {
                 if (_updating) return new(UpdateOutcome.Restarting, RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。");
                 if (!_config.HasServer) return new(UpdateOutcome.Deferred, "请先设置服务器，再检查更新。");
+                if (AdoptionRejected) return new(UpdateOutcome.Deferred, "请在本机重新设置。");
                 if (_updateSettings is null) return new(UpdateOutcome.Deferred, "正在重新设置服务器，请设置后再检查更新。");
                 settings = _updateSettings.Token;
                 // 版本清单和安装包只需服务器地址与 Access 凭据。
@@ -633,8 +644,9 @@ public sealed partial class AgentService
             SuspendSecureWhileReconnecting();
             return SetConnectionStateAsync(AgentState.Connecting, "网络断开，正在重新连接");
         };
-        hub.Reconnected += async _ =>
+        hub.Reconnected += async connectionId =>
         {
+            _ = DrainPendingEndsAsync(server);
             await SetConnectionStateAsync(AgentState.Online, "在线");
             await ReportAsync(hub, server);
             if (_config.DeviceId is { } id) _updateStatus?.Connected(id, server);
@@ -652,6 +664,7 @@ public sealed partial class AgentService
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
+            if (_hooks.RecordConnection?.Invoke(_config, server, false) == true) return Outcome.Retry;
             return Outcome.Revoked;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -665,6 +678,7 @@ public sealed partial class AgentService
         _lastProblem = null;
         NewConnectionAuthority();
         _hub = hub;
+        _ = DrainPendingEndsAsync(server);
         AgentLog.Info("已连接服务器，等待远程请求");
         try { _updateSignal.Release(); } catch (SemaphoreFullException) { } // 顺便查一下有没有新版本
         await SetConnectionStateAsync(AgentState.Online, "在线");
@@ -711,7 +725,8 @@ public sealed partial class AgentService
             var features = _hooks.Features is { } getFeatures ? await Task.Run(getFeatures) : [];
             await hub.InvokeAsync(AgentHubEvents.Report, new AgentReport(Version, RuntimeInformation.OSDescription, screens,
                 mode, features, (int?)_hooks.LocalCeiling?.Invoke()));
-            if (authenticated is not null && ReferenceEquals(_hub, hub)) _hooks.Authenticated?.Invoke(_config, authenticated);
+            if (authenticated is not null && ReferenceEquals(_hub, hub))
+                _hooks.RecordConnection?.Invoke(_config, authenticated, true);
 #if DEBUG
             if (_options.Headless && _hooks.Features is not null && Service.SessionWorker.TestSeamsAllowed())
                 AgentLog.Info($"上报安装入口：{(features.Contains("serviceSwitch") ? "serviceSwitch" : "无")}");
@@ -766,9 +781,21 @@ public sealed partial class AgentService
             if (DeferConsentReplay(request)) return;
             ClearLocalConsent();
             _ = DetachRunner(); // 服务端保证旧的已经结束
-            if (!await _teardown.WaitForReplacementAsync(request.SessionId, _gate, () =>
-                !_updating && _runner is null && ReferenceEquals(_server, connected) &&
-                !_ended.Contains(request.SessionId) && !_config.MustEnd(request.SessionId))) return;
+            try
+            {
+                if (!await _teardown.WaitForReplacementAsync(request.SessionId, _gate, () =>
+                    !_updating && _runner is null && ReferenceEquals(_server, connected) &&
+                    !_ended.Contains(request.SessionId) && !_config.MustEnd(request.SessionId))) return;
+            }
+            catch (TimeoutException)
+            {
+                const string message = "原来的远程还没有结束，请稍后再连接。";
+                AgentLog.Warn(message);
+                _ui.SetState(AgentState.Online, message);
+                SavePendingEnd(request.SessionId);
+                _ = EndRetiredSessionAsync(connected, request.SessionId);
+                return;
+            }
             ClearLocalConsent(); // 等旧的收掉时让出过 _gate
             if (request.Active && (console is null || !_hooks.AskBeforeActive!(principal)))
             {
@@ -812,6 +839,11 @@ public sealed partial class AgentService
         }
         catch (OperationCanceledException)
         {
+            answer = null;
+        }
+        catch (Exception ex) when (request.Active)
+        {
+            AgentLog.Warn($"没有收到本机同意（{ex.GetType().Name}）");
             answer = null;
         }
         if (request.Active)
@@ -887,6 +919,7 @@ public sealed partial class AgentService
             {
                 AgentLog.Info($"远程会话结束：{reason}");
                 MarkEnded(runner.Id);
+                if (_hooks.SessionFactory is not null && reason is not ("ended" or "stopped")) SavePendingEnd(runner.Id);
                 drain = DetachRunner();
                 stoppedHere = true;
             }
@@ -895,20 +928,12 @@ public sealed partial class AgentService
         {
             _gate.Release();
         }
-        await drain;
         // 这边自己出的问题（采集失败、连不上）：告诉服务器结束，别让控制端干等 30 秒，记录里也是真实原因
         if (stoppedHere && reason is not ("ended" or "stopped") && _server is { } server)
         {
-            try
-            {
-                using var api = new ServerApi(server);
-                await api.EndAsync(runner.Id, CancellationToken.None);
-            }
-            catch (Exception ex)
-            {
-                AgentLog.Warn($"通知服务器结束会话失败：{ex.Message}");
-            }
+            await EndRetiredSessionAsync(server, runner.Id);
         }
+        await drain;
     }
 
     private void MarkEnded(Guid id)
@@ -926,6 +951,7 @@ public sealed partial class AgentService
         try
         {
             MarkEnded(sessionId);
+            AcknowledgeEnd(sessionId);
             _submitted.Forget(sessionId);
             if (_consentFor == sessionId) _consent?.Cancel();
             if (_runner?.Id == sessionId)
@@ -965,8 +991,8 @@ public sealed partial class AgentService
         {
             _gate.Release();
         }
-        await drain;
         if (id is { } sessionId && server is not null) await EndRetiredSessionAsync(server, sessionId);
+        await WaitForStopAsync(drain);
     }
 
     private async Task SetConnectionStateAsync(AgentState state, string detail)
@@ -1004,7 +1030,14 @@ public sealed partial class AgentService
         {
             _gate.Release();
         }
-        await drain;
+        await WaitForStopAsync(drain);
+    }
+
+    private async Task WaitForStopAsync(Task drain)
+    {
+        if (_hooks.SessionFactory is null) { await drain; return; }
+        try { await drain.WaitAsync(RunnerTeardown.StopTimeout); }
+        catch (TimeoutException) { AgentLog.Warn("原来的工作进程还没有退出。"); }
     }
 
     private void RefreshSessionFeatures()

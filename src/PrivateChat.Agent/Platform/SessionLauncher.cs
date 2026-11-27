@@ -242,10 +242,7 @@ internal sealed class LaunchedProcess(int id, SafeProcessHandle handle) : IDispo
         while (!WaitForExit(200)) ct.ThrowIfCancellationRequested();
     }, ct);
 
-    public void Kill()
-    {
-        if (!HasExited) Native.TerminateProcess(Handle, 1);
-    }
+    public bool Kill() => HasExited || Native.TerminateProcess(Handle, 1) || HasExited;
 
     public void Dispose() => Handle.Dispose();
 

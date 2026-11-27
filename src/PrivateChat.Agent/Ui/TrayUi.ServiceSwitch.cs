@@ -53,7 +53,10 @@ public sealed partial class TrayUi
         var address = FirstRunRules.SetupAddress(config.ServerUrl);
         var accounts = await Task.Run(OtherAccounts, ct);
         var elevation = Elevation.Current();
-        // 问"会断开，继续吗？"到切换结束：远程的键鼠先停下（拿着 using，提前返回、出错都会恢复）
+        var session = agent.CurrentSessionId;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        // 问"会断开，继续吗？"到切换结束：远程的键鼠先停下（拿着 using，提前返回、出错都会恢复；几个叠着时最后一个结束才恢复）
         using var suspended = agent.SuspendRemoteInput();
         if (!SwitchDecision.CanOffer(elevation == ElevationKind.Full, agent.InSession))
         {
@@ -64,11 +67,12 @@ public sealed partial class TrayUi
         var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnIdle(object? sender, EventArgs args) => drained.TrySetResult();
         Application.Idle += OnIdle;
-        try { await drained.Task.WaitAsync(ct); }
+        try { await drained.Task.WaitAsync(deadline.Token); }
+        catch (OperationCanceledException) { return; }
         finally { Application.Idle -= OnIdle; }
         var prompt = SwitchDecision.InstallPrompt(address, accounts, _controller, FirstRunRules.Choice(elevation).Instructions);
-        if (MessageBox.Show(prompt, "装成系统服务", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        bool Current() => !deadline.IsCancellationRequested && session == agent.CurrentSessionId;
+        if (!Current() || !AskInstall(prompt, Current) || !Current()) return;
         var owner = _invoker.Handle;
         FirstRunOffer? refusal = null;
         var result = await Task.Run(() => coordinator.SwitchAsync(null, owner, start =>
@@ -78,6 +82,30 @@ public sealed partial class TrayUi
         }, ct), ct);
         if (!result.Committed && !_invoker.IsDisposed)
             SwitchNotice(refusal is { } reason ? FirstRunRules.Refusal(reason) : result.Message);
+    }
+
+    private bool AskInstall(string prompt, Func<bool> current)
+    {
+        using var form = new Form
+        {
+            Text = "装成系统服务", Font = BodyFont, StartPosition = FormStartPosition.CenterScreen,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(20)
+        };
+        var column = Column();
+        column.Controls.Add(Text(prompt));
+        var yes = Button("是");
+        var no = Button("否");
+        yes.DialogResult = DialogResult.Yes;
+        no.DialogResult = DialogResult.No;
+        form.AcceptButton = form.CancelButton = no;
+        column.Controls.Add(Buttons(yes, no));
+        form.Controls.Add(column);
+        form.Shown += (_, _) => no.Focus();
+        using var timer = new System.Windows.Forms.Timer { Interval = 100 };
+        timer.Tick += (_, _) => { if (!current()) form.DialogResult = DialogResult.No; };
+        timer.Start();
+        return form.ShowDialog(_invoker) == DialogResult.Yes;
     }
 
     internal static IReadOnlyList<string> Features(string dataDir, string? devDirectory = null)

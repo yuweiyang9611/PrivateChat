@@ -313,7 +313,7 @@ public sealed partial class SessionRunner : ISessionHost
         if (_telemetry is not null) _telemetryLoop = Task.Run(TelemetryLoopAsync);
     }
 
-    private void Finish(string reason) => _finished.TrySetResult(reason);
+    internal void Finish(string reason) => _finished.TrySetResult(reason);
 
     // ---- 连接 ----
 
@@ -2288,6 +2288,8 @@ public sealed partial class SessionRunner : ISessionHost
         long timestamp = 0;
         var failures = 0;
         var complained = false;
+        // 服务模式下声音和画面走同一道门（AudioDesktop：门里现在能看、还是同一段、同一种界面；别的账户登录还没答应时门是关着的），
+        // 门一变就丢掉攒着的、重新开始
         try
         {
             while (!_cts.IsCancellationRequested)

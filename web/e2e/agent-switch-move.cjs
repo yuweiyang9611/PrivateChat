@@ -159,12 +159,24 @@ module.exports = async function moving({ work, base, start, stop, until, check, 
     await until(() => {
       try { process.kill(stoppedPid, 0); return false } catch (error) { return error.code === 'ESRCH' }
     }, '开发服务进程结束')
+    const priorConnections = log(stuck.user).split('已连接服务器').length
     const restarted = stuck.launch('', { PRIVATECHAT_AGENT_TEST_SWITCH: '' })
-    await until(() => log(stuck.user).split('已连接服务器').length >= 3, '已停止的开发服务让原设备上线')
-    check('服务停止后原设备恢复上线，仍保留配对和自启', config(stuck.user).DeviceTokenProtected === stuck.sealed
+    await until(() => restarted.exitCode !== null, '服务仍有登记，普通启动退出')
+    check('没有本次交接凭证时，已停止的服务仍阻止普通启动', restarted.exitCode === 0
+      && log(stuck.user).split('已连接服务器').length === priorConnections && config(stuck.user).DeviceTokenProtected === stuck.sealed
       && fs.existsSync(path.join(stuck.user, 'autostart-enabled')) && !!txt(stuck.user, 'switch-pending.json'))
 
     await stop(restarted)
+
+    const stopped = await fixture('stopped', 'stop-before-connect')
+    resumeDirs.push(stopped.user)
+    stopped.go()
+    await done(stopped)
+    await until(() => txt(stopped.user, 'resumed') && log(stopped.user).split('已连接服务器').length >= 3,
+      '已停止的开发服务让原设备上线')
+    check('本次交接尚未联网，服务停止后原设备自行上线', (await online(stopped.id)).online
+      && config(stopped.user).DeviceTokenProtected === stopped.sealed && !!txt(stopped.user, 'switch-pending.json')
+      && fs.existsSync(path.join(stopped.user, 'autostart-enabled')))
 
     const lost = await fixture('lost', 'after-save-no-result', { PRIVATECHAT_AGENT_TEST_SWITCH_UPDATE: 'after' }, proxy.url)
     const beforeUpdate = proxy.state.manifestHits

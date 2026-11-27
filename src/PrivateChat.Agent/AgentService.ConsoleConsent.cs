@@ -60,23 +60,31 @@ public sealed partial class AgentService
         if (server is not null) await EndRetiredSessionAsync(server, request.SessionId);
     }
 
-    internal async Task<bool> AskNewLoginAsync(AgentSessionRequest request, Service.ConsoleLogin login)
+    internal async Task<Service.ConsoleLogin?> AskNewLoginAsync(AgentSessionRequest request, Service.ConsoleLogin login)
     {
         var session = SessionConsole;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         bool? answer = null;
         try
         {
-            if (session.HasValue && _ui is Service.HelperBridgeUi bridge && SameConsole(session, login))
-                answer = (await bridge.AskConsentAsync(request with { ExpiresInSeconds = 30 }, false, session.Value, deadline.Token))?.Accept;
+            if (session.HasValue && _ui is Service.HelperBridgeUi bridge)
+            {
+                while (!login.Authorizes(login) && session == Platform.ConsoleSession.ActiveId())
+                {
+                    await Task.Delay(100, deadline.Token);
+                    login = _hooks.ConsoleIdentity!(session.Value) ?? login;
+                }
+                if (login.Authorizes(login) && SameConsole(session, login))
+                    answer = (await bridge.AskConsentAsync(request with { ExpiresInSeconds = 30 }, false, session.Value, deadline.Token))?.Accept;
+            }
         }
-        catch (OperationCanceledException) { }
+        catch (Exception ex) { AgentLog.Warn($"没有收到本机同意（{ex.GetType().Name}）"); }
         ServerInfo? server;
         await _gate.WaitAsync();
         try
         {
-            if (_runner?.Id != request.SessionId) return false;
-            if (answer == true && SameConsole(session, login)) return true;
+            if (_runner?.Id != request.SessionId) return null;
+            if (!deadline.IsCancellationRequested && answer == true && SameConsole(session, login)) return login;
             SavePendingEnd(request.SessionId);
             MarkEnded(request.SessionId);
             server = _server;
@@ -85,7 +93,7 @@ public sealed partial class AgentService
         finally { _gate.Release(); }
         // 先回复工作进程，不能在它正在等待回复的管道上等它退出。
         if (server is not null) _ = EndRetiredSessionAsync(server, request.SessionId);
-        return false;
+        return null;
     }
 
     private bool SameConsole(uint? session, Service.ConsoleLogin? login) => session is null ||
@@ -108,14 +116,34 @@ public sealed partial class AgentService
             try
             {
                 MarkEnded(session);
-                if (_config.MustEnd(session))
-                {
-                    _config.AcknowledgeEnd(session);
-                    _config.Save(_options.DataDir);
-                }
+                AcknowledgeEnd(session);
             }
             finally { _gate.Release(); }
         }
         catch (Exception ex) { AgentLog.Warn($"通知服务器结束会话失败（{ex.GetType().Name}）"); }
+    }
+
+    private void AcknowledgeEnd(Guid session)
+    {
+        if (!_config.MustEnd(session)) return;
+        _config.AcknowledgeEnd(session);
+        _config.Save(_options.DataDir);
+    }
+
+    private async Task DrainPendingEndsAsync(ServerInfo server)
+    {
+        List<Guid> pending;
+        await _gate.WaitAsync();
+        try
+        {
+            pending = [.. _config.PendingEnds ?? []];
+            if (_config.RetiredSession is { } last) pending.Add(last);
+        }
+        finally { _gate.Release(); }
+        foreach (var session in pending)
+        {
+            if (!ReferenceEquals(_server, server) || _stopping.IsCancellationRequested) break;
+            await EndRetiredSessionAsync(server, session);
+        }
     }
 }

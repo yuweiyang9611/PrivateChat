@@ -204,8 +204,8 @@ internal static class RecoveryRules
 
     internal static bool MayImport(long deadline, long now) => now < deadline;
 
-    internal static bool PublicTree(string? current, string? original, string? stage, string? recovery) =>
-        current is not null && (current == original || current == stage || current == recovery);
+    internal static bool RestoredTree(string? current, string? original, string? restored) =>
+        current is not null && current == (restored ?? original);
 
     internal static bool CanBoot(bool blocked, bool restored, bool published, bool special, int? outcome) =>
         !blocked && (restored || published && (!special && outcome is null || outcome == InstallerExit.Ok));

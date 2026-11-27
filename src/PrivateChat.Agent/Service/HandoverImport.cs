@@ -114,6 +114,8 @@ internal static class HandoverImport
 #endif
             await HandoverPipe.SendResultAsync(channel, result, CancellationToken.None);
 #if DEBUG
+            if (development && SessionWorker.TestSeamsAllowed() && result.Committed &&
+                Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") == "stop-before-connect") return InstallerExit.Ok;
             if (SessionWorker.TestSeamsAllowed() && dev?.Fixture == true && result.Committed)
             {
                 // 测试端在正常启动有机会补写设备编号之前检查磁盘。
@@ -224,27 +226,29 @@ internal static class HandoverImport
         }
     }
 
-    internal static void ConfirmConnection(AgentConfig config, ServerInfo server, AgentServiceHost.DevOptions? dev)
+    internal static bool RecordConnection(AgentConfig config, ServerInfo server, AgentServiceHost.DevOptions? dev, bool accepted)
     {
         if (config.Adoption is not { } id || config.DeviceId is not { } device ||
             !HandoverPayload.MatchesDevice(server.DeviceToken, device) || !ImportRules.SameServer(config.ServerUrl, server.Url) ||
             config.DeviceToken != server.DeviceToken || config.AccessClientId != server.AccessClientId ||
-            config.AccessClientSecret != server.AccessClientSecret) return;
-        var proof = ServiceSwitch.Proof(id);
-        if (proof is not { Kind: "adopt", Accepted: false } || proof.Transaction != id || proof.DeviceId != device ||
-            !ImportRules.SameServer(proof.ServerUrl, server.Url) || ServiceSwitch.Outcome(id) != InstallerExit.Ok) return;
+            config.AccessClientSecret != server.AccessClientSecret) return false;
+        var proof = ServiceSwitch.Proof(id, currentOnly: false);
+        if (proof is not { Kind: "adopt", Accepted: false, Rejected: false } || proof.Transaction != id || proof.DeviceId != device ||
+            !ImportRules.SameServer(proof.ServerUrl, server.Url) || ServiceSwitch.Outcome(id) != InstallerExit.Ok) return false;
 #if DEBUG
         if (dev is not null && ServiceDeviceMarker.TestDirectory is { } dir)
         {
             var file = Path.Combine(dir, id.ToString("N") + ".proof");
-            File.WriteAllText(file + ".tmp", System.Text.Json.JsonSerializer.Serialize(proof with { Accepted = true }));
+            File.WriteAllText(file + ".tmp", System.Text.Json.JsonSerializer.Serialize(proof with { Accepted = accepted, Rejected = !accepted }));
             File.Move(file + ".tmp", file, true);
-            return;
+            return true;
         }
 #endif
-        if (dev is not null) return;
+        if (dev is not null) return false;
         using var self = System.Security.Principal.WindowsIdentity.GetCurrent();
-        if (self.IsSystem) InstallTransaction.Confirm(proof);
+        if (!self.IsSystem) return false;
+        InstallTransaction.RecordAuthentication(proof, accepted);
+        return true;
     }
 
     private static void Fail(Guid id, int code, HandoverPayload? payload = null) => InstallTransaction.Locked(id, () =>

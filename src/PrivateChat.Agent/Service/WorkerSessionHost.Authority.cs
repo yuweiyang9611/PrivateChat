@@ -40,12 +40,13 @@ internal sealed partial class WorkerSessionHost
 
     /// <summary>电脑前答应过的那一次登录（别的账户登录时问过、答了"是"）；开始时是请求到达时的那一次登录。拿着 _authority 读写。</summary>
     private ConsoleLogin? _approvedLogin = approvedLogin;
-    /// <summary>正在问电脑前的哪一次登录、答复。拿着 _authority 读写。</summary>
-    private (ConsoleLogin Login, Task<bool> Answer)? _consoleQuestion;
+    /// <summary>正在问（或问过）电脑前的哪一次登录、答应的是哪一次登录（null = 没答应，这次远程正在结束）。拿着 _authority 读写。</summary>
+    private (ConsoleLogin Login, Task<ConsoleLogin?> Answer)? _consoleQuestion;
 
     /// <summary>
     /// 拿着 _authority 调：现在登录在电脑前的账户能不能接着看这次远程。没有记下归属账户（开发模式、没切换过的电脑）、没人登录、
-    /// 就是归属账户、就是答应过的那一次登录：能。别的：开始问（同一次登录只问一次），问着、问完之前都不能。
+    /// 就是归属账户、就是答应过的那一次登录：能。别的：开始问（一次只问一个；查不到登录时间也算看到了，从这时起算时限），
+    /// 问着、没答应都不能。
     /// </summary>
     private bool ConsoleLoginAllowed()
     {
@@ -53,57 +54,60 @@ internal sealed partial class WorkerSessionHost
         var login = consoleIdentity(_session);
         if (login.Sid is not { Length: > 0 }) return true;
         if (string.Equals(login.Sid, owner, StringComparison.OrdinalIgnoreCase) || (_approvedLogin is { } approved && approved.Authorizes(login))) return true;
-        if (login.Logon is null) return false;
-        if (_consoleQuestion is not { } asking || asking.Login != login) _consoleQuestion = (login, AskConsoleAsync(login));
+        // 问着的、没答应的（正在结束）：不再问；答应过别的一次登录、现在又换了：再问
+        if (_consoleQuestion is { } asking && (!asking.Answer.IsCompletedSuccessfully || asking.Answer.Result is null)) return false;
+        _consoleQuestion = (login, AskConsoleAsync(login));
         return false;
     }
 
-    private async Task<bool> AskConsoleAsync(ConsoleLogin login)
+    private async Task<ConsoleLogin?> AskConsoleAsync(ConsoleLogin login)
     {
         await Task.Yield();
         AgentLog.Info($"远程 {Id}：电脑前换成了别的账户，先问电脑前的人；问着的时候这次远程什么都不放行");
-        bool accepted;
+        ConsoleLogin? accepted;
         try { accepted = await askConsole!(login); }
         catch (Exception ex)
         {
             AgentLog.Warn($"远程 {Id}：问电脑前的人出错：{ex.Message}");
-            accepted = false;
+            accepted = null;
         }
         var dropUac = false;
         lock (_authority)
         {
-            if (accepted && consoleIdentity!(_session) == login && !_closing)
+            if (accepted is { } yes && yes.Authorizes(consoleIdentity!(_session)) && !_closing)
             {
-                _approvedLogin = login;
-                if (_launchLogon != login.Logon)
+                _approvedLogin = yes;
+                if (_launchLogon != yes.Logon)
                 {
                     // 改绑到答应的这一次登录：锁屏提示、重新锁屏、Ctrl+Alt+Del 之后都对着这个人；"也允许处理管理员确认"是上一个人勾的，不再算
-                    _launchLogon = login.Logon;
+                    _launchLogon = yes.Logon;
                     dropUac = _grant.AllowUac;
                 }
                 AgentLog.Info($"远程 {Id}：电脑前的人同意了，接着远程");
             }
-            else accepted = false;
+            else accepted = null;
         }
         if (dropUac) await RestrictAsync(_grant with { AllowUac = false }, mayEnd: false);
         return accepted;
     }
 
     /// <summary>
-    /// 工作进程问"电脑前这一次登录能不能接着看"：它说的登录要和服务自己看到的一样；答案和服务自己问的是同一个（不会问两遍）。
+    /// 工作进程问"电脑前这一次登录能不能接着看"：用服务自己看到的登录，答案和服务自己问的是同一个（不会问两遍）。
+    /// 返回答应的那一次登录（工作进程按它放行），没答应是 null。
     /// </summary>
-    private async Task<bool> ConsoleLoginApprovedAsync(ConsoleLogin reported)
+    private async Task<ConsoleLogin?> ConsoleLoginApprovedAsync(ConsoleLogin reported)
     {
-        Task<bool>? answer;
+        Task<ConsoleLogin?>? answer;
         lock (_authority)
         {
-            if (owner is not { Length: > 0 } || consoleIdentity is null || askConsole is null) return false;
-            if (consoleIdentity(_session) != reported) return false;
-            if (ConsoleLoginAllowed()) return true;
+            if (owner is not { Length: > 0 } || consoleIdentity is null || askConsole is null) return null;
+            var current = consoleIdentity(_session);
+            if (!string.Equals(current.Sid, reported.Sid, StringComparison.OrdinalIgnoreCase)) return null;
+            if (ConsoleLoginAllowed()) return current;
             answer = _consoleQuestion?.Answer;
         }
-        if (answer is null || !await answer) return false;
-        lock (_authority) return consoleIdentity(_session) == reported && ConsoleLoginAllowed();
+        if (answer is null || await answer is not { } approved) return null;
+        lock (_authority) return approved.Authorizes(consoleIdentity(_session)) && ConsoleLoginAllowed() ? approved : null;
     }
 
     /// <summary>起工作进程之前：点同意的远程勾了"也允许处理管理员确认"，要是控制台现在不是勾的那个人那一次登录，就不认这个勾选。</summary>

@@ -50,6 +50,7 @@ internal sealed record WorkerStart(
 /// </summary>
 internal static class SessionWorker
 {
+    internal const string LoginRefused = "当前账户没有同意这次远程。";
     public static int Run(string pipe, int servicePid, string logDir, bool console = false)
     {
         if (console) Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -87,7 +88,7 @@ internal static class SessionWorker
                             if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
                             var startRevision = Math.Max(pendingRevision, start.GrantRevision);
                             var ui = new WorkerUi(peer!);
-                            runner = Create(start, ui, peer!, systemWorker, stop.Token);
+                            runner = Create(start, ui, peer!, systemWorker, stop.Token, () => runner!.Finish(LoginRefused));
                             ui.DesktopSequence = () => runner?.DesktopSequence ?? -1;
                             runner.HoldLock(start.LockGeneration, start.LockHeld);
                             if (lockHold is { } hold) runner.HoldLock(hold.Generation, hold.Held);
@@ -214,7 +215,7 @@ internal static class SessionWorker
         AgentLog.Warn($"查不到工作进程令牌的特权数（{Marshal.GetLastWin32Error()}）");
     }
 
-    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer, bool systemWorker, CancellationToken stop)
+    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer, bool systemWorker, CancellationToken stop, Action refuse)
     {
         var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
@@ -230,7 +231,7 @@ internal static class SessionWorker
         if (desktopFile is not null) AgentLog.Info($"测试：输入桌面按文件 {start.TestDesktopPath} 来（--test-desktop）");
         IDesktopProbe probe = desktopFile is not null ? desktopFile : pattern ? new ConstantProbe(own) : new SystemDesktopProbe(own);
         if (start.Owner is { Length: > 0 } owner)
-            probe = new LoginProbe(probe, own, owner, start.Approved, peer, stop);
+            probe = new LoginProbe(probe, own, owner, start.Approved, peer, stop, refuse);
         // 键鼠线程挂在哪个桌面上：真注入时是 DesktopFollower（这一步只认 Default，不切桌面）；键鼠只写日志、测试画面时用假的，不碰 SetThreadDesktop
         // （有假的输入桌面时，假的 attacher 也按它说现在的输入桌面叫什么）
         Func<IDesktopAttacher> attacher = dryInput is not null || pattern
@@ -372,7 +373,7 @@ internal static class SessionWorker
 
     // 在同一 Windows 会话登录的下一位用户也是一次新同意。等答复时沿用暂停画面。
     private sealed class LoginProbe(IDesktopProbe desktop, uint session, string owner, ConsoleLogin? approved,
-        PipePeer peer, CancellationToken stop) : IDesktopProbe
+        PipePeer peer, CancellationToken stop, Action refuse) : IDesktopProbe
     {
         private ConsoleLogin? _approved = approved;
         private Task<ConsoleLogin?>? _answer;
@@ -384,20 +385,26 @@ internal static class SessionWorker
             var login = new ConsoleLogin(ConsoleSession.UserSid(session), ConsoleSession.Info(session).LogonTime);
             if (_answer is { IsCompleted: true } done)
             {
-                // 问出错了（超时、管道一时不通）：下一次再问；服务那边同一次登录只问一次
-                if (done.IsCompletedSuccessfully) _approved = done.Result;
+                _approved = _answer.Result;
+                if (_approved is null) return snapshot with { Name = null, Locked = null, ConnectActive = null };
                 _answer = null;
             }
-            if (login.Sid == owner || login.Authorizes(_approved)) return snapshot;
-            if (login.Sid is { Length: > 0 } && login.Logon.HasValue)
-                _answer ??= Ask(login);
+            if (_answer is null && (login.Sid == owner || login.Authorizes(_approved))) return snapshot;
+            _answer ??= Ask(login);
             return snapshot with { Name = null, Locked = null, ConnectActive = null };
         }
 
         private async Task<ConsoleLogin?> Ask(ConsoleLogin login)
         {
-            var reply = await peer.CallAsync("askConsole", PipePeer.With(login), TimeSpan.FromSeconds(35), stop);
-            return reply["accepted"]?.GetValue<bool>() == true ? login : null;
+            try
+            {
+                var reply = await peer.CallAsync("askConsole", PipePeer.With(login), TimeSpan.FromSeconds(30), stop);
+                if (reply["login"] is JsonObject accepted) return PipePeer.Body<ConsoleLogin>(accepted);
+                if (reply["accepted"]?.GetValue<bool>() == true && login.Authorizes(login)) return login;
+            }
+            catch (Exception ex) { AgentLog.Warn($"没有收到本机同意（{ex.GetType().Name}）"); }
+            if (!stop.IsCancellationRequested) refuse();
+            return null;
         }
     }
 

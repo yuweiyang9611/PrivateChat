@@ -120,6 +120,12 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                 // 首次设置窗口还在，保留输入，让用户选择下一步。
                 if (action == SwitchAction.Resume) RestoreMarker(prior);
             }
+            else if (pending.Kind == "adopt")
+            {
+                // 和下次登录走同一个等待流程。此时原连接和托盘都已经收起。
+                if (!await RecoverAsync(autostart: true, ct)) Relaunch(result.Code);
+                exit?.Invoke();
+            }
             else if (action == SwitchAction.Resume)
             {
                 if (!ServiceSwitch.Registered().GetValueOrDefault()) RestoreMarker(prior);
@@ -179,7 +185,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
             AgentLog.Warn($"安装交接未完成（{ex.GetType().Name}）");
             if (agent?.RetiredForHandover == true)
             {
-                Notice("安装交接没有结束，原配对还在。请再打开远程协助程序。");
+                if (!ct.IsCancellationRequested && pending is not null) Relaunch(InstallerExit.HandoverFailed);
                 exit?.Invoke();
             }
             return HandoverResult.FromCode(InstallerExit.HandoverFailed) with { PayloadRequested = pending is not null };
@@ -222,7 +228,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
 
     private bool CanClean(PendingSwitch pending)
     {
-        if (!Bound(pending) || ServiceSwitch.Proof(pending.Attempt.Id)?.PermitsCleanup != true || !ServiceSwitch.Running() || ServiceSwitch.Pending()) return false;
+        if (!Bound(pending) || ServiceSwitch.Proof(pending.Attempt.Id)?.PermitsCleanup != true || ServiceSwitch.Registered() != true || ServiceSwitch.Pending()) return false;
         if (pending.Kind == "setup") return !File.Exists(Path.Combine(directory, "config.json"))
             || AgentConfig.Parse(File.ReadAllText(Path.Combine(directory, "config.json"))).DeviceTokenProtected.Length == 0;
         var config = AgentConfig.Parse(File.ReadAllText(Path.Combine(directory, "config.json")));
@@ -232,10 +238,15 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
 
     internal bool ShouldYield()
     {
-        if (!File.Exists(Marker)) return ServiceSwitch.ServiceInstalled();
-        var marker = Read();
-        return marker is not null && Bound(marker) ? ServiceSwitch.Running() : ServiceSwitch.ServiceInstalled();
+        var registered = ServiceSwitch.Registered();
+        var marker = CurrentSender(Read());
+        if (marker is null || !Bound(marker)) return registered != false;
+        if (!ActiveReservation(marker) && (registered == false || registered == true && MayResume(marker))) return false;
+        _yieldToWatcher = true;
+        return true;
     }
+
+    private bool _yieldToWatcher;
 
     internal void CompleteYield()
     {
@@ -243,6 +254,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         {
             if (Read() is { } marker && ServiceSwitch.Outcome(marker.Attempt.Id) == InstallerExit.Ok && CanClean(marker))
                 Cleanup(marker);
+            else if (_yieldToWatcher) Relaunch(InstallerExit.HandoverFailed);
         }
         catch (Exception ex) { AgentLog.Error("未能完成交接清理", ex); }
     }
@@ -330,93 +342,110 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
 #endif
     }
 
+    private bool RetainedCredential(PendingSwitch marker)
+    {
+        if (marker.Kind != "adopt" || marker.DeviceId is not { } device) return false;
+        var local = AgentConfig.Load(directory, strict: true);
+        return local.DeviceId == device && ImportRules.SameServer(local.ServerUrl, marker.Server!)
+            && HandoverPayload.MatchesDevice(local.DeviceToken, device);
+    }
+
+    private bool MayResume(PendingSwitch marker) => RetainedCredential(marker) &&
+        ServiceSwitch.Proof(marker.Attempt.Id)?.PermitsResume(ServiceSwitch.Stopped(), ServiceSwitch.RollbackCompleted(marker.Attempt.Id)) == true;
+
+    private bool ActiveReservation(PendingSwitch marker) => ServiceSwitch.Pending() && !Expired(marker) &&
+        (InstallerAlive(marker) || DevDirectory is null && InstallTransaction.Importing(marker.Attempt.Id));
+
+    private PendingSwitch? CurrentSender(PendingSwitch? local)
+    {
+        if (DevDirectory is not null || InstallTransaction.Current() is not { } id) return local;
+        if (InstallTransaction.Reservation() is not { } attempt || attempt.Id != id ||
+            ServiceSwitch.Proof(id) is not { } proof) return InstallTransaction.Current() is null ? local : null;
+        using var account = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (proof.Requester != account.User?.Value) return null;
+        var marker = new PendingSwitch(attempt, proof.DeviceId, proof.Kind, DateTimeOffset.UtcNow, proof.ServerUrl);
+        if (local?.Attempt == attempt && Bound(local) && (local.Kind == "setup" || RetainedCredential(local))) return local;
+        if (proof.Kind == "setup" ? AgentConfig.Load(directory, strict: true).HasServer : !RetainedCredential(marker)) return null;
+        Save(marker);
+        return marker;
+    }
+
     // 取得单实例以后、打开设备码或连接服务器之前调用。
-    internal async Task<bool> RecoverAsync(bool autostart)
+    internal async Task<bool> RecoverAsync(bool autostart, CancellationToken ct = default)
     {
         const string installedText = "这台电脑的远程协助已经装成系统服务了，看看屏幕右下角的托盘图标。";
-        try
+        bool waiting = false;
+        while (!ct.IsCancellationRequested)
         {
-            var pending = Read();
-            if (pending is null && DevDirectory is null && InstallTransaction.Reservation() is { } reservation &&
-                ServiceSwitch.Proof(reservation.Id) is { } proof)
+            try
             {
-                using var account = System.Security.Principal.WindowsIdentity.GetCurrent();
-                var local = AgentConfig.Load(directory, strict: true);
-                if (proof.Requester == account.User?.Value && (proof.Kind == "setup" && !local.HasServer ||
-                    proof.DeviceId == local.DeviceId && ImportRules.SameServer(local.ServerUrl, proof.ServerUrl)))
-                    pending = new(reservation, proof.DeviceId, proof.Kind, DateTimeOffset.UtcNow, Server: proof.ServerUrl);
-            }
-            if (pending is null)
-            {
-                if (!ServiceSwitch.ServiceInstalled()) return false;
-                if (!autostart) Tell(installedText);
-                return true;
-            }
-            bool trustedAttempt = DevDirectory is not null ? ServiceSwitch.Pending() :
-                InstallTransaction.Current() == pending.Attempt.Id && InstallTransaction.MatchesInstaller(
-                    pending.Attempt.Id, pending.Attempt.Pid, pending.Attempt.Created);
-            var wait = Stopwatch.StartNew();
-            while (trustedAttempt && !Expired(pending) && ServiceSwitch.Outcome(pending.Attempt.Id) != 0 && ServiceSwitch.Pending()
-                && (InstallerAlive(pending) || (DevDirectory is null && InstallTransaction.Importing(pending.Attempt.Id))))
-            {
-                if (wait.Elapsed >= TimeSpan.FromSeconds(60))
+                var registered = ServiceSwitch.Registered();
+                if (DevDirectory is null) Installer.RecoverExpiredPreflight();
+                var marker = CurrentSender(Read());
+                if (marker is null || !Bound(marker))
                 {
-                    Tell("安装还在进行，请稍后再打开。");
+                    if (registered == false)
+                    {
+                        if (marker is not null && !ServiceSwitch.Pending()) File.Delete(Marker);
+                        return false;
+                    }
+                    if (!autostart) Tell(installedText);
                     return true;
                 }
-                await Task.Delay(250);
-            }
-            var registered = ServiceSwitch.Registered();
-            var bound = Bound(pending);
-            if (registered == true && !bound && ServiceSwitch.ServiceInstalled())
-            {
-                if (!autostart) Tell(installedText);
-                return true;
-            }
-            var config = AgentConfig.Load(directory, strict: true);
-            if (pending.Kind == "adopt" && registered.HasValue && !ServiceSwitch.Running())
-            {
-                if (!registered.Value && !ServiceSwitch.Pending()) File.Delete(Marker);
-                return registered.Value && !(bound && config.DeviceId == pending.DeviceId &&
-                    config.DeviceTokenProtected.Length > 0 && ImportRules.SameServer(config.ServerUrl, pending.Server!));
-            }
-            if (ServiceSwitch.Outcome(pending.Attempt.Id) == 0 && !CanClean(pending)) return true;
-            if (pending.Kind == "setup" && trustedAttempt && registered == true && !Headless && DevDirectory is null && Bound(pending))
-            {
-                if (!await RecoverFirstRun(pending.Attempt.Id)) return true;
-                File.Delete(Marker);
-                return false;
-            }
-            var action = SwitchDecision.Start(registered, ServiceSwitch.Pending(), ServiceSwitch.Outcome(pending.Attempt.Id),
-                pending.Kind == "setup", config.DeviceId, pending.DeviceId, DeviceMarker(), config.DeviceTokenProtected.Length > 0);
-            if (action == SwitchAction.Clean && !CanClean(pending)) action = SwitchAction.Stuck;
-            switch (action)
-            {
-                case SwitchAction.Clean:
-                    Cleanup(pending);
+                var id = marker.Attempt.Id;
+                var outcome = ServiceSwitch.Outcome(id);
+                var proof = ServiceSwitch.Proof(id);
+                if (outcome == InstallerExit.Ok && CanClean(marker))
+                {
+                    Cleanup(marker);
                     if (!autostart) Tell(installedText);
-                    break;
-                case SwitchAction.Resume:
-                    File.Delete(Marker);
-                    return false;
-                case SwitchAction.Retry:
-                    bool retry = false;
-#if DEBUG
-                    if (DevDirectory is not null) retry = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_RETRY") == "accept";
-#endif
-                    if (!Headless) retry = MessageBox.Show("上次装成系统服务没做完。再试一次吗？", "PrivateChat 远程协助",
-                        MessageBoxButtons.YesNo) == DialogResult.Yes;
-                    if (retry) await SwitchAsync();
-                    break;
-                default:
-                    Tell("上次安装尚未完成，配对还留着。请重新运行安装程序。");
-                    break;
+                    return true;
+                }
+                if (!ActiveReservation(marker))
+                {
+                    if (registered == false)
+                    {
+                        File.Delete(Marker);
+                        return false;
+                    }
+                    if (marker.Kind == "setup")
+                    {
+                        if (!Headless && DevDirectory is null && registered == true && ServiceSwitch.Pending() &&
+                            await RecoverFirstRun(id))
+                        {
+                            File.Delete(Marker);
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (registered == true && MayResume(marker)) return false;
+                    if (!RetainedCredential(marker) || proof?.Accepted == true) return true;
+                    if (outcome != InstallerExit.Ok && !ServiceSwitch.Pending())
+                    {
+                        if (!waiting && !autostart && !Headless && SwitchDecision.Start(registered, false, outcome, false,
+                            marker.DeviceId, marker.DeviceId, DeviceMarker(), true) == SwitchAction.Retry &&
+                            MessageBox.Show("上次装成系统服务没做完。再试一次吗？", "PrivateChat 远程协助",
+                                MessageBoxButtons.YesNo) == DialogResult.Yes)
+                        {
+                            await SwitchAsync();
+                            return true;
+                        }
+                    }
+                }
+                if (!waiting) AgentLog.Info("正在等待服务确认本次交接。");
+                waiting = true;
             }
-        }
-        catch (Exception ex)
-        {
-            AgentLog.Warn($"核对上次安装失败（{ex.GetType().Name}）");
-            Tell("无法核对上次安装的结果，配对已保留。");
+            catch (Exception ex)
+            {
+                AgentLog.Warn($"核对上次安装失败（{ex.GetType().Name}）");
+                if (!waiting && !File.Exists(Marker))
+                {
+                    if (!autostart) Tell("无法核对上次安装的结果，配对已保留。");
+                    return true;
+                }
+                waiting = true;
+            }
+            await Task.Delay(500, ct);
         }
         return true;
     }

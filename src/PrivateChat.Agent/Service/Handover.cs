@@ -29,7 +29,7 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
             || string.IsNullOrEmpty(url.Host) || url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0
             || !Field(AccessClientId, 512) || !Field(AccessClientSecret, 1024) || !ValidOwner(RequesterSid))
             throw new HandoverException();
-        if (PendingEnds is { } ends && (ends.Length > 128 || ends.Contains(Guid.Empty))) throw new HandoverException();
+        if (PendingEnds is { } ends && (ends.Length > AgentConfig.MaxPendingEnds || ends.Contains(Guid.Empty))) throw new HandoverException();
         if (Kind switch
         {
             "setup" => DeviceId is not null || !string.IsNullOrEmpty(DeviceToken),
@@ -104,8 +104,6 @@ internal static class SwitchRules
         _ => !pending,
     };
 
-    internal static bool Retire(bool registered, bool pending) =>
-        registered && !pending;
 }
 
 internal sealed record HandoverPreview(string Kind, string ServerUrl, Guid? DeviceId, string DeviceName)
@@ -128,9 +126,10 @@ internal sealed record ConsoleLogin(string? Sid, DateTime? Logon)
         Sid is { Length: > 0 } && Logon.HasValue && this == current;
 }
 
-internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Kind, string ServerUrl, string Requester, bool AlreadyPresent = false, bool Accepted = false)
+internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Kind, string ServerUrl, string Requester, bool AlreadyPresent = false, bool Accepted = false, bool Rejected = false)
 {
     internal bool PermitsCleanup => Kind == "setup" || (Kind == "adopt" && Accepted);
+    internal bool PermitsResume(bool stopped, bool rolledBack) => Kind == "adopt" && !Accepted && (Rejected || stopped || rolledBack);
 
     internal bool Covers(Guid id, Guid? device, string kind, string? server, string sid) =>
         Transaction == id && DeviceId == device && Kind == kind && Requester == sid

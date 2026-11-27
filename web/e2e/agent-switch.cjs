@@ -192,6 +192,22 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       check('同一服务器同一设备由服务解密确认，原配对和凭据保持原样',
         verified.result.code === 0 && Object.entries(JSON.parse(oldConfig)).every(([k, v]) => k === 'Adoption' || JSON.parse(verified.boundary.config)[k] === v) && verified.boundary.outcome === '0')
       await stop(verified.proc)
+      const denied = require('node:http').createServer((req, res) => { res.writeHead(401); res.end() })
+      servers.push(denied)
+      denied.listen(0, '127.0.0.1')
+      await once(denied, 'listening')
+      const rejectedDir = path.join(work, 'rejected-adoption')
+      fs.mkdirSync(rejectedDir)
+      const rejectedPayload = { ...payload, serverUrl: 'http://127.0.0.1:' + denied.address().port }
+      fs.writeFileSync(path.join(rejectedDir, 'config.json'), JSON.stringify({ ...JSON.parse(oldConfig), ServerUrl: rejectedPayload.serverUrl }))
+      const rejected = await direct(rejectedDir, rejectedPayload)
+      const rejectedConfig = JSON.parse(rejected.boundary.config)
+      const record = path.join(state(rejectedDir), rejectedConfig.Adoption.replaceAll('-', '') + '.proof')
+      await until(() => JSON.parse(read(record)).Rejected, '服务记下本次交接的 401')
+      check('服务器拒绝本次交接时服务保留原配对', rejected.proc.exitCode === null && !JSON.parse(read(record)).Accepted
+        && rejected.boundary.config === read(path.join(rejectedDir, 'config.json'))
+        && rejectedConfig.DeviceTokenProtected === JSON.parse(oldConfig).DeviceTokenProtected)
+      await stop(rejected.proc)
       const unreadable = { ...JSON.parse(oldConfig), DeviceTokenProtected: 'invalid' }
       fs.writeFileSync(path.join(adoptDir, 'config.json'), JSON.stringify(unreadable))
       const refused = await direct(adoptDir, payload)
@@ -260,16 +276,20 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       fs.writeFileSync(path.join(interrupted, 'autostart-enabled'), '1')
       fs.writeFileSync(path.join(interrupted, 'autostart-initialized'), '1')
       fs.writeFileSync(path.join(registry, 'device-id'), payload.deviceId)
-      fs.writeFileSync(path.join(registry, 'installed'), '0')
+      fs.writeFileSync(path.join(registry, 'installed'), String(failed.proc.pid))
       fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.outcome'), '5')
       const proofFile = fs.readdirSync(state(dest)).find(name => name.endsWith('.proof'))
       fs.writeFileSync(path.join(registry, 'latest'), tx.replaceAll('-', ''))
       const requester = JSON.parse(read(path.join(state(dest), proofFile))).Requester
       attempt.Server = setup.serverUrl
       fs.writeFileSync(path.join(interrupted, 'switch-pending.json'), JSON.stringify(attempt))
+      const retryArgs = ['--headless', '--data-dir', interrupted, '--switch-dev', restartService]
+      const unbound = start(retryArgs, restartService)
+      await until(() => unbound.exitCode !== null, '服务已停但仍有登记，未绑定的原程序退出')
+      check('仅有本地交接记录不能绕过已停止的服务登记', unbound.exitCode === 0
+        && !read(path.join(interrupted, 'state.txt')) && oldConfig === read(path.join(interrupted, 'config.json')))
       fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.proof'), JSON.stringify({
         Transaction: tx, DeviceId: payload.deviceId, Kind: 'adopt', ServerUrl: setup.serverUrl, Requester: requester }))
-      const retryArgs = ['--headless', '--data-dir', interrupted, '--switch-dev', restartService]
       const failedStart = start(retryArgs, restartService)
       await until(() => read(path.join(interrupted, 'agent.log')).includes('正在连接') ||
         read(path.join(interrupted, 'state.txt')), '服务停用时恢复原进程')
@@ -279,13 +299,21 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       fs.writeFileSync(path.join(registry, 'installed'), String(process.pid))
       fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.outcome'), '0')
       const unconfirmed = start(retryArgs, restartService)
-      await until(() => unconfirmed.exitCode !== null, '提交后尚未联网')
-      check('服务已提交但没有连上时原程序退出，保留配对和自启', oldConfig === read(path.join(interrupted, 'config.json')) &&
+      await until(() => read(path.join(interrupted, 'agent.log')).includes('正在等待服务确认本次交接'), '提交后尚未联网')
+      check('服务尚未确认时原程序保持等待，保留配对和自启', unconfirmed.exitCode === null && oldConfig === read(path.join(interrupted, 'config.json')) &&
         !!read(path.join(interrupted, 'autostart-enabled')) && !!read(path.join(interrupted, 'switch-pending.json')))
       const proofPath = path.join(registry, tx.replaceAll('-', '') + '.proof')
+      fs.rmSync(path.join(interrupted, 'state.txt'), { force: true })
+      fs.writeFileSync(path.join(registry, 'installed'), String(failed.proc.pid))
+      await until(() => read(path.join(interrupted, 'state.txt')), '等待中的原进程在服务停止后恢复')
+      check('未确认的服务停止后，原进程自行恢复连接', unconfirmed.exitCode === null
+        && oldConfig === read(path.join(interrupted, 'config.json')) && !!read(path.join(interrupted, 'autostart-enabled')))
+      await stop(unconfirmed)
+      fs.writeFileSync(path.join(registry, 'installed'), String(process.pid))
+      const waiting = start([...retryArgs, '--autostart'], restartService)
+      await until(() => read(path.join(interrupted, 'agent.log')).split('正在等待服务确认本次交接').length >= 3, '再次登录后继续等待')
       fs.writeFileSync(proofPath, JSON.stringify({ ...JSON.parse(read(proofPath)), Accepted: true }))
-      const confirmed = start(retryArgs, restartService)
-      await until(() => confirmed.exitCode !== null, '已联网确认的事务收尾')
+      await until(() => waiting.exitCode !== null, '等待中的原进程看到联网确认后退出')
       const cleaned = JSON.parse(read(path.join(interrupted, 'config.json')))
       check('重开后只凭本次服务联网记录清理原配对和自启', cleaned.DeviceId === null && cleaned.DeviceTokenProtected === ''
         && cleaned.AccessClientSecretProtected === JSON.parse(oldConfig).AccessClientSecretProtected
