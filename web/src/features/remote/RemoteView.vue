@@ -159,6 +159,7 @@ const primary = computed(() => monitors.value.find(m => m.primary))
 const onSecureScreen = computed(() => desktop.value !== null && desktop.value.kind !== DesktopKind.Normal)
 const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value
   && (desktop.value?.operate ?? true) && (!onSecureScreen.value || (desktop.value?.see && desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
+const canSas = computed(() => control.value && (features.value & Features.SecureAttention) !== 0)
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -598,8 +599,8 @@ function toggleSound(): void {
 }
 
 function special(command: string): void {
-  if (!control.value) return
-  const id = { win: SpecialKey.Win, taskManager: SpecialKey.TaskManager, altTab: SpecialKey.AltTab, printScreen: SpecialKey.PrintScreen }[command]
+  if (!control.value || (command === 'ctrlAltDel' && !canSas.value)) return
+  const id = { ctrlAltDel: SpecialKey.CtrlAltDel, win: SpecialKey.Win, taskManager: SpecialKey.TaskManager, altTab: SpecialKey.AltTab, printScreen: SpecialKey.PrintScreen }[command]
   if (id) client?.send(encode.specialKey(id))
   stage.value?.focus()
 }
@@ -826,6 +827,7 @@ watch(textOpen, (open) => {
         <span v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt">
           {{ t('remote.viewer.securePrompt') }}<template v-if="!desktop?.operate"> · {{ t('remote.viewer.securePromptHint') }}</template>
         </span>
+        <el-button v-if="securePrompt && canSas" size="small" data-testid="secure-prompt-sas" @click="special('ctrlAltDel')">Ctrl+Alt+Del</el-button>
         <button v-if="securePrompt && primary && video && primary.index !== video.monitor" type="button" class="ml-2 text-xs underline" data-testid="remote-primary" @click="selectMonitor(primary.index)">
           {{ t('remote.viewer.securePromptPrimary') }}
         </button>
@@ -871,6 +873,7 @@ watch(textOpen, (open) => {
             <el-button size="small">{{ t('remote.viewer.keys') }}<el-icon class="ml-1"><ArrowDown /></el-icon></el-button>
             <template #dropdown>
               <el-dropdown-menu>
+                <el-dropdown-item v-if="canSas" command="ctrlAltDel" data-testid="remote-sas">Ctrl+Alt+Del</el-dropdown-item>
                 <el-dropdown-item command="win">{{ t('remote.viewer.win') }}</el-dropdown-item>
                 <el-dropdown-item command="taskManager">{{ t('remote.viewer.taskManager') }}</el-dropdown-item>
                 <el-dropdown-item command="altTab">{{ t('remote.viewer.altTab') }}</el-dropdown-item>
@@ -979,6 +982,7 @@ watch(textOpen, (open) => {
         >
           <div class="text-lg">{{ t('remote.viewer.secureDesktop') }}</div>
           <div class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-hint">{{ pausedHint }}</div>
+          <el-button v-if="canFast && fast" size="small" data-testid="remote-paused-standard" @click="setFast(false)">{{ t('remote.viewer.lineUseStandard') }}</el-button>
           <div v-if="pausedInUserMode" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-user-mode">
             {{ t('remote.viewer.userModePaused') }}
             <div v-if="targetDevice?.agentFeatures?.includes('serviceSwitch')" data-testid="remote-blocked-service-switch">

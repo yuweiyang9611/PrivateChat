@@ -130,6 +130,10 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     internal void DesktopChanged()
     {
         _following = true;
+        _lostCount = _deviceLosses = 0;
+        _lostSince = _reopenAt = 0;
+        _notFoundSince = -1;
+        _interrupted = _reopened = false;
         Com.Release(ref _duplication);
         _retryAt = 0;
         _denied = _hasImage = _imageChanged = _pointerVisible = false;

@@ -11,6 +11,7 @@ internal sealed class SessionAudit(AgentSessionRequest request)
     private int _generation = -1;
     private long? _entered;
     private bool _seeing;
+    private long? _operatingSince;
 
     internal static void Write(string message)
     {
@@ -22,22 +23,24 @@ internal sealed class SessionAudit(AgentSessionRequest request)
     {
         var mode = request.Mode == RemoteSessionMode.View ? "只看" : "控制";
         var consent = request.Consent == RemoteConsentType.Prompt ? "本机同意" : "PIN 或免同意";
-        Write($"远程 {request.SessionId} 开始：{request.ControllerName}，{mode}，{consent}，" +
+        Write($"远程 {request.SessionId} 开始：{AuditFields.Controller(request.ControllerName)}，{mode}，{consent}，" +
             $"勾选管理员确认：{(grant.AllowUac ? "是" : "否")}，服务器上限 {grant.ServerLevel}，本机上限 {(int)grant.LocalCeiling}，本版本上限 {(int)grant.Cap}");
     }
 
-    public void Desktop(int generation, RemoteDesktopKind kind, bool see)
+    public void Desktop(int generation, RemoteDesktopKind kind, bool see, bool operate)
     {
         lock (_sync)
         {
-            if (_ended || generation <= _generation) return;
+            if (_ended || !AuditFields.Next(_generation, generation)) return;
             _generation = generation;
+            if (kind == RemoteDesktopKind.SecurePrompt && see && operate) _operatingSince ??= Environment.TickCount64;
+            else EndOperating();
             if (kind != RemoteDesktopKind.SecurePrompt)
             {
                 Leave();
                 return;
             }
-            var state = see ? "只能看" : "已暂停";
+            var state = operate ? "可操作" : see ? "只能看" : "已暂停";
             if (_entered is null)
             {
                 _entered = Environment.TickCount64;
@@ -46,6 +49,13 @@ internal sealed class SessionAudit(AgentSessionRequest request)
             else if (_seeing != see) Write($"远程 {request.SessionId} 在 Windows 安全界面{state}");
             _seeing = see;
         }
+    }
+
+    private void EndOperating()
+    {
+        if (_operatingSince is not { } since) return;
+        _operatingSince = null;
+        Write($"{AuditFields.Controller(request.ControllerName)} 在 Windows 安全界面上可操作 {(Environment.TickCount64 - since) / 1000} 秒（远程 {request.SessionId}）");
     }
 
     private void Leave()
@@ -61,6 +71,7 @@ internal sealed class SessionAudit(AgentSessionRequest request)
         {
             if (_ended) return;
             _ended = true;
+            EndOperating();
             Leave();
             Write($"远程 {request.SessionId} 结束");
         }

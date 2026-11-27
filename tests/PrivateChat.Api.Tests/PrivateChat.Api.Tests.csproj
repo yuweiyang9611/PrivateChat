@@ -36,6 +36,9 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputPump.cs" Link="Agent\InputPump.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopAttacher.cs" Link="Agent\DesktopAttacher.cs" />
     <!-- 服务模式的桌面状态（现在在哪种界面上、能不能看 / 操作、围栏）和假的输入桌面文件（真电脑上看的那个在 SystemDesktopProbe.cs，不编进来） -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\LocalConsentRecord.cs" Link="Agent\LocalConsentRecord.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\AuditFields.cs" Link="Agent\AuditFields.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\SecureAttention.cs" Link="Agent\SecureAttention.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopGate.cs" Link="Agent\DesktopGate.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
     <!-- 每 50 ms 看一次的 desktop-watch（测试里换成假的探测、假的钟，直接调 Probe，不起线程） -->
@@ -61,6 +64,7 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Video\Dxgi\MappedSubresource.cs" Link="Agent\MappedSubresource.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Video\Nv12.cs" Link="Agent\Nv12.cs" />
     <!-- 选编码器、硬件编码器逐帧 QP 的换算、认"这一帧的输出"：同样是纯计算（IVideoEncoder.cs 里是接口和 ValidatedEncoder） -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Video\CaptureSubmissions.cs" Link="Agent\CaptureSubmissions.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Video\IVideoEncoder.cs" Link="Agent\IVideoEncoder.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Video\EncoderChoice.cs" Link="Agent\EncoderChoice.cs" />
     <!-- 遥测：一次远程里被控端这边的汇总（百分位、每样用了几秒、计数）：同样是纯计算 -->

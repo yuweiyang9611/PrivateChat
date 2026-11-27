@@ -109,6 +109,8 @@ public enum RemoteFeatures : byte
     Realtime = 4,
     /// <summary>认得 SetVideo（画质菜单：自动 / 流畅 / 清晰 / 原画 / 自定义）。0.8.6 起总是带着；没有这一位的老被控端只认 SetQuality。</summary>
     VideoSettings = 8,
+    /// <summary>这次远程允许请求 Windows 安全注意序列。</summary>
+    SecureAttention = 16,
 }
 
 /// <summary>老的两档画质（SetQuality）。被控端 0.8.6 起换成 SetVideo，这个只留给老版本：流畅 → 流畅档，清晰 → 清晰档。</summary>

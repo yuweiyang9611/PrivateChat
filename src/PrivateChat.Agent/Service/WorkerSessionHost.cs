@@ -14,7 +14,7 @@ namespace PrivateChat.Agent.Service;
 /// 剪贴板只在界面进程、工作进程都在现在的控制台会话里时转（切换用户后别把下一个人的剪贴板交给这次远程，见 ConsoleOwnership.OwnsClipboard）。
 /// 工作进程起不来、管道断了、进程没了，都算会话结束（原因写清楚，AgentService 会告诉服务器）。
 /// </summary>
-internal sealed class WorkerSessionHost(
+internal sealed partial class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
@@ -84,6 +84,7 @@ internal sealed class WorkerSessionHost(
                 return;
             }
             _session = session;
+            SessionLockNotice.Locked += OnSessionLock;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
@@ -102,13 +103,14 @@ internal sealed class WorkerSessionHost(
                 Finish($"工作进程 {ConnectTimeout.TotalSeconds:0} 秒没连上（退出码 {process.ExitCode?.ToString() ?? "还在跑"}）");
                 return;
             }
-            var peer = new PipePeer(channel, HandleAsync);
+            var peer = new PipePeer(channel, HandleAsync, orderedNotification: "desktop");
             WorkerStart start;
             lock (_authority)
             {
                 _peer = peer;
-                start = startInfo() with { Request = Request, Grant = _grant };
+                start = startInfo() with { Request = Request, Grant = _grant, LockUntil = SessionLockNotice.Deadline(session) };
             }
+            _dryInputPath = start.DryInputPath;
             _audit.Start(start.Grant!);
             var receive = peer.RunAsync(ct);
             await peer.CallAsync("start", PipePeer.With(start), CallTimeout, ct);
@@ -125,16 +127,33 @@ internal sealed class WorkerSessionHost(
         }
     }
 
+    private async void OnSessionLock(uint session, long until)
+    {
+        try
+        {
+            PipePeer? peer;
+            lock (_authority) peer = session == _session ? _peer : null;
+            if (peer is not null) await peer.NotifyAsync("sessionLock", new JsonObject { ["until"] = until }, _cts.Token);
+        }
+        catch (Exception ex) { Finish($"锁屏通知没送到：{ex.Message}"); }
+    }
+
     private async Task<JsonObject?> HandleAsync(string cmd, JsonObject message)
     {
         switch (cmd)
         {
+            case "sendSas":
+                return SendSecureAttention();
             case "secureFrame":
                 lock (_authority)
-                    return new JsonObject { ["see"] = !_finished.Task.IsCompleted && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt,
+                    return new JsonObject { ["see"] = Environment.TickCount64 >= SessionLockNotice.Deadline(_session) && !_finished.Task.IsCompleted && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt,
                         Request.Mode, Request.Consent, _grant).See };
             case "desktop":
-                _audit.Desktop(message["generation"]!.GetValue<int>(), (RemoteDesktopKind)message["kind"]!.GetValue<int>(), message["see"]!.GetValue<bool>());
+                var kind = (RemoteDesktopKind)message["kind"]!.GetValue<int>();
+                DesktopAccess access;
+                lock (_authority) access = DesktopPolicy.Decide(kind, Request.Mode, Request.Consent, _grant);
+                _audit.Desktop(message["generation"]!.GetValue<int>(), kind, access.See && message["see"]!.GetValue<bool>(),
+                    access.Operate && message["operate"]?.GetValue<bool>() == true);
                 return [];
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
@@ -163,6 +182,7 @@ internal sealed class WorkerSessionHost(
 
     public async ValueTask DisposeAsync()
     {
+        SessionLockNotice.Locked -= OnSessionLock;
         lock (_authority) _grant = SecureDesktopGrant.None;
         if (_peer is { } peer)
         {

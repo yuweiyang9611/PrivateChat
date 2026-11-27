@@ -24,7 +24,8 @@ namespace PrivateChat.Agent.Session;
 /// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；这一步一律只有平常的桌面）。
 /// </summary>
 public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant,
-    Func<bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null);
+    Func<CancellationToken, bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null,
+    Func<CancellationToken, Task<string?>>? SendSas = null);
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -285,6 +286,7 @@ public sealed partial class SessionRunner : ISessionHost
         _clipboardSeq = _ui.ClipboardSequence;
         if (_service is { } service)
         {
+            StartMediaSender();
             StartDesktopWatch(service);
             StartInputPump(service);
         }
@@ -616,7 +618,8 @@ public sealed partial class SessionRunner : ISessionHost
 
         if (_pump is { } pump)
         {
-            PostInput(pump, frame, stamp);
+            if (frame is ControlFrame.SpecialKey { Id: RemoteSpecialKey.CtrlAltDel }) RequestSecureAttention(stamp);
+            else PostInput(pump, frame, stamp);
             return;
         }
         lock (_desktop)
@@ -678,7 +681,7 @@ public sealed partial class SessionRunner : ISessionHost
             case ControlFrame.Clipboard c:
                 lock (_desktop)
                 {
-                    if (_peer && !_cts.IsCancellationRequested && ClipboardAllowed(stamp.Generation)) _clipboardWrite = WriteClipboardAsync(c.Value, stamp.Generation);
+                    if (stamp.FenceOpen && _peer && !_cts.IsCancellationRequested && ClipboardAllowed(stamp.Generation)) _clipboardWrite = WriteClipboardAsync(c.Value, stamp.Generation);
                 }
                 break;
             case ControlFrame.MouseMove or ControlFrame.MouseButton or ControlFrame.Wheel or ControlFrame.Key or ControlFrame.Text
@@ -1388,7 +1391,7 @@ public sealed partial class SessionRunner : ISessionHost
         var forcedFrames = 0;
         var freshAt = 0L;
         var needEpochKey = false;
-        var sentPlaceholder = false;
+        var submissions = _gate is null ? null : new CaptureSubmissions();
         IDesktopProbe? videoProbe = null;
         string? captureNameExpected = null;
         IVideoEncoder? encoder = null;
@@ -1537,13 +1540,34 @@ public sealed partial class SessionRunner : ISessionHost
             {
                 // Winlogon 既可能是确认窗口，也可能已经是锁屏。采集线程只核对，不放宽 desktop-watch 的决定。
                 var observed = videoProbe.Snapshot();
+                lock (_desktop)
+                    if (gate.SawConsentProcess && !observed.ConsentRunning)
+                    {
+                        _watch!.RequestRecheck();
+                        return false;
+                    }
                 if (DesktopPolicy.Classify(observed) != epochKind || !string.Equals(observed.Name, captureNameExpected, StringComparison.OrdinalIgnoreCase))
                 {
                     _watch!.RequestRecheck();
                     return false;
                 }
             }
+            if (foreground.HasValue && epochKind == RemoteDesktopKind.SecurePrompt && GetForegroundWindow() != foreground)
+            {
+                lock (_desktop)
+                {
+                    if (gate.Epoch == captureEpoch)
+                    {
+                        gate.ReconfirmForeground();
+                        ReportDesktop(gate);
+                    }
+                }
+                _pump?.RequestReleaseAll();
+                _watch!.RequestRecheck();
+                return false;
+            }
             lock (_desktop) return _peer && gate.CanSee() && gate.Epoch == captureEpoch;
+
         }
 
         // 硬件编码器出错（驱动出错、超时）：记下原因，这个编码器本进程里不再选，这次远程之后只用软件编码器；不结束远程，下一帧是关键帧。
@@ -1641,10 +1665,9 @@ public sealed partial class SessionRunner : ISessionHost
                     {
                         sourceEpoch = captureEpoch;
                         captureNameExpected = name;
-                        sentPlaceholder = false;
                         epochKind = kind;
                         source.DesktopChanged(sourceEpoch, kind);
-                        foreground = null;
+                        if (!string.Equals(name, DesktopPolicy.WinlogonDesktop, StringComparison.OrdinalIgnoreCase)) foreground = null;
                         retryAttachAt = 0;
                         forcedFrames = 0;
                         hasPrevious = nv12Valid = false;
@@ -1671,6 +1694,7 @@ public sealed partial class SessionRunner : ISessionHost
                             encoder = null;
                             attached = Attached();
                         }
+                        bool release, epochChanged;
                         lock (_desktop)
                         {
                             if (gate.Epoch != captureEpoch) continue;
@@ -1685,13 +1709,15 @@ public sealed partial class SessionRunner : ISessionHost
                             else if (kind != RemoteDesktopKind.Normal && realScreen)
                             {
                                 var window = GetForegroundWindow();
-                                if (foreground.HasValue && window != foreground) gate.BumpEpoch();
+                                if (foreground.HasValue && window != foreground) gate.ReconfirmForeground();
                                 foreground = window;
                             }
-                            if (gate.Generation != generation) _pump?.RequestReleaseAll();
+                            release = gate.Generation != generation;
                             ReportDesktop(gate);
-                            if (gate.Epoch != captureEpoch) continue;
+                            epochChanged = gate.Epoch != captureEpoch;
                         }
+                        if (release) _pump?.RequestReleaseAll();
+                        if (epochChanged) continue;
                     }
                     else see = false;
                     if (stuck && !watchStuck)
@@ -1771,6 +1797,7 @@ public sealed partial class SessionRunner : ISessionHost
                                 if (encoder.Encode(nv12.AsSpan(0, encoder.Width * encoder.Height * 3 / 2), TimeSpan.FromMilliseconds(again)) is { } same)
                                 {
                                     lastTimestamp = again;
+                                    if (_gate is not null && same.CaptureTicks != TimeSpan.FromMilliseconds(again).Ticks) continue;
                                     held.Publisher.SendVideo(again, same.Data);
                                 }
                             }
@@ -1879,9 +1906,6 @@ public sealed partial class SessionRunner : ISessionHost
                 var firstContent = false;
                 if (_gate is { } contentGate && source.ContentEpoch == captureEpoch)
                     lock (_desktop) firstContent = contentGate.Epoch == captureEpoch && contentGate.ViewerAcks && !contentGate.FreshTimestamp.HasValue;
-                // 软件编码器可能留着之前的黑帧，新的时间戳必须对应真正的新画面。
-                if (firstContent && sentPlaceholder && encoder is { IsHardware: false }) rebuildWanted = true;
-                if (firstContent) sentPlaceholder = false;
                 if (rebuildWanted || encoder is null || planner is null || _reconfigure || _announce || !ReferenceEquals(settings, built)
                     || encoder.Width != width || encoder.Height != height || encoder.Fps != settings.Fps || screen != _current)
                 {
@@ -1954,7 +1978,7 @@ public sealed partial class SessionRunner : ISessionHost
                 var refining = false;
                 var quality = 0;
                 // 快速线路上屏幕不动也要隔一阵发一帧（内容没变，编出来很小），不然 Cloudflare 会把这条轨道回收掉
-                var forceFresh = forcedFrames > 0 && now - freshAt >= (forcedFrames == 2 ? 150 : 400);
+                var forceFresh = forcedFrames > 0 && now - freshAt >= (forcedFrames == 2 ? 150 : 550 + Math.Clamp(Math.Max(_lineRttMs, line?.Rate.LastRttMs ?? 0), 0, 3000));
                 var keepAlive = (line is not null && now - lastSentAt >= LineKeepAliveMs) || forceFresh;
                 var learn = true;
                 int? bitrate = null;
@@ -2014,6 +2038,7 @@ public sealed partial class SessionRunner : ISessionHost
                 var ts = Math.Max((uint)_clock.ElapsedMilliseconds, lastTimestamp + 1);
                 var encodeStart = Stopwatch.GetTimestamp();
                 EncodedFrame? output;
+                var outputContent = false;
                 try
                 {
                     if (key)
@@ -2023,7 +2048,12 @@ public sealed partial class SessionRunner : ISessionHost
                     }
                     if (bitrate is { } kbps) encoder.SetBitrate(kbps);
                     encoder.SetQuality(quality);
-                    output = encoder.Encode(input, TimeSpan.FromMilliseconds(ts));
+                    if (submissions is null) output = encoder.Encode(input, TimeSpan.FromMilliseconds(ts));
+                    else
+                    {
+                        lastTimestamp = ts;
+                        output = submissions.Encode(encoder, input, ts, captureEpoch, source.ContentEpoch == captureEpoch, out ts, out outputContent);
+                    }
                 }
                 catch (Exception ex) when (encoder.IsHardware)
                 {
@@ -2060,7 +2090,7 @@ public sealed partial class SessionRunner : ISessionHost
                     if (encoder.IsHardware) _keyRequested = true;
                     continue;
                 }
-                lastTimestamp = ts;
+                if (submissions is null) lastTimestamp = ts;
                 // 两条线路都按"中继上这一帧的大小"记账（6 字节帧头 + 数据），画质规划学到的东西换线路后还能用
                 var bytes = 6 + encoded.Data.Length;
                 if (encoder.QualityMode && learn)
@@ -2069,7 +2099,7 @@ public sealed partial class SessionRunner : ISessionHost
                     else planner.Learn(quality, changed, changedTiles, key || encoded.IsKey, sustained, bytes);
                 }
                 if (_gate is not null && (needEpochKey && !encoded.IsKey ||
-                    epochKind == RemoteDesktopKind.SecurePrompt && _service!.ConfirmSecureFrame?.Invoke() != true))
+                    epochKind == RemoteDesktopKind.SecurePrompt && _service!.ConfirmSecureFrame?.Invoke(_cts.Token) != true))
                 {
                     _keyRequested = true;
                     continue;
@@ -2081,10 +2111,9 @@ public sealed partial class SessionRunner : ISessionHost
                     continue;
                 }
                 if (!PublishVideo(line, lineOnly, ts, encoded, captureEpoch)) continue;
-                if (_gate is not null && source.ContentEpoch != captureEpoch) sentPlaceholder = true;
                 needEpochKey = false;
                 if (forceFresh) forcedFrames--;
-                if (_gate is { } freshGate && source.ContentEpoch == captureEpoch)
+                if (_gate is { } freshGate && outputContent && encoded.IsKey)
                 {
                     lock (_desktop)
                     {
@@ -2149,7 +2178,8 @@ public sealed partial class SessionRunner : ISessionHost
     }
 
     private RemoteFeatures Features()
-        => RemoteFeatures.Audio | RemoteFeatures.AdaptiveBitrate | RemoteFeatures.VideoSettings | (_realtimeOffered ? RemoteFeatures.Realtime : RemoteFeatures.None);
+        => RemoteFeatures.Audio | RemoteFeatures.AdaptiveBitrate | RemoteFeatures.VideoSettings | (_realtimeOffered ? RemoteFeatures.Realtime : RemoteFeatures.None)
+            | SecureAttentionFeature();
 
     // ---- 声音（独立线程：采集是同步调用，10 ms 取一次）----
 
@@ -2173,6 +2203,8 @@ public sealed partial class SessionRunner : ISessionHost
         const int frameValues = AudioFormat.FrameSamples * AudioFormat.Channels;
         var filled = 0;
         var silentPackets = 0;
+        var audioEpoch = -1;
+        var probe = _service?.Probe is SystemDesktopProbe ? new SystemDesktopProbe(_service.OwnSession) : _service?.Probe;
         long timestamp = 0;
         var failures = 0;
         var complained = false;
@@ -2181,7 +2213,18 @@ public sealed partial class SessionRunner : ISessionHost
             while (!_cts.IsCancellationRequested)
             {
                 KeepLineAudioAlive();
-                if (!_audioOn || !_peer || _connection is null)
+                var listening = _audioOn && _peer && _connection is not null;
+                var (epoch, secureSound) = listening ? AudioDesktop(probe) : (-1, false);
+                if (_gate is not null && epoch != audioEpoch)
+                {
+                    source?.Dispose();
+                    source = null;
+                    filled = 0;
+                    opus = null;
+                    leveler = new AudioLeveler();
+                    audioEpoch = epoch;
+                }
+                if (epoch < 0)
                 {
                     source?.Dispose();
                     source = null;
@@ -2225,7 +2268,7 @@ public sealed partial class SessionRunner : ISessionHost
                     var peak = AudioLeveler.Peak(frame);
                     // 没有声音（或只有量化噪声）超过 200 ms 就不发了：安静的时候不占流量
                     silentPackets = peak <= 2 ? silentPackets + 1 : 0;
-                    if (silentPackets <= 10)
+                    if (silentPackets <= 10 && (!secureSound || _service!.ConfirmSecureFrame?.Invoke(_cts.Token) == true))
                     {
                         var now = _clock.ElapsedMilliseconds;
                         // 时间戳按包数往前走（每包 20 ms）；停过一阵之后从当前时间重新起算，控制端据此知道中间断过
@@ -2238,21 +2281,12 @@ public sealed partial class SessionRunner : ISessionHost
                         // 网络慢的时候声音也省一点
                         opus.Bitrate = net.TargetKbps >= 800 ? 64000 : 32000;
                         var written = opus.Encode(frame, packet);
-                        if (line is not null)
+                        if ((_gate is null || AudioDesktop(probe).Epoch == epoch) && PublishAudio(line, (uint)timestamp, packet.AsSpan(0, written), epoch))
                         {
-                            line.Publisher.SendAudio((uint)timestamp, packet.AsSpan(0, written).ToArray());
-                            lastLineAudioAt = now;
-                            net.OnSentUntracked(written, now);
-                            Interlocked.Add(ref _bytesSent, written);
-                        }
-                        else
-                        {
-                            var payload = RemoteFrames.Audio((uint)timestamp, RemoteAudioCodec.Opus, AudioFormat.Channels, packet.AsSpan(0, written));
-                            if (Send(payload))
-                            {
-                                net.OnSentUntracked(payload.Length, now);
-                                Interlocked.Add(ref _bytesSent, payload.Length);
-                            }
+                            if (line is not null) lastLineAudioAt = now;
+                            var bytes = line is null ? written + 7 : written;
+                            net.OnSentUntracked(bytes, now);
+                            Interlocked.Add(ref _bytesSent, bytes);
                         }
                     }
                     filled -= AudioFormat.FrameSamples;
@@ -2397,6 +2431,8 @@ public sealed partial class SessionRunner : ISessionHost
         if (_main is not null) await Task.WhenAny(_main, Task.Delay(3000));
         _video?.Join(TimeSpan.FromSeconds(3));
         _audio?.Join(TimeSpan.FromSeconds(3));
+        _mediaQueue?.Writer.TryComplete();
+        if (_mediaTask is { } media) await Task.WhenAny(media, Task.Delay(3000));
         // 它自己有 3 秒的期限、不抛异常；多半在上面等线程的时候就报完了
         await telemetry;
         Finish("stopped");

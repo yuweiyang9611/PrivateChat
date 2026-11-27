@@ -90,6 +90,7 @@ public sealed partial class AgentService
         _options = options;
         _ui = ui;
         _hooks = hooks;
+        ClearLocalConsent();
         _input = new InputController(options.DryInputPath is { } path ? new DryRunInputSink(path) : new SendInputSink());
         _config = AgentConfig.Load(options.DataDir);
         _updater = new Updater(options.DataDir);
@@ -703,6 +704,8 @@ public sealed partial class AgentService
                     });
                 return;
             }
+            if (DeferConsentReplay(request)) return;
+            ClearLocalConsent();
             if (_runner is { } old && old.Id != request.SessionId) await StopRunnerCoreAsync(); // 服务端保证旧的已经结束
             if (request.Active)
             {
@@ -714,7 +717,8 @@ public sealed partial class AgentService
             }
             _consent?.Cancel();
             // 用服务器给的相对秒数：这台电脑的时钟不准时，拿绝对时间减本机时间会让弹窗一闪就没
-            consent = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds)));
+            consent = new CancellationTokenSource(TimeSpan.FromSeconds(_hooks.LocalCeiling is null ? Math.Max(1, request.ExpiresInSeconds)
+                : Math.Clamp(request.ExpiresInSeconds, 1, Service.LocalConsentRecord.WindowSeconds)));
             _consent = consent;
             _consentFor = request.SessionId;
         }
@@ -738,7 +742,7 @@ public sealed partial class AgentService
         {
             using var api = new ServerApi(server);
             if (await RecordLocalConsentAsync(request, answer, consent) is not { } allowUac) return;
-            var info = await api.ConsentAsync(request.SessionId, answer.Accept, CancellationToken.None, allowUac);
+            var info = await api.ConsentAsync(request.SessionId, answer.Accept, _hooks.LocalCeiling is null ? CancellationToken.None : consent.Token, allowUac);
             AgentLog.Info($"已{(answer.Accept ? "同意" : "拒绝")} {request.ControllerName} 的远程请求");
             if (answer.Accept && info?.State == RemoteSessionState.Active)
             {
@@ -758,11 +762,13 @@ public sealed partial class AgentService
         {
             AgentLog.Warn($"回复远程请求失败：{ex.Message}");
         }
+        finally { await ClearAfterConsentAsync(consent); }
     }
 
     private void StartRunner(AgentSessionRequest request)
     {
         request = CheckLocalConsent(request);
+        ForgetLocalConsent(request.SessionId);
         var runner = _hooks.SessionFactory?.Invoke(request, _server!) ?? new SessionRunner(request, _server!, CreateSource, ValidatedEncoders, CreateAudioSource, _input, _ui);
         _runner = runner;
         // 建截屏、问验证过的编码器（runner.Start 之后在采集线程上）之前再对一次指纹：连着服务器时装了新显卡驱动、换了显示器，

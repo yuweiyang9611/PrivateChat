@@ -22,7 +22,7 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     private readonly PipeStream _stream;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
-    private PipeChannel(PipeStream stream)
+    internal PipeChannel(PipeStream stream)
     {
         _stream = stream;
     }
@@ -97,18 +97,20 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
         server.RunAsClient(() => action());
     }
 
-    public async Task SendAsync(JsonObject message, CancellationToken ct)
+    public Task SendAsync(JsonObject message, CancellationToken ct) => SendAsync(message, ct, ct);
+
+    internal async Task SendAsync(JsonObject message, CancellationToken queueToken, CancellationToken writeToken)
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(message);
         if (body.Length > MaxMessageBytes) throw new InvalidOperationException($"消息太大（{body.Length} 字节）");
         var frame = new byte[4 + body.Length];
         BitConverter.TryWriteBytes(frame.AsSpan(0, 4), body.Length);
         body.CopyTo(frame, 4);
-        await _writeLock.WaitAsync(ct);
+        await _writeLock.WaitAsync(queueToken);
         try
         {
-            await _stream.WriteAsync(frame, ct);
-            await _stream.FlushAsync(ct);
+            await _stream.WriteAsync(frame, writeToken);
+            await _stream.FlushAsync(writeToken);
         }
         finally
         {

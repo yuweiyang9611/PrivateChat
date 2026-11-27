@@ -145,6 +145,36 @@ it('新画面发过回执前不传键鼠，安全界面上的粘贴不读剪贴�
   }
 })
 
+it('只有对方发了功能位并且当前画面已回执才显示安全界面的 Ctrl+Alt+Del', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const button = () => root.querySelector<HTMLButtonElement>('[data-testid=secure-prompt-sas]')
+  try {
+    app.mount(root)
+    await nextTick()
+    const config = { width: 640, height: 480, fps: 30, monitor: 0, features: 0 }
+    events.config(config)
+    events.desktop({ epoch: 5, kind: DesktopKind.SecurePrompt, see: true, operate: true, sas: false, fresh: true, reason: 0, fromTimestamp: 10 })
+    await nextTick()
+    expect(button()).toBeNull()
+    events.config({ ...config, features: Features.SecureAttention })
+    await nextTick()
+    expect(button()).toBeNull()
+    events.desktopSeen(5)
+    await nextTick()
+    expect(button()).not.toBeNull()
+    send.mockClear()
+    button()!.click()
+    expect(send).toHaveBeenCalledWith(new Uint8Array([FrameType.SpecialKey, 1]))
+    events.config(config)
+    await nextTick()
+    expect(button()).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
 it('暂停的遮罩按对方电脑说的原因提示；没说过（老被控端）就是默认的提示、没有 data-desktop-kind；不认识的原因也用默认的', async () => {
   const root = document.body.appendChild(document.createElement('div'))
   const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)

@@ -165,9 +165,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             if (req.SecureDesktopLevel is { } setting)
                 open.SecureDesktopLevel = Math.Min(before, ServerLevel(setting));
             if (Disallowed(open, device, controller.Role, controller.DisabledAt)
-                || (pinChanged && open.Consent == RemoteConsentType.Unattended)
-                || (open.SecureDesktopLevel < before && SecureDesktopRules.EndsOnLowering(open.Mode, open.Consent,
-                    open.AllowUac, SecureDesktopRules.FromServer(before), SecureDesktopRules.FromServer(open.SecureDesktopLevel))))
+                || (pinChanged && open.Consent == RemoteConsentType.Unattended))
             {
                 open.State = RemoteSessionState.Ended;
                 open.EndedAt = DateTimeOffset.UtcNow;

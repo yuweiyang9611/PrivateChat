@@ -44,6 +44,29 @@ public sealed class DesktopGate
 {
     /// <summary>变松要连着两次看到、隔至少这么久（以后按虚拟机里量到的锁屏标志延迟定）。</summary>
     public const int WidenAfterMs = 100;
+    // 暂定时间，按虚拟机实测的锁屏通知、WTS 标志延迟再定。
+    public const int WinlogonWithoutConsentMs = 2000;
+    public const int RecentLockMs = 3500;
+    private long _lockedUntil;
+    private bool _hadConsent;
+    internal bool SawConsentProcess => _hadConsent;
+
+    public void AnnounceLock(long until)
+    {
+        _lockedUntil = Math.Max(_lockedUntil, until);
+        if (Clock() >= _lockedUntil) return;
+        _candidate = null;
+        _screenConfirmed = false;
+        Apply(RemoteDesktopKind.LockScreen, Name, DesktopAccess.None, RemoteDesktopReason.NotYet);
+    }
+
+    public void ReconfirmForeground()
+    {
+        _candidate = null;
+        _screenSince = Clock();
+        _screenConfirmed = false;
+        Apply(Kind, Name, DesktopAccess.None, _reason);
+    }
     /// <summary>两次看之间隔了这么久以上：等着变松的从头看；安全界面上、有围栏时算新的一段（之前看到的画面不算数了，见 <see cref="GapBump"/>）。</summary>
     public const int GapMs = 1000;
     /// <summary>
@@ -147,6 +170,16 @@ public sealed class DesktopGate
         // 这一次是按时告诉的（看、等锁加起来没超过 FreshMs）：desktop-watch 没卡死，"一直太久没看"从头算
         if (Clock() - nowMs <= FreshMs) _staleSince = null;
         if (gap) _candidate = null;
+        if (nowMs < _lockedUntil) kind = RemoteDesktopKind.LockScreen;
+        var winlogon = kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop);
+        var hold = winlogon && !snapshot.ConsentRunning ? WinlogonWithoutConsentMs : WidenAfterMs;
+        var evidenceLost = winlogon && _hadConsent && !snapshot.ConsentRunning;
+        _hadConsent = winlogon && snapshot.ConsentRunning;
+        if (evidenceLost && Kind == kind && SameName(Name, snapshot.Name))
+        {
+            ReconfirmForeground();
+            return true;
+        }
         var (access, reason) = Resolve(kind);
         var name = snapshot.Name;
         var sameScreen = _known && kind == Kind && SameName(name, Name);
@@ -154,7 +187,7 @@ public sealed class DesktopGate
         {
             // 同一个界面又看到一次：和这一轮第一次看到隔了至少 100 ms 就算看准了（隔了 1 秒以上的从这次重新算）
             if (gap) (_screenSince, _screenConfirmed) = (nowMs, false);
-            else if (nowMs - _screenSince >= WidenAfterMs) _screenConfirmed = true;
+            else if (nowMs - _screenSince >= hold) _screenConfirmed = true;
             if (access == Access && reason == _reason)
             {
                 _candidate = null;
@@ -188,7 +221,7 @@ public sealed class DesktopGate
             _candidate = (kind, name, access, reason, nowMs);
             return gap && GapBump();
         }
-        if (nowMs - c.Since < WidenAfterMs) return false;
+        if (nowMs - c.Since < hold) return false;
         _candidate = null;
         (_screenSince, _screenConfirmed) = (c.Since, true);
         Apply(kind, name, access, reason);
@@ -339,7 +372,7 @@ public sealed class DesktopGate
 
     /// <summary>剪贴板只在平常的桌面上、控制模式、现在能操作（刚从安全界面回来、还没看准的那一下不算）、代数没变、最近看过时读写。</summary>
     public bool CanUseClipboard(int generation)
-        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && !_followFailed && generation == Generation && Fresh();
+        => _known && Kind == RemoteDesktopKind.Normal && _mode == RemoteSessionMode.Control && Access.Operate && FenceOpen && !_followFailed && generation == Generation && Fresh();
 
     /// <summary>采集线程拿着锁问：现在能不能看（太久没看时不能：这一帧不编不发）。</summary>
     public bool CanTryCapture() => Access.See && Fresh();

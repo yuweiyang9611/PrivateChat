@@ -70,7 +70,7 @@ export function desktopReasonName(reason: number): string {
 export interface DesktopState { epoch: number; kind: number; see: boolean; operate: boolean; sas: boolean; fresh: boolean; reason: number; fromTimestamp: number }
 
 /** 被控端支持的可选功能（VideoConfig 的最后一个字节；老版本没有，按 0 算）。VideoSettings：认识 SetVideo（被控端 0.8.6 起） */
-export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8 } as const
+export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8, SecureAttention: 16 } as const
 
 /** Stats 的标志位（被控端 0.8.6 起）。LoweredForNetwork / LoweredForCpu：自动画质因为网络慢 / 电脑忙不过来降了分辨率；CpuBound：这一阵采集加编码一帧要花掉一帧的大部分时间 */
 export const StatsFlags = { LoweredForNetwork: 1, LoweredForCpu: 2, CpuBound: 4 } as const

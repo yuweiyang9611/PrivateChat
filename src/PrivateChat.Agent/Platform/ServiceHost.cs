@@ -98,6 +98,7 @@ internal static class ServiceHost
             case Native.SERVICE_CONTROL_SESSIONCHANGE:
                 // WTSSESSION_NOTIFICATION：cbSize、dwSessionId
                 var session = eventData != IntPtr.Zero ? (uint)Marshal.ReadInt32(eventData, 4) : ConsoleSession.None;
+                if (eventType == 7) SessionLockNotice.Record(session);
                 Changes.Writer.TryWrite(new SessionChange(eventType, session));
                 return 0;
             default:

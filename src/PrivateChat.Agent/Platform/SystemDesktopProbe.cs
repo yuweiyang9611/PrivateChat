@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using PrivateChat.Agent.Session;
 
 namespace PrivateChat.Agent.Platform;
@@ -41,7 +42,10 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         var consent = string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase) && ConsentInForeground();
         // WTSSessionInfoEx 问不到（ConnectState -1）：认不出来、先暂停；"控制台换了会话"那条规则改用单独问的连接状态（WTSConnectState），
         // 不因为这一种查询出错就当成换了用户
-        return SystemSnapshot.Build(name, locked, info.ConnectState, _connectState, active, ownSession, _user is not null, consent);
+        return SystemSnapshot.Build(name, locked, info.ConnectState, _connectState, active, ownSession, _user is not null, consent) with
+        {
+            ConsentRunning = string.Equals(name, DesktopPolicy.WinlogonDesktop, StringComparison.OrdinalIgnoreCase) && HasSystemConsent(),
+        };
     }
 
     /// <summary>
@@ -55,6 +59,27 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         Native.GetWindowThreadProcessId(window, out var pid);
         if (pid == 0) return false;
         if (_foreground.Window == window && _foreground.Pid == pid) return _foreground.Consent;
+        var consent = IsSystemConsent(pid);
+        _foreground = (window, pid, consent);
+        return consent;
+    }
+
+    private bool HasSystemConsent()
+    {
+        var found = false;
+        foreach (var candidate in Process.GetProcessesByName("consent"))
+        {
+            using (candidate)
+            {
+                try { found |= candidate.SessionId == ownSession && IsSystemConsent((uint)candidate.Id); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            }
+        }
+        return found;
+    }
+
+    private static bool IsSystemConsent(uint pid)
+    {
         var consent = false;
         var process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (process != IntPtr.Zero)
@@ -71,7 +96,6 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
                 Native.CloseHandle(process);
             }
         }
-        _foreground = (window, pid, consent);
         return consent;
     }
 

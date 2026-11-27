@@ -176,6 +176,7 @@ public sealed class HardwareH264Encoder : IVideoEncoder
         var clock = Stopwatch.StartNew(); // 从送进去之后算（ProcessInput 本身偶尔会卡一下，见 WarmUp）
 
         List<byte[]>? parts = null;
+        bool timestampVerified;
         while (true)
         {
             var left = _frameTimeout - clock.Elapsed;
@@ -194,6 +195,7 @@ public sealed class HardwareH264Encoder : IVideoEncoder
             }
             (parts ??= []).Add(sample.Data);
             if (!picture) continue; // 只有 SPS / PPS / SEI：画面在后面
+            timestampVerified = sample.Time.HasValue;
             _pending.RemoveThrough(time);
             break;
         }
@@ -218,7 +220,7 @@ public sealed class HardwareH264Encoder : IVideoEncoder
                 throw Fail($"连续 {MaxKeyMisses} 帧要关键帧都没给（AVEncVideoForceKeyFrame 没有作用）");
             }
         }
-        return new EncodedFrame(bytes, isKey);
+        return new EncodedFrame(bytes, isKey, timestampVerified ? timestamp.Ticks : null);
     }
 
     /// <summary>这一帧没等到：返回 null；送进去了的话下一帧强制关键帧（它晚到的输出会被丢掉）。连续 3 帧这样就算坏了。</summary>

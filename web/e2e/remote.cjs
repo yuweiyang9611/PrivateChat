@@ -37,7 +37,8 @@ const AGENT = path.resolve(ROOT, 'src/PrivateChat.Agent/bin/Debug/net11.0-window
 const TLS13 = process.argv.includes('--agent-tls13')
 /** E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑 */
 const SERVICE_DEV = process.env.E2E_AGENT_MODE === 'service-dev'
-const REALTIME = process.argv.includes('--realtime')
+// 共享测试栈由锁脚本启动，用环境变量只为服务模式选择同一个 --realtime 套件。
+const REALTIME = process.argv.includes('--realtime') || (SERVICE_DEV && process.env.E2E_SERVICE_REALTIME === '1')
 /** --encoder X：被控端的 PRIVATECHAT_AGENT_ENCODER（不给就不设，照环境变量 / 默认的 auto） */
 const ENCODER = process.argv.includes('--encoder') ? process.argv[process.argv.indexOf('--encoder') + 1] : null
 if (ENCODER !== null && !['auto', 'hardware', 'software'].includes(ENCODER)) {
@@ -632,15 +633,35 @@ async function moveOnCanvas(page, fx, fy) {
       { retried: !!retried, told: await lineProblem.textContent().catch(() => ''), line: await lineNow() })
 
     // 点画面上的"切到标准线路"：画面回到中继，记住这个选择，不再去接快速线路；后面的用例都在中继上跑
-    mark = agent.out.length
-    await admin.locator('[data-testid=remote-line-use-standard]').click()
+    const fallback = admin.locator('[data-testid=remote-line-use-standard]')
+    await admin.evaluate(() => {
+      const start = event => {
+        if (!event.target.closest?.('[data-testid=remote-line-use-standard]')) return
+        document.removeEventListener('click', start, true)
+        // 从实际点击开始看网页发出的线路请求。点击前已在途的重试可能在点击后才写进被控端日志。
+        const send = WebSocket.prototype.send
+        const requests = []
+        WebSocket.prototype.send = function (data) {
+          if (this.url.endsWith('/controller') && data instanceof Uint8Array && data[0] === 0x1d) requests.push(data[1])
+          return send.call(this, data)
+        }
+        window.__finishFallbackCheck = () => {
+          WebSocket.prototype.send = send
+          return requests
+        }
+      }
+      document.addEventListener('click', start, true)
+    })
+    await fallback.click()
     const standardNow = await until(async () => (await lineNow()) === 'relay', 10000)
     const picture = await until(async () => (await fpsNow()) >= 5, 15000)
     await sleep(6000) // 之前排着的"重新接"不能再生效
+    const sentAfterFallback = await admin.evaluate(() => window.__finishFallbackCheck())
+    const waitingCover = await admin.locator('[data-testid=remote-line-wait]').count()
     check('快速线路接不上时点"切到标准线路"：画面回到中继，记住了这个选择，不再去接快速线路',
-      !!standardNow && !!picture && (await lineNow()) === 'relay' && (await admin.locator('[data-testid=remote-line-wait]').count()) === 0
-        && (await admin.evaluate(() => localStorage.getItem('remote.transport'))) === 'relay' && !agent.out.slice(mark).includes('控制端要走快速线路'),
-      { line: await lineNow(), fps: await fpsNow(), stored: await admin.evaluate(() => localStorage.getItem('remote.transport')) })
+      !!standardNow && !!picture && (await lineNow()) === 'relay' && waitingCover === 0
+        && (await admin.evaluate(() => localStorage.getItem('remote.transport'))) === 'relay' && sentAfterFallback.includes(0) && !sentAfterFallback.includes(1),
+      { standardNow: !!standardNow, picture: !!picture, waitingCover, sentAfterFallback, line: await lineNow(), fps: await fpsNow(), stored: await admin.evaluate(() => localStorage.getItem('remote.transport')) })
     const soundAfter = await until(async () => {
       const a = await audioNow()
       return a.state === 'playing' && a.peak > 0.1 ? a : null
@@ -1175,7 +1196,14 @@ async function moveOnCanvas(page, fx, fy) {
     await admin.addInitScript(() => {
       const send = WebSocket.prototype.send
       WebSocket.prototype.send = function (data) {
-        if (this.url.endsWith('/controller')) window.__controllerSocket = this
+        if (this.url.endsWith('/controller')) {
+          window.__controllerSocket = this
+          if (data instanceof Uint8Array && data[0] === 0x22) window.__lastSeenEpoch = data[1] | (data[2] << 8)
+          if (data instanceof Uint8Array && data[0] === 0x22 && window.__holdSeen) {
+            window.__heldSeen = data.slice()
+            return
+          }
+        }
         return send.call(this, data)
       }
     })
@@ -1212,6 +1240,15 @@ async function moveOnCanvas(page, fx, fy) {
       { size: await canvasSize(admin), seam: agent.out.slice(deskMark).match(/测试：[^\r\n]*/g) ?? [], desk: deskLines(deskMark) })
 
     // 先按住 Shift（之后暂停了也还按着）
+    await admin.evaluate(() => {
+      window.__gateAudioPackets = 0
+      window.__controllerSocket.addEventListener('message', e => {
+        if (e.data instanceof ArrayBuffer && new Uint8Array(e.data)[0] === 0x08) window.__gateAudioPackets++
+      })
+    })
+    const soundPackets = () => admin.evaluate(() => window.__gateAudioPackets)
+    await sendRaw(admin, [0x1b, 1])
+    const audibleBefore = await until(async () => (await soundPackets()) >= 3, 5000)
     const holdFrom = inputs(agent).length
     await moveOnCanvas(admin, 0.25, 0.5)
     await admin.mouse.down()
@@ -1237,7 +1274,9 @@ async function moveOnCanvas(page, fx, fy) {
     for (const bytes of [[0x11, 0, 1], [0x11, 0, 0], [0x13, 0x1e, 0, 1, 0], [0x13, 0x1e, 0, 0, 0], [0x12, 0, 0, 0x88, 0xff], [0x18, ...Buffer.from('暂停时的字')], [...move]])
       injected = (await sendRaw(admin, bytes)) && injected
     await admin.keyboard.press('a')
+    const pausedAudio = await soundPackets()
     await sleep(800)
+    check('暂停期间中继不再收到声音包', !!audibleBefore && (await soundPackets()) === pausedAudio)
     const during = inputs(agent).slice(pauseFrom)
     check('暂停时绕过页面发的点击、按键、滚轮、文字、移动一样都没到对方电脑；按着的 Shift 也先不松（全部松开只在平常的桌面上发）',
       injected && during.length === 0, { injected, during })
@@ -1367,13 +1406,32 @@ async function moveOnCanvas(page, fx, fy) {
       return pixel[0] > 180 && pixel[1] > 180 && pixel[2] < 90
     }), 8000)
     await deviceSettings({ secureDesktopLevel: 'UacAlways', pin: '246810' })
-    const startPrompt = async (ceiling) => {
+    const startPrompt = async (ceiling, fast = false) => {
       setDesktop()
       await controlWithHook({}, ['--secure-ceiling', ceiling, '--test-desktop', desktopFile, '--test-hold-fresh-ms', '750'], 'accept-uac')
       await until(async () => (await shownFps(admin)) > 0, 20000)
+      if (fast) {
+        await lineSwitch.click()
+        const active = await until(() => admin.locator('[data-testid=remote-stats]').getAttribute('data-line').then(line => line === 'realtime'), 25000)
+        check('服务模式在平常桌面接上测试快速线路', !!active)
+        await admin.evaluate(() => {
+          window.__lastSeenEpoch = -1
+          window.__secureEpoch = -2
+          window.__controllerSocket.addEventListener('message', e => {
+            if (!(e.data instanceof ArrayBuffer)) return
+            const bytes = new Uint8Array(e.data)
+            if (bytes[0] === 0x0b && bytes[3] === 1 && (bytes[4] & 8)) window.__secureEpoch = bytes[1] | (bytes[2] << 8)
+          })
+        })
+      }
       setDesktop({ name: 'Winlogon' })
     }
-    await startPrompt('always')
+    // 前面的断线测试已关掉假 SFU。在新会话里恢复它，验证安全界面和返回后的回执。
+    if (REALTIME && !sfu) sfu = await require('./fake-sfu.cjs').startFakeSfu({ port: SFU_PORT, channel: 'msedge' })
+    await startPrompt('always', REALTIME)
+    if (REALTIME) check('快速线路画出安全界面的新帧后发送同一段的回执', !!await until(() => admin.evaluate(
+      () => window.__secureEpoch >= 0 && window.__secureEpoch === window.__lastSeenEpoch
+    ), 10000))
     check('勾选管理员确认后看到提示和黄色测试画面，键鼠与剪贴板暂停', await followed() && !await admin.locator('[data-testid=remote-type]').isVisible())
     const dryFrom = inputs(agent).length
     await sendRaw(admin, [0x11, 0, 1])
@@ -1381,6 +1439,7 @@ async function moveOnCanvas(page, fx, fy) {
     await sleep(300)
     check('查看管理员确认时绕过网页发送的按下也到不了对方', inputs(agent).length === dryFrom)
     const clipboardFrom = agent.out.length
+    await sendRaw(admin, [0x05, ...Buffer.from('安全界面原始剪贴板帧')])
     await admin.locator('[data-testid=remote-stage]').focus()
     const pasteBlocked = await admin.evaluate(() => {
       const data = new DataTransfer()
@@ -1393,6 +1452,8 @@ async function moveOnCanvas(page, fx, fy) {
       pasteBlocked && tooLong && inputs(agent).length === dryFrom && !agent.out.slice(clipboardFrom).includes('剪贴板写入'))
     // 回到平常桌面，已准许操作、还没交出新画面这段时间的点击不能落到电脑上。
     await admin.evaluate(() => {
+      window.__holdSeen = true
+      window.__heldSeen = null
       window.__normalEpoch = -1
       window.__normalFresh = false
       window.__controllerSocket.addEventListener('message', e => {
@@ -1409,19 +1470,35 @@ async function moveOnCanvas(page, fx, fy) {
     await sendRaw(admin, [0x11, 0, 1])
     await sendRaw(admin, [0x11, 0, 0])
     const fresh = await until(() => admin.evaluate(() => window.__normalFresh), 5000, 20)
-    const earlyDown = inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.down)
-    const delivered = await until(async () => {
-      await sendRaw(admin, [0x11, 0, 1])
-      await sendRaw(admin, [0x11, 0, 0])
-      return inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.down)
-    }, 5000, 80)
-    check('从管理员确认回来，画出新画面前的点击丢弃，画出后能点', !!beforeFresh && !!fresh && !earlyDown && !!delivered)
+    const heldReceipt = await until(() => admin.evaluate(() => window.__heldSeen && (window.__heldSeen[1] | window.__heldSeen[2] << 8) === window.__normalEpoch), 5000)
+    await sendRaw(admin, [0x11, 1, 1])
+    await sendRaw(admin, [0x11, 1, 0])
+    const clipMark = agent.out.length
+    await sendRaw(admin, [0x05, ...Buffer.from('等待回执')])
+    await admin.evaluate(() => {
+      window.__holdSeen = false
+      if (window.__heldSeen) window.__controllerSocket.send(window.__heldSeen)
+    })
+    await sendRaw(admin, [0x11, 2, 1])
+    await sendRaw(admin, [0x11, 2, 0])
+    await sendRaw(admin, [0x05, ...Buffer.from('回执之后写入')])
+    const delivered = await until(() => inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.button === 'Right' && e.down), 5000)
+    const clips = await until(() => agent.out.slice(clipMark).includes('剪贴板写入 6 字'), 5000)
+    const earlyDown = inputs(agent).slice(fenceFrom).some(e => e.t === 'button' && e.button !== 'Right' && e.down)
+    check('从管理员确认回来，回执之前的点击和剪贴板丢弃，回执后能点、能写', !!beforeFresh && !!fresh && !!heldReceipt && !earlyDown && !!delivered
+      && !!clips && !agent.out.slice(clipMark).includes('剪贴板写入 4 字'))
     setDesktop({ name: 'Winlogon' })
     await followed()
     const reductionFrom = agent.out.length
     await deviceSettings({ secureDesktopLevel: 'UacWhenAsked' })
+    const restricted = await until(() => agent.out.slice(reductionFrom).includes('工作进程已收紧远程上限：服务器 1'), 5000)
+    await admin.evaluate(() => {
+      const canvas = document.querySelector('[data-testid=remote-canvas]')
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height)
+    })
+    await sendRaw(admin, [0x16])
     check('调低到勾选档，运行中的工作进程收到新上限，已勾选的远程接着看',
-      !!await until(() => agent.out.slice(reductionFrom).includes('工作进程已收紧远程上限：服务器 1'), 5000) && await followed() && !await admin.locator('[data-testid=remote-ended]').isVisible())
+      !!restricted && await followed() && !await admin.locator('[data-testid=remote-ended]').isVisible())
     await deviceSettings({ secureDesktopLevel: 'None' })
     check('调低到平常桌面，失去查看权限的会话结束', await admin.locator('[data-testid=remote-ended]').waitFor({ timeout: 10000 }).then(() => true, () => false))
 
@@ -1497,7 +1574,7 @@ async function moveOnCanvas(page, fx, fy) {
   const runMode = (await admin.locator('[data-testid=device-run-mode]').textContent())?.trim()
   check('电脑设置显示运行方式；服务上报本机上限后显示档位',
     runMode === (SERVICE_DEV ? '系统服务' : '只在一个 Windows 账户里运行')
-    && (SERVICE_DEV ? reportedDevice?.secureCeiling === 'LockScreen' : reportedDevice?.secureCeiling == null) && !reportedDevice?.agentFeatures?.includes('sas')
+    && (SERVICE_DEV ? reportedDevice?.secureCeiling === 'LockScreen' : reportedDevice?.secureCeiling == null) && !!reportedDevice?.agentFeatures?.includes('sas') === SERVICE_DEV
     && await admin.locator('[data-testid=device-secure-settings]').count() === (SERVICE_DEV ? 1 : 0)
     && await card.locator('[data-testid=device-service-switch-hint]').count() === 0)
   const trustOptions = (await admin.locator('[data-testid=device-trusted] .el-checkbox').allTextContents()).map((s) => s.trim())

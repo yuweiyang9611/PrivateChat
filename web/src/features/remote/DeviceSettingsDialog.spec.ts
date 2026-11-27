@@ -61,6 +61,14 @@ it('服务模式报了本机上限才显示档位，禁用更高的选项，只�
     expect(update).toHaveBeenLastCalledWith('pc', expect.objectContaining({ secureDesktopLevel: 'None' }))
     await nextTick()
 
+    for (const ceiling of ['UacAlways', 'LockScreen'] as const) {
+      device.value = { ...device.value, secureCeiling: ceiling }
+      open.value = true
+      await nextTick()
+      expect(option('Follow')?.closest('label')?.textContent).toContain(i18n.global.t('remote.secureLevel.UacAlways'))
+      expect(section()?.textContent).not.toContain(i18n.global.t('remote.secureCeilingHint'))
+      expect(option('LockScreen')?.disabled).toBe(true)
+    }
     device.value = { ...device.value, agentMode: 'user', serviceMode: false }
     open.value = true
     await nextTick()

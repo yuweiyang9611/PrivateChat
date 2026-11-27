@@ -254,7 +254,7 @@ public class RemoteTests
     }
 
     [PgFact]
-    public async Task Lowering_the_device_level_ends_only_sessions_that_lose_a_secure_desktop()
+    public async Task Lowering_the_device_level_clamps_active_sessions_and_leaves_the_end_decision_to_the_agent()
     {
         await using var x = await SetupAsync();
         var agent = await RegisterAsync(x, x.BobClient);
@@ -263,17 +263,18 @@ public class RemoteTests
         var pin = await x.BobClient.PatchAsJsonAsync(url, new { pin = "135790" });
         Assert.Equal(HttpStatusCode.OK, pin.StatusCode);
 
-        foreach (var (mode, consent, allowUac, ceiling, to, ends) in new[]
+        foreach (var (mode, consent, allowUac, ceiling, to) in new (string, string, bool, int?, string)[]
         {
-            ("View", "Prompt", true, 3, "None", false),
-            ("View", "Unattended", false, 3, "None", true),
-            ("Control", "Prompt", false, 3, "None", false),
-            ("Control", "Prompt", true, 3, "UacWhenAsked", false),
-            ("Control", "Prompt", true, 3, "None", true),
-            ("Control", "Unattended", false, 3, "UacAlways", true),
-            ("Control", "Unattended", false, 2, "UacAlways", true),
-            ("Control", "Unattended", false, 2, "UacWhenAsked", true),
-            ("Control", "Unattended", false, 1, "None", true),
+            ("Control", "Unattended", false, null, "None"),
+            ("View", "Prompt", true, 3, "None"),
+            ("View", "Unattended", false, 3, "None"),
+            ("Control", "Prompt", false, 3, "None"),
+            ("Control", "Prompt", true, 3, "UacWhenAsked"),
+            ("Control", "Prompt", true, 3, "None"),
+            ("Control", "Unattended", false, 3, "UacAlways"),
+            ("Control", "Unattended", false, 2, "UacAlways"),
+            ("Control", "Unattended", false, 2, "UacWhenAsked"),
+            ("Control", "Unattended", false, 1, "None"),
         })
         {
             await hub.Connection.InvokeAsync(AgentHubEvents.Report, new AgentReport("0.5.0", "Windows", [], "service", [], ceiling));
@@ -289,8 +290,9 @@ public class RemoteTests
             var patch = await x.BobClient.PatchAsJsonAsync(url, new { secureDesktopLevel = to });
             Assert.Equal(HttpStatusCode.OK, patch.StatusCode);
             var current = await (await x.BobClient.GetAsync(sessionUrl)).ReadAsync<RemoteSessionDto>();
-            Assert.Equal(ends ? RemoteSessionState.Ended : RemoteSessionState.Active, current.State);
+            Assert.Equal(RemoteSessionState.Active, current.State);
             Assert.Equal((int)Enum.Parse<SecureDesktopLevel>(to), current.SecureDesktopLevel);
+            (await x.BobClient.PostJsonAsync(sessionUrl + "/end", new { })).EnsureSuccessStatusCode();
         }
     }
 
@@ -330,7 +332,7 @@ public class RemoteTests
             new { accept = true, allowUac = true })).EnsureSuccessStatusCode();
         // 只在这次测试的库里让写会话失败，检查整个 PATCH 回滚。
         await x.App.WithDbAsync(db => db.Database.ExecuteSqlRawAsync(
-            "ALTER TABLE remote_sessions ADD CONSTRAINT test_keep_open CHECK (ended_at IS NULL)"));
+            "ALTER TABLE remote_sessions ADD CONSTRAINT test_keep_cap CHECK (secure_desktop_level > 0)"));
         var failed = await x.BobClient.PatchAsJsonAsync($"/api/devices/{agent.DeviceId}", new { secureDesktopLevel = "None" });
         Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
         var device = Assert.Single(await DevicesAsync(x.BobClient));

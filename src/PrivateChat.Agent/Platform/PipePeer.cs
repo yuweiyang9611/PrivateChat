@@ -11,7 +11,7 @@ namespace PrivateChat.Agent.Platform;
 /// 管道断了：<see cref="RunAsync"/> 返回，所有还在等回答的调用抛 IOException。
 /// 消息正文用 System.Text.Json 的 Web 默认设置（驼峰、枚举按字符串），<see cref="Body{T}"/> / <see cref="With{T}"/> 在类型和 JSON 之间转。
 /// </summary>
-internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Task<JsonObject?>> handler)
+internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Task<JsonObject?>> handler, string? orderedNotification = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -44,7 +44,8 @@ internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Tas
                 }
                 if (message["cmd"]?.GetValue<string>() is not { } cmd) continue;
                 var id = message["id"]?.GetValue<int>();
-                _ = Task.Run(() => DispatchAsync(cmd, id, message, ct), CancellationToken.None);
+                if (id is null && cmd == orderedNotification) await DispatchAsync(cmd, null, message, ct);
+                else _ = Task.Run(() => DispatchAsync(cmd, id, message, ct), CancellationToken.None);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or InvalidDataException or JsonException)
@@ -100,8 +101,25 @@ internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Tas
         message["id"] = id;
         try
         {
-            await channel.SendAsync(message, ct);
-            var reply = await waiter.Task.WaitAsync(timeout, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout);
+            JsonObject reply;
+            try
+            {
+                // 排队超时即可丢弃。已经开始写的长度帧要写完，截断半条会破坏后面所有消息。
+                var writing = channel.SendAsync(message, deadline.Token, ct);
+                try { await writing.WaitAsync(deadline.Token); }
+                catch (OperationCanceledException) when (!writing.IsCompleted)
+                {
+                    _ = writing.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    throw;
+                }
+                reply = await waiter.Task.WaitAsync(deadline.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException($"等待管道回答 {cmd} 超时");
+            }
             if (reply["error"]?.GetValue<string>() is { } error) throw new PipeCallException($"{cmd}：{error}");
             reply.Remove("re");
             return reply;

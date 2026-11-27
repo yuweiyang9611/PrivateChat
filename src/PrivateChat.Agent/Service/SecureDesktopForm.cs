@@ -53,7 +53,23 @@ internal sealed class SecureDesktopForm : Form
             var selected = Array.FindIndex(choices, c => c.Checked);
             if (selected < 0 || selected == original) return;
             column.Enabled = false;
-            try { await Call("setSecureDesktop", new JsonObject { ["ceiling"] = selected }); Close(); }
+            try
+            {
+                JsonObject reply;
+                try { reply = await Call("setSecureDesktop", new JsonObject { ["ceiling"] = selected }); }
+                catch (Exception ex) when (ex is TimeoutException or IOException)
+                {
+                    reply = await Call("getSecureDesktop", null);
+                    if (reply["ceiling"]?.GetValue<int>() != selected)
+                    {
+                        current.Text = $"当前设置：{LevelName(reply["ceiling"]!.GetValue<int>())}。尚未确认保存，请稍后查看。";
+                        return;
+                    }
+                }
+                if (reply["propagated"]?.GetValue<bool>() != true)
+                    MessageBox.Show(this, "本机设置已保存。远程会话和网页可能还在更新。");
+                Close();
+            }
             finally { if (!IsDisposed) column.Enabled = true; }
         });
     }

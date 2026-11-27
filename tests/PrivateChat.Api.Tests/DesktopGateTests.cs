@@ -16,7 +16,7 @@ namespace PrivateChat.Api.Tests;
 public class DesktopGateTests
 {
     private static readonly DesktopSnapshot Default = DesktopSnapshot.Normal(1);
-    private static readonly DesktopSnapshot Winlogon = Default with { Name = "Winlogon" };
+    private static readonly DesktopSnapshot Winlogon = Default with { Name = "Winlogon", ConsentRunning = true };
     private static readonly DesktopSnapshot Curtain = Default with { Locked = true };
     /// <summary>PromptOnSecureDesktop=0：UAC 提示在平常的桌面上（consent.exe 在前台）。</summary>
     private static readonly DesktopSnapshot ConsentOnDefault = Default with { ConsentForeground = true };
@@ -76,6 +76,32 @@ public class DesktopGateTests
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250);
         Assert.False(gate.TextTooLong(limit));
         Assert.True(gate.TextTooLong(limit + "x"));
+    }
+
+    [Fact]
+    public void Winlogon_without_consent_waits_longer_and_lock_notice_overrides_stale_probes()
+    {
+        long now = 100;
+        var gate = Started(UacSeeOnly, clock: () => now);
+        var securityScreen = Winlogon with { ConsentRunning = false };
+        for (now = 150; now < 2150; now += 50)
+        {
+            gate.Observe(securityScreen, RemoteDesktopKind.SecurePrompt, now);
+            Assert.False(gate.CanSee());
+        }
+        gate.Observe(securityScreen, RemoteDesktopKind.SecurePrompt, now);
+        Assert.True(gate.CanSee());
+        gate.ReconfirmForeground();
+        Assert.False(gate.CanSee());
+        now += 100;
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
+        Assert.True(gate.CanSee());
+        gate.AnnounceLock(now + DesktopGate.RecentLockMs);
+        Assert.False(gate.CanSee());
+        now += 200;
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
+        Assert.Equal(RemoteDesktopKind.LockScreen, gate.Kind);
+        Assert.False(gate.CanSee());
     }
 
     [Fact]
@@ -162,6 +188,10 @@ public class DesktopGateTests
         Assert.False(gate.Observe(Default, RemoteDesktopKind.Normal, 350));
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 400));
         Assert.Equal(new DesktopAccess(true, true), gate.Access);
+        Assert.False(gate.CanUseClipboard(gate.Generation));
+        gate.MarkFresh(400);
+        Assert.False(gate.CanUseClipboard(gate.Generation));
+        Assert.True(gate.OnSeen(gate.Epoch));
         Assert.True(gate.CanUseClipboard(gate.Generation));
     }
 
@@ -765,6 +795,10 @@ public class DesktopGateTests
         var gate = Started();
         var before = Item(gate);
         gate.ReportFollowFailure();
+        var failedGeneration = gate.Generation;
+        Assert.NotEqual(before.Generation, failedGeneration);
+        gate.ReportFollowFailure();
+        Assert.Equal(failedGeneration, gate.Generation);
         Assert.True(gate.CanTryCapture());
         Assert.False(gate.CanSee());
         Assert.False(gate.CanApply(before, "Default"));

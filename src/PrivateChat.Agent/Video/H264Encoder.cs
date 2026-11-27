@@ -177,7 +177,7 @@ public sealed class H264Encoder : IVideoEncoder
             Marshal.ReleaseComObject(buffer);
         }
 
-        var bytes = DrainOutput(out var cleanPoint);
+        var bytes = DrainOutput(out var cleanPoint, out var captureTicks);
         if (bytes is null) return null;
 
         var isKey = cleanPoint || H264.IsKeyFrame(bytes);
@@ -186,12 +186,13 @@ public sealed class H264Encoder : IVideoEncoder
             if (H264.ParameterSets(bytes) is { } sets) _parameterSets = sets;
             else if (_parameterSets is { } cached) bytes = [.. cached, .. bytes];
         }
-        return new EncodedFrame(bytes, isKey);
+        return new EncodedFrame(bytes, isKey, captureTicks);
     }
 
-    private byte[]? DrainOutput(out bool cleanPoint)
+    private byte[]? DrainOutput(out bool cleanPoint, out long? captureTicks)
     {
         cleanPoint = false;
+        captureTicks = null;
         List<byte[]>? chunks = null;
         var providesSamples = (_outputInfo.Flags & (MF.MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MF.MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
         while (true)
@@ -216,6 +217,8 @@ public sealed class H264Encoder : IVideoEncoder
                 var produced = mine ?? (IMFSample)Marshal.GetObjectForIUnknown(data.Sample);
                 try
                 {
+                    long? time = produced.GetSampleTime(out var ticks) >= 0 ? ticks : null;
+                    captureTicks = chunks is null || captureTicks == time ? time : null;
                     if (produced.GetUINT32(MF.SampleExtension_CleanPoint, out var clean) >= 0 && clean != 0) cleanPoint = true;
                     MF.Check(produced.ConvertToContiguousBuffer(out var contiguous), "读取编码输出");
                     try

@@ -82,7 +82,8 @@ public sealed class FileDesktopProbe(string path, uint ownSession) : IDesktopPro
         var locked = Flag(o, "locked", whenMissing: false);
         var state = active switch { true => Active, null => -1, false => loggedOn ? Disconnected : Connected };
         return SystemSnapshot.Build(name, info ? locked : null, info ? state : -1, () => state,
-            console ? ownSession : ownSession + 1, ownSession, loggedOn, Flag(o, "consent", whenMissing: false) ?? false);
+            console ? ownSession : ownSession + 1, ownSession, loggedOn, Flag(o, "consent", whenMissing: false) ?? false)
+            with { ConsentRunning = Flag(o, "consentRunning", false) == true };
     }
 
     /// <summary>没写这一项：whenMissing（不给时当 true：console、active、loggedOn）；写成 null：null。</summary>

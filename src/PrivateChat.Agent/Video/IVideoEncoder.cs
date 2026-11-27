@@ -3,11 +3,11 @@ namespace PrivateChat.Agent.Video;
 // 这个文件不碰 Windows（测试项目把它直接编进去，VideoEncodersTests 用到 ValidatedEncoder）。
 
 /// <summary>编好的一帧（Annex B）；IsKey：IDR 帧，前面总带着 SPS / PPS。</summary>
-public readonly record struct EncodedFrame(byte[] Data, bool IsKey);
+public readonly record struct EncodedFrame(byte[] Data, bool IsKey, long? CaptureTicks = null);
 
 /// <summary>
 /// H.264 编码器：Windows 自带的软件编码器（H264Encoder）或显卡的硬件编码器（HardwareH264Encoder），由 VideoEncoders.Create 挑。
-/// 只在采集线程上用；Encode 返回的就是这一帧的输出（或者这一帧没有输出时 null），采集循环据此记账。
+/// 只在采集线程上用；输出可能晚到，CaptureTicks 来自输出样本。
 /// </summary>
 public interface IVideoEncoder : IDisposable
 {

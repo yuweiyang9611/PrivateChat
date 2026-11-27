@@ -179,6 +179,14 @@ it.each(['切到标准', '关闭会话'])('%s 后取消还在等待的重试', (
   expect(agent.transports).toEqual(action === '切到标准' ? [Transport.Realtime, Transport.Relay] : [Transport.Realtime])
 })
 
+it('手动改回中继时立即请求关键帧，即使静止的桌面没有继续发画面', () => {
+  agent.fail()
+  agent.frames.length = 0
+  client.setTransport(false)
+  const media = agent.frames.filter(frame => frame[0] === FrameType.SetTransport || frame[0] === FrameType.RequestKeyFrame)
+  expect(media).toEqual([[FrameType.SetTransport, Transport.Relay], [FrameType.RequestKeyFrame]])
+})
+
 it('五次自动重试耗尽后保持快速线路的失败提示，用户可重新开始', () => {
   for (const delay of [300, 2000, 5000, 10000, 15000]) {
     agent.fail()

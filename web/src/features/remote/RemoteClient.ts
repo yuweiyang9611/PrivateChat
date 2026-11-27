@@ -383,6 +383,8 @@ export class RemoteClient {
     this.send(encode.setTransport(Transport.Relay))
     this.setLine('relay')
     this.needKey = true
+    // 快速线路可能还没接通就已断开，静止的中继画面不会再来一帧提醒解码器要关键帧。
+    this.requestKey(true)
     this.governor.hold(performance.now(), 2000)
     if (this.wantAudio) this.setAudio(true)
     else this.on.audio?.('off')
@@ -684,9 +686,9 @@ export class RemoteClient {
     this.requestKey()
   }
 
-  private requestKey(): void {
+  private requestKey(transportChanged = false): void {
     const now = performance.now()
-    if (now - this.lastKeyRequest < 500) return
+    if (!transportChanged && now - this.lastKeyRequest < 500) return
     this.lastKeyRequest = now
     this.send(encode.requestKeyFrame())
     this.telemetry?.keyFrameRequest(now)

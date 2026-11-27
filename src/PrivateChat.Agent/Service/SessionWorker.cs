@@ -31,7 +31,7 @@ internal sealed record WorkerStart(
     string? DryInputPath = null,
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
-    string? TestDesktopPath = null, int TestHoldFreshMs = 0);
+    string? TestDesktopPath = null, int TestHoldFreshMs = 0, long LockUntil = 0);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -50,10 +50,11 @@ internal static class SessionWorker
         WatchService(servicePid, stop);
         SessionRunner? runner = null;
         SecureDesktopGrant? pendingLimit = null;
+        long lockUntil = 0;
         var gate = new SemaphoreSlim(1, 1);
         try
         {
-            using var channel = PipeChannel.ConnectAsync(pipe, servicePid, TokenImpersonationLevel.Impersonation, 20_000, stop.Token).GetAwaiter().GetResult();
+            using var channel = PipeChannel.ConnectAsync(pipe, servicePid, TokenImpersonationLevel.Identification, 20_000, stop.Token).GetAwaiter().GetResult();
             PipePeer? peer = null;
             peer = new PipePeer(channel, async (cmd, message) =>
             {
@@ -68,6 +69,7 @@ internal static class SessionWorker
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
                             if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
                             runner = Create(start, new WorkerUi(peer!), peer!);
+                            runner.AnnounceLock(Math.Max(lockUntil, start.LockUntil));
                             runner.Start();
                         }
                         finally
@@ -83,6 +85,15 @@ internal static class SessionWorker
                         AgentLog.Info($"远程会话开始：{start.Request.SessionId}（{start.Request.ControllerName}，{start.Request.Mode}）");
                         return [];
                     }
+                    case "sessionLock":
+                        await gate.WaitAsync();
+                        try
+                        {
+                            lockUntil = Math.Max(lockUntil, message["until"]!.GetValue<long>());
+                            runner?.AnnounceLock(lockUntil);
+                        }
+                        finally { gate.Release(); }
+                        return [];
                     case "restrict":
                         var reduction = PipePeer.Body<SecureDesktopGrant>(message);
                         await gate.WaitAsync();
@@ -157,11 +168,21 @@ internal static class SessionWorker
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
             new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None,
-                () => peer.CallAsync("secureFrame", null, TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true,
+                ct => ConfirmFrame(peer, ct),
                 (generation, kind, see, operate) => peer.NotifyAsync("desktop", new JsonObject
                 {
                     ["generation"] = generation, ["kind"] = (int)kind, ["see"] = see, ["operate"] = operate,
-                }, CancellationToken.None)));
+                }, CancellationToken.None), async ct =>
+                {
+                    var reply = await peer.CallAsync("sendSas", null, TimeSpan.FromSeconds(5), ct);
+                    return reply["ok"]?.GetValue<bool>() == true ? null : reply["reason"]?.GetValue<string>() ?? "这次远程不能按 Ctrl+Alt+Del";
+                }));
+    }
+
+    private static bool ConfirmFrame(PipePeer peer, CancellationToken ct)
+    {
+        try { return peer.CallAsync("secureFrame", null, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true; }
+        catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return false; }
     }
 
     /// <summary>

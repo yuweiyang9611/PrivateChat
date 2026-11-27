@@ -79,7 +79,7 @@ internal static class AgentServiceHost
         {
             AgentLog.Info($"PrivateChat Agent {AgentService.Version} 服务启动{(dev is null ? "" : "（开发模式，不是真的服务）")}，数据目录 {dataDir}");
             if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
-            if (dev is null) ServiceFixups.AtStartup();
+            if (dev is null) ServiceFixups.Apply();
             var settings = new SecureDesktopSettings(dev);
             var bridge = new HelperBridgeUi();
             var helpers = new HelperSupervisor(bridge, dev is null ? [] : ["--headless-ui", dataDir, "--consent", dev.Consent]);
@@ -90,10 +90,11 @@ internal static class AgentServiceHost
                 () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
             var hooks = new AgentHooks(
                 LocalCeiling: settings.Read,
+                Features: () => WorkerSessionHost.SasAvailable() ? ["sas"] : [],
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
                     () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, dev?.BusyPattern ?? false, dev?.DryInputPath, dev?.TestElevated,
                         TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0),
-                    bridge, logDir, SecureDesktopGrant.ForSession(request, settings.Read())),
+                    bridge, logDir, SecureDesktopGrant.ForSession(request, settings.Read()) with { CanSendSas = WorkerSessionHost.SasAvailable() }),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
                 ApplyUpdate: ServiceUpdate.Begin);

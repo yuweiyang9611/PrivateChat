@@ -109,12 +109,7 @@ internal static class Installer
         Directory.CreateDirectory(ServicePaths.RuntimeDir);
 
         progress("打开远程 Ctrl+Alt+Del 的系统策略……");
-        var info = File.Exists(InstallInfoPath) ? JsonNode.Parse(File.ReadAllText(InstallInfoPath)) as JsonObject ?? [] : [];
-        if (!info.ContainsKey("sasOriginal")) info["sasOriginal"] = SasPolicy.Read();
-        info["version"] = AgentService.Version;
-        info["installedAt"] = DateTimeOffset.Now.ToString("O");
-        File.WriteAllText(InstallInfoPath, info.ToJsonString());
-        SasPolicy.Write(SasPolicy.Allowing(info["sasOriginal"]?.GetValue<int?>()));
+        ServiceFixups.UpdateInstallRecord(InstallInfoPath);
 
         ServiceFixups.Apply();
         progress("安装服务……");

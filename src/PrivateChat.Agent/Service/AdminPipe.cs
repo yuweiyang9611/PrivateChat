@@ -12,7 +12,7 @@ namespace PrivateChat.Agent.Service;
 ///   status → {version, state}；setup {text} → 换成这个配置串（重新登记设备码）。
 /// 一次只处理一个连接；名字被别人先占了（服务重启的空档里）建不起来就过一会儿再试，不让服务崩。
 /// </summary>
-internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, SecureDesktopSettings settings, Func<Task> changed)
+internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, SecureDesktopSettings settings, Func<PrivateChat.Contracts.Remote.SecureDesktopLevel, Task> changed)
 {
     public const string Name = "PrivateChat.Agent.Admin";
 
@@ -21,23 +21,30 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
         var security = PipeChannel.Security(PipeChannel.LocalSystem, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
         while (!ct.IsCancellationRequested)
         {
-            PipeChannel channel;
-            try
-            {
-                channel = await PipeChannel.ListenAsync(Name, security, expectedClientPid: null, ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+            try { await ServeOwnedAsync(security, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
-                AgentLog.Warn($"管理管道建不起来（{ex.Message}），30 秒后再试");
-                await Task.Delay(TimeSpan.FromSeconds(30), ct);
-                continue;
+                AgentLog.Warn($"管理管道出错，1 秒后再试：{ex.Message}");
+                await Task.Delay(1000, ct);
             }
-            await using (channel)
+        }
+    }
+
+    private async Task ServeOwnedAsync(PipeSecurity security, CancellationToken ct)
+    {
+        NamedPipeServerStream Listen(bool first) => NamedPipeServerStreamAcl.Create(Name, PipeDirection.InOut, 2,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | (first ? PipeOptions.FirstPipeInstance : PipeOptions.None),
+            64 * 1024, 64 * 1024, security);
+        var next = Listen(true);
+        try
+        {
+            while (!ct.IsCancellationRequested)
             {
+                await next.WaitForConnectionAsync(ct);
+                await using var channel = new PipeChannel(next);
+                // 已连接的一端还开着时先占好下一端。普通用户没有创建同名实例的权限。
+                next = Listen(false);
                 try
                 {
                     if (!IsElevatedAdministrator(channel))
@@ -56,6 +63,7 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
                 }
             }
         }
+        finally { await next.DisposeAsync(); }
     }
 
     private Task<JsonObject?> HandleAsync(string cmd, JsonObject message)
@@ -81,20 +89,33 @@ internal sealed class AdminPipe(HelperBridgeUi bridge, Func<string> state, Secur
         }
     }
 
-    private readonly SemaphoreSlim _settingsLock = new(1, 1);
+    private readonly Lock _settingsLock = new();
 
-    private async Task<JsonObject?> SetCeilingAsync(int level)
+    private Task<JsonObject?> SetCeilingAsync(int level)
     {
-        await _settingsLock.WaitAsync();
-        try
+        lock (_settingsLock)
         {
             settings.Write(level);
-            await changed();
-            bridge.SecureDesktopChanged(settings.Read());
+            var saved = settings.Read();
+            if ((int)saved != level) throw new IOException("没有读回刚保存的上限");
             SessionAudit.Write($"本机的远程上限改为 {level}");
-            return [];
+            bridge.SecureDesktopChanged(saved);
+            var notify = PropagateAsync(saved);
+            return Task.FromResult<JsonObject?>(new JsonObject
+            {
+                ["ceiling"] = level, ["propagated"] = notify.IsCompletedSuccessfully && notify.Result,
+            });
         }
-        finally { _settingsLock.Release(); }
+    }
+
+    private async Task<bool> PropagateAsync(PrivateChat.Contracts.Remote.SecureDesktopLevel saved)
+    {
+        try { await changed(saved); return true; }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"上限已保存，通知远程会话或服务器失败：{ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>以连上来的进程的身份看它的令牌：提权了、而且是管理员组的。</summary>

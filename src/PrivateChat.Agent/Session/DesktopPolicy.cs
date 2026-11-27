@@ -13,6 +13,9 @@ namespace PrivateChat.Agent.Session;
 /// </summary>
 public sealed record DesktopSnapshot(string? Name, bool? Locked, bool OwnSessionIsConsole, bool? ConnectActive, bool LoggedOn, bool ConsentForeground)
 {
+    /// <summary>本会话中确认有系统的 consent.exe 在运行。</summary>
+    public bool ConsentRunning { get; init; }
+
     /// <summary>现在的控制台会话号（0xFFFFFFFF = 正在切换）。</summary>
     public uint ActiveConsole { get; init; }
 

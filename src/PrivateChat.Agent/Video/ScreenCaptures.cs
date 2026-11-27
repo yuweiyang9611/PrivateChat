@@ -45,6 +45,8 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
     private int _epoch = -1;
     private bool _secure;
     private bool _temporaryGdi;
+    private long? _firstAttempt;
+    private const int FirstImageTimeoutMs = 1000;
     public int ContentEpoch { get; private set; } = -1;
 
     public void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind)
@@ -53,6 +55,7 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
         ContentEpoch = -1;
         _secure = kind == PrivateChat.Contracts.Remote.RemoteDesktopKind.SecurePrompt;
         _temporaryGdi = false;
+        _firstAttempt = null;
         _dxgi?.DesktopChanged();
         _gdi.DesktopChanged(epoch, kind);
     }
@@ -102,9 +105,12 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
             try
             {
                 _dxgi ??= new DxgiScreenSource();
+                if (_secure) _firstAttempt ??= Environment.TickCount64;
                 var frame = _dxgi.Capture(screen, width, height);
                 if (_secure && _dxgi.Denied) throw new CaptureFallbackException("Windows 安全界面上不能复制桌面");
                 if (_dxgi.HasDesktopImage) ContentEpoch = _epoch;
+                else if (_secure && ContentEpoch != _epoch && Environment.TickCount64 - _firstAttempt >= FirstImageTimeoutMs)
+                    throw new CaptureFallbackException("Windows 安全界面上一直没有桌面画面");
                 _usingDxgi = true;
                 SetName(_dxgi.Name);
                 return frame;
