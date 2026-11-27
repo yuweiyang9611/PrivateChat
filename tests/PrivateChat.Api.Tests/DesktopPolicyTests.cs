@@ -36,7 +36,8 @@ public class DesktopPolicyTests
     [InlineData(RemoteConsentType.Prompt, false, 0, false)]
     [InlineData(RemoteConsentType.Prompt, true, 0, true)]
     [InlineData(RemoteConsentType.Unattended, false, 1, true)]
-    [InlineData(RemoteConsentType.Trusted, false, 2, false)]
+    [InlineData(RemoteConsentType.Trusted, false, 2, true)]
+    [InlineData(RemoteConsentType.Trusted, false, 3, false)]
     public void Version_cap_and_session_reductions(RemoteConsentType consent, bool checkbox, int local, bool ends)
     {
         var request = new AgentSessionRequest(Guid.NewGuid(), "家人", RemoteSessionMode.Control, consent, default, true, 0, 3, checkbox);
@@ -44,8 +45,9 @@ public class DesktopPolicyTests
         var next = grant.Restrict(grant with { LocalCeiling = (SecureDesktopLevel)local });
         Assert.Equal(ends, grant.EndsWhenChangedTo(next, request));
         Assert.Equal(next, next.Restrict(grant));
-        Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, request.Mode, consent, grant).Operate);
-        Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, request.Mode, consent, grant).See);
+        // 这个版本：UAC 上能操作（点同意的要勾选），锁屏只给 PIN、免同意
+        Assert.Equal(consent != RemoteConsentType.Prompt || checkbox, DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, request.Mode, consent, grant).Operate);
+        Assert.Equal(consent != RemoteConsentType.Prompt, DesktopPolicy.Decide(RemoteDesktopKind.LockScreen, request.Mode, consent, grant).Operate);
         var server = grant.Restrict(grant with { ServerLevel = 0, AllowUac = false });
         Assert.Equal(server, server.Restrict(grant));
         Assert.False(DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, request.Mode, consent, server).See);

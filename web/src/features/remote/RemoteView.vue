@@ -155,11 +155,21 @@ const pausedHint = computed(() => t(DESKTOP_HINTS[pausedDesktop.value?.reason ??
 const targetDevice = computed(() => remote.devices.find((device) => device.id === session.value?.targetDeviceId))
 const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevice.value.agentMode === 'user')
 const securePrompt = computed(() => desktop.value?.kind === DesktopKind.SecurePrompt && desktop.value.see && !secureDesktop.value)
+/** 对方电脑在锁屏上、这边能看（PIN、免同意名单的远程）。 */
+const lockScreen = computed(() => desktop.value?.kind === DesktopKind.LockScreen && desktop.value.see && !secureDesktop.value)
+/** 安全界面、锁屏上的标签：能看不能操作时说为什么（电脑前有人在用 / 只能看）。 */
+const secureLabelHint = computed(() => {
+  if (!desktop.value || desktop.value.operate) return ''
+  if (desktop.value.reason === DesktopReason.LocalUser) return t('remote.viewer.desktopHints.localUser')
+  return securePrompt.value ? t('remote.viewer.securePromptHint') : t('remote.viewer.lockScreenHint')
+})
 const primary = computed(() => monitors.value.find(m => m.primary))
 const onSecureScreen = computed(() => desktop.value !== null && desktop.value.kind !== DesktopKind.Normal)
 const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value
   && (desktop.value?.operate ?? true) && (!onSecureScreen.value || (desktop.value?.see && desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
-const canSas = computed(() => control.value && (features.value & Features.SecureAttention) !== 0)
+// 对方说了在哪种界面上（新的被控端）：要这一段的新画面画出来、回过"看到了"，被控端才会按（回到平常桌面那一段也一样，见复查）
+const canSas = computed(() => control.value && (features.value & Features.SecureAttention) !== 0
+  && (desktop.value === null || (desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -821,13 +831,22 @@ watch(textOpen, (open) => {
   <div ref="root" class="fixed inset-0 z-[2000] flex flex-col bg-black text-white" data-testid="remote-view">
     <!-- 工具栏 -->
     <header class="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2" style="background: #1c1a19">
-      <div class="min-w-0 text-sm" :class="securePrompt ? 'flex basis-full flex-wrap items-center gap-y-1' : 'flex-1 truncate'">
+      <div class="min-w-0 text-sm" :class="securePrompt || lockScreen ? 'flex basis-full flex-wrap items-center gap-y-1' : 'flex-1 truncate'">
         <span class="font-medium">{{ session?.deviceName }}</span>
         <span v-if="session?.mode === 'View'" class="ml-2 rounded px-1.5 py-0.5 text-xs" style="background: #3a3530">{{ t('remote.viewer.viewOnly') }}</span>
-        <span v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt">
-          {{ t('remote.viewer.securePrompt') }}<template v-if="!desktop?.operate"> · {{ t('remote.viewer.securePromptHint') }}</template>
+        <span
+          v-if="securePrompt" class="ml-2 rounded bg-amber-100 px-2 py-1 text-xs text-amber-950" role="status" data-testid="remote-secure-prompt"
+          :data-desktop-reason="desktopReasonName(desktop!.reason)"
+        >
+          {{ t('remote.viewer.securePrompt') }}<template v-if="secureLabelHint"> · {{ secureLabelHint }}</template>
         </span>
-        <el-button v-if="securePrompt && canSas" size="small" data-testid="secure-prompt-sas" @click="special('ctrlAltDel')">Ctrl+Alt+Del</el-button>
+        <span
+          v-if="lockScreen" class="ml-2 rounded bg-violet-100 px-2 py-1 text-xs text-violet-950" role="status" data-testid="remote-lock-screen"
+          :data-desktop-reason="desktopReasonName(desktop!.reason)"
+        >
+          {{ t('remote.viewer.lockScreen') }}<template v-if="secureLabelHint"> · {{ secureLabelHint }}</template>
+        </span>
+        <el-button v-if="(securePrompt || lockScreen) && canSas" size="small" data-testid="secure-prompt-sas" @click="special('ctrlAltDel')">Ctrl+Alt+Del</el-button>
         <button v-if="securePrompt && primary && video && primary.index !== video.monitor" type="button" class="ml-2 text-xs underline" data-testid="remote-primary" @click="selectMonitor(primary.index)">
           {{ t('remote.viewer.securePromptPrimary') }}
         </button>
@@ -890,7 +909,11 @@ watch(textOpen, (open) => {
     </header>
 
     <div v-if="textOpen && control" class="flex shrink-0 gap-2 px-3 py-2" style="background: #26231f">
-      <el-input ref="textInput" v-model="textValue" :placeholder="t('remote.viewer.typePlaceholder')" data-testid="remote-text" @keydown.enter="sendText" />
+      <!-- 锁屏上多半是在输密码：这边屏幕上不显示出来 -->
+      <el-input
+        ref="textInput" v-model="textValue" :type="lockScreen ? 'password' : 'text'"
+        :placeholder="t(lockScreen ? 'remote.viewer.typePasswordPlaceholder' : 'remote.viewer.typePlaceholder')" data-testid="remote-text" @keydown.enter="sendText"
+      />
       <el-button type="primary" data-testid="remote-text-send" @click="sendText()">{{ t('remote.viewer.send') }}</el-button>
     </div>
 

@@ -43,6 +43,11 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
     <!-- 每 50 ms 看一次的 desktop-watch（测试里换成假的探测、假的钟，直接调 Probe，不起线程） -->
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopWatch.cs" Link="Agent\DesktopWatch.cs" />
+    <!-- 锁屏：远程替人解锁的账本、电脑前有没有人（假的那个；真电脑上的 RawInputPresence 不编进来）、重新锁屏的记录和提示、勾选绑定的那个人 -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\RelockTracker.cs" Link="Agent\RelockTracker.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\Presence.cs" Link="Agent\Presence.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\Relock.cs" Link="Agent\Relock.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\ConsentBinding.cs" Link="Agent\ConsentBinding.cs" />
   </ItemGroup>
 
   <!-- 被控端程序是 net11.0-windows 的 WinForms 程序，这个测试项目引用不了它。

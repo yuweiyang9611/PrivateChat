@@ -598,7 +598,11 @@ public sealed partial class AgentService
         hub.On<AgentSessionRequest>(AgentHubEvents.SessionRequested, r => { _ = OnRequestedAsync(r); });
         hub.On<AgentSessionEnded>(AgentHubEvents.SessionEnded, e => { _ = OnEndedAsync(e.SessionId, e.Reason); });
         hub.On(AgentHubEvents.Revoked, () => revoked.TrySetResult());
-        hub.Reconnecting += _ => SetConnectionStateAsync(AgentState.Connecting, "网络断开，正在重新连接");
+        hub.Reconnecting += _ =>
+        {
+            SuspendSecureWhileReconnecting();
+            return SetConnectionStateAsync(AgentState.Connecting, "网络断开，正在重新连接");
+        };
         hub.Reconnected += async _ =>
         {
             await SetConnectionStateAsync(AgentState.Online, "在线");
@@ -686,6 +690,7 @@ public sealed partial class AgentService
 
     private async Task OnRequestedAsync(AgentSessionRequest request)
     {
+        if (!KnownRequest(request)) return;
         if (request.SecureDesktopLevel is int level)
             request = request with { SecureDesktopLevel = (int)SecureDesktopRules.FromServer(level) };
         CancellationTokenSource consent;
@@ -697,11 +702,14 @@ public sealed partial class AgentService
             {
                 // 重连补发和收紧通知可能交错。同一次远程只接受更低的上限。
                 if (request.Active)
+                {
                     await RestrictRunningAsync(running, running.Request with
                     {
                         SecureDesktopLevel = SecureDesktopGrant.LowerServerLevel(running.Request.SecureDesktopLevel, request.SecureDesktopLevel),
                         AllowUac = running.Request.AllowUac && request.AllowUac,
                     });
+                    await ResumeSecureAfterReplayAsync(running);
+                }
                 return;
             }
             if (DeferConsentReplay(request)) return;

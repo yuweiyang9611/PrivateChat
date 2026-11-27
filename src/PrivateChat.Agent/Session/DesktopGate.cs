@@ -44,21 +44,46 @@ public sealed class DesktopGate
 {
     /// <summary>变松要连着两次看到、隔至少这么久（以后按虚拟机里量到的锁屏标志延迟定）。</summary>
     public const int WidenAfterMs = 100;
-    // 暂定时间，按虚拟机实测的锁屏通知、WTS 标志延迟再定。
+    /// <summary>
+    /// Winlogon 上认不出是 UAC 提示的（最上面的窗口不是系统的 consent.exe 的：Ctrl+Alt+Del 界面，也可能是锁屏标志还没跟上的锁屏）要连着看这么久才给。
+    /// 暂定时间，按虚拟机实测的锁屏通知、WTS 标志延迟再定。
+    /// </summary>
     public const int WinlogonWithoutConsentMs = 2000;
-    public const int RecentLockMs = 3500;
-    private long _lockedUntil;
+    /// <summary>电脑前的人用了键盘鼠标（真的键鼠，不是远程注入的）：安全界面、锁屏上远程的操作停这么久（还能看）。</summary>
+    public const int LocalUserMs = 5000;
+    private bool _lockHeld;
     private bool _hadConsent;
+    /// <summary>Winlogon 上最上面的窗口（上一次看到的）：换了就重新确认。</summary>
+    private nint _topWindow;
+    private long? _physicalAt;
     internal bool SawConsentProcess => _hadConsent;
+    /// <summary>Winlogon 上看准了的那个最上面的窗口（采集线程核对用；不在 Winlogon 上是 0）。</summary>
+    internal nint TopWindow => _topWindow;
 
-    public void AnnounceLock(long until)
+    /// <summary>
+    /// 服务说这个会话按锁屏算（收到了锁定通知、还没确认解锁，见 Platform/SessionLockNotice）：平常的桌面、UAC 一律当锁屏
+    /// （认不出来的、登录界面照旧）。按上马上生效；放开以后要 desktop-watch 再看准才给。
+    /// </summary>
+    public void HoldLock(bool held)
     {
-        _lockedUntil = Math.Max(_lockedUntil, until);
-        if (Clock() >= _lockedUntil) return;
+        if (_lockHeld == held) return;
+        _lockHeld = held;
+        if (!held || !_known || Kind is not (RemoteDesktopKind.Normal or RemoteDesktopKind.SecurePrompt)) return;
         _candidate = null;
         _screenConfirmed = false;
-        Apply(RemoteDesktopKind.LockScreen, Name, DesktopAccess.None, RemoteDesktopReason.NotYet);
+        Apply(RemoteDesktopKind.LockScreen, Name, DesktopAccess.None, Resolve(RemoteDesktopKind.LockScreen).Reason);
     }
+
+    public bool LockHeld => _lockHeld;
+
+    /// <summary>电脑前的人最近一次真的用键盘鼠标是什么时候（<see cref="Clock"/> 上的毫秒；desktop-watch 每次看之前告诉它）。</summary>
+    public void NotePhysical(long? at)
+    {
+        if (at is { } t && (_physicalAt is not { } old || t > old)) _physicalAt = t;
+    }
+
+    /// <summary>电脑前的人最近 <see cref="LocalUserMs"/> 里用过键盘鼠标。</summary>
+    public bool LocalUserActive => _physicalAt is { } at && Clock() - at < LocalUserMs;
 
     public void ReconfirmForeground()
     {
@@ -170,12 +195,16 @@ public sealed class DesktopGate
         // 这一次是按时告诉的（看、等锁加起来没超过 FreshMs）：desktop-watch 没卡死，"一直太久没看"从头算
         if (Clock() - nowMs <= FreshMs) _staleSince = null;
         if (gap) _candidate = null;
-        if (nowMs < _lockedUntil) kind = RemoteDesktopKind.LockScreen;
+        // 服务说按锁屏算：平常的桌面、UAC 都当锁屏（认不出来的、登录界面不改：那些本来就什么都不给）
+        if (_lockHeld && kind is RemoteDesktopKind.Normal or RemoteDesktopKind.SecurePrompt) kind = RemoteDesktopKind.LockScreen;
         var winlogon = kind == RemoteDesktopKind.SecurePrompt && SameName(snapshot.Name, DesktopPolicy.WinlogonDesktop);
         var hold = winlogon && !snapshot.ConsentRunning ? WinlogonWithoutConsentMs : WidenAfterMs;
         var evidenceLost = winlogon && _hadConsent && !snapshot.ConsentRunning;
+        // 最上面的窗口换了（UAC 提示后面接着是锁屏、另一个提示）：同一个界面也重新确认
+        var topChanged = winlogon && _topWindow != 0 && snapshot.TopWindow != _topWindow;
         _hadConsent = winlogon && snapshot.ConsentRunning;
-        if (evidenceLost && Kind == kind && SameName(Name, snapshot.Name))
+        _topWindow = winlogon ? snapshot.TopWindow : 0;
+        if ((evidenceLost || topChanged) && Kind == kind && SameName(Name, snapshot.Name))
         {
             ReconfirmForeground();
             return true;
@@ -273,10 +302,10 @@ public sealed class DesktopGate
     /// <summary>ViewerHello：这个控制端能不能跟着走、会不会回 DesktopSeen。返回 true = 能不能看 / 操作因此变了（新的一段）。</summary>
     public bool SetViewer(RemoteViewerFeatures features)
     {
-        ViewerFollows = (features & RemoteViewerFeatures.FollowsDesktop) != 0;
-        ViewerAcks = ViewerFollows && (features & RemoteViewerFeatures.AcksDesktop) != 0;
-        // 不会回 DesktopSeen 了：它开不了围栏，这一段也不围（它在安全界面上本来就看不了）
-        if (!ViewerAcks) (FenceArmed, _armNextNormal) = (false, false);
+        // 同一个控制端说过的只增不减：说过会回 DesktopSeen、又说不会了，围栏照旧（不然它能借这一下把回到平常桌面那一段的围栏清掉，
+        // 对着旧画面点）。换了控制端（ResetPeer）才从头算
+        ViewerFollows |= (features & RemoteViewerFeatures.FollowsDesktop) != 0;
+        ViewerAcks |= ViewerFollows && (features & RemoteViewerFeatures.AcksDesktop) != 0;
         _reportPending = true;
         if (!_known) return false;
         var (access, reason) = Resolve(Kind);
@@ -448,8 +477,10 @@ public sealed class DesktopGate
     {
         var (access, reason) = _decide(kind);
         if (kind == RemoteDesktopKind.Normal) return (access, RemoteDesktopReason.None);
-        if (ViewerAcks) return (access, reason);
-        return (DesktopAccess.None, access.See ? RemoteDesktopReason.NotYet : reason);
+        if (!ViewerAcks) return (DesktopAccess.None, access.See ? RemoteDesktopReason.NotYet : reason);
+        // 电脑前的人在用（真的键盘鼠标）：安全界面、锁屏上远程只能看，停一会儿
+        if (access.Operate && LocalUserActive) return (access with { Operate = false }, RemoteDesktopReason.LocalUser);
+        return (access, reason);
     }
 
     private void Apply(RemoteDesktopKind kind, string? name, DesktopAccess access, RemoteDesktopReason reason)

@@ -16,10 +16,10 @@ public class SecureAttentionTests
     {
         var request = new AgentSessionRequest(Guid.NewGuid(), "家人", mode, consent, DateTimeOffset.UtcNow, true, 0, level, checkedLocally);
         var grant = SecureDesktopGrant.ForSession(request, SecureDesktopLevel.UacAlways);
+        Assert.True(grant.CapOperate);
         Assert.False(SecureAttention.Granted(request, grant));
-        Assert.False(SecureAttention.Granted(request, grant with { CanSendSas = true }));
-        Assert.False(SecureAttention.Granted(request, grant with { CapOperate = true }));
-        Assert.Equal(available, SecureAttention.Granted(request, grant with { CapOperate = true, CanSendSas = true }));
+        Assert.False(SecureAttention.Granted(request, grant with { CanSendSas = true, CapOperate = false }));
+        Assert.Equal(available, SecureAttention.Granted(request, grant with { CanSendSas = true }));
     }
 
     [Fact]

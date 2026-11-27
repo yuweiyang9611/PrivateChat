@@ -8,7 +8,7 @@ namespace PrivateChat.Agent.Input;
 
 /// <summary>
 /// 交给键鼠线程的一个输入。Generation：收到时桌面状态的代数（之后换了控制端、进了锁屏就对不上了，丢掉）。
-/// Epoch、FenceOpen 是以后跟随安全桌面时用的，现在固定是 (0, true)。
+/// Epoch、FenceOpen：收到时是第几段、围栏开没开（服务模式跟着安全桌面走时用；普通模式固定是 (0, true)）。
 /// </summary>
 public sealed record InputItem(ControlFrame Frame, int Generation, int Epoch = 0, bool FenceOpen = true);
 
@@ -25,10 +25,12 @@ public enum InputApplied
 
 /// <summary>
 /// 服务模式：键鼠在一个单独的线程（remote-input）上注入，不再在收数据的线程池线程上注入。
-/// 以后这个线程还要跟着输入桌面切（SetThreadDesktop 只管调用它的线程，线程池的线程不能切）；现在只认平常的桌面，和 0.8.13 一样。
+/// 这个线程跟着输入桌面切（SetThreadDesktop 只管调用它的线程，线程池的线程不能切）：给了 <see cref="Target"/> 时，每个输入之前先挂到
+/// 现在允许操作的那个桌面上（UAC、Ctrl+Alt+Del、锁屏），挂不上、不允许就丢掉这个输入，回到原来的桌面；没给时只认平常的桌面，和 0.8.13 一样。
 /// - 收数据的线程只管 <see cref="Post"/>，从不等。这个线程注入时要拿桌面状态那把锁（gateLock），拿着那把锁的人也只调
 ///   <see cref="Post"/>、<see cref="RequestReleaseAll"/>，不会等这个线程，所以不会互相等死。
-/// - 每个输入：lock(gateLock){ canApply 说不行就丢掉；行就 apply }。apply 只是 SendInput，不等任何东西；结果见 <see cref="InputApplied"/>。
+/// - 每个输入：先在锁里问一声 <see cref="Target"/>，锁外挂到那个桌面上（挂不上就丢掉、请桌面那边再看一次）；
+///   再 lock(gateLock){ canApply 说不行就丢掉（它还要对一次这个线程现在挂着的桌面）；行就 apply }。apply 只是 SendInput，不等任何东西；结果见 <see cref="InputApplied"/>。
 /// - 文字按最多 32 个 UTF-16 码元一段发（一次 SendInput 最多 64 个事件），回车、Tab 单独一段；段与段之间放开锁、再看一次还能不能发。
 ///   先看窗口、再 SendInput 的空子（管理员权限的窗口正好这时弹到前台）一次最多漏过去一段：不带回车、Tab 的一截字，或者一个回车 / Tab，
 ///   打进去的一行字自己不会被提交。有一段被挡掉了，这段文字剩下的都不发。
@@ -37,7 +39,7 @@ public enum InputApplied
 /// - 排着的文字另外有个上限（<see cref="TextBudget"/> 个 UTF-16 码元，正在打的那段不算）：控制端发得比这边打得快时，后来的文字丢掉、
 ///   触发 <see cref="Overflowed"/>，不会越排越多（以前在收数据的线程上打字，TCP 自己会让对方慢下来）。
 /// - <see cref="RequestReleaseAll"/>：设个标志、叫醒线程，下一个输入之前先全部松开。不看控制模式、控制端在不在、会话是不是在收尾
-///   （和以前的全部松开一样），但只在允许的桌面上发（allowDesktop，现在只有 Default）；没送进去的松开还记着，之后挂上允许的桌面时再发。
+///   （和以前的全部松开一样），但只在允许的桌面上发（allowDesktop：Default；再加上 <see cref="Target"/> 说的那个）；没送进去的松开还记着，之后挂上允许的桌面时再发。
 /// - 排得深过 32 个时，连着的移动只留最后一个；别的都按收到的顺序来。
 /// - 连着发了 <see cref="GiveWayAfterMs"/>（长文字一段接一段、排着的一个接一个，锁外几乎不停）就在锁外停 1 ms：这把锁不排队，
 ///   刚放开的线程马上又能拿到，等着它的 desktop-watch 会一直拿不到（一次要等一百毫秒上下），gate 就可能因为太久没看误停。
@@ -104,6 +106,12 @@ public sealed class InputPump
 
     /// <summary>连着发了一阵，在锁外停一下（测试换成记数的）。</summary>
     internal Action GiveWay { get; init; } = static () => Thread.Sleep(1);
+
+    /// <summary>
+    /// 拿着 gateLock 调：现在允许在哪个桌面上注入（Default、Winlogon……；null = 哪里都不行）。给了的话每个输入之前这个线程先挂过去，
+    /// 不允许时回到原来的桌面（留在 Default 上时 Windows 自己就不让它点安全桌面）。不给（null）= 不切桌面，和 0.8.13 一样。
+    /// </summary>
+    public Func<string?>? Target { get; init; }
 
     /// <summary>队列满了、或者排着的文字太多了，丢掉了一段文字（又收下一个输入之前只说一次）。在调 Post 的线程上触发。</summary>
     public event Action? Overflowed;
@@ -352,6 +360,12 @@ public sealed class InputPump
             GiveWay();
             _busySince = Now();
         }
+        if (Target is not null && !Follow(attacher))
+        {
+            // 没挂上（输入桌面刚换了、不让去）：这个输入丢掉；松开的话按着的那个还记着，过一会儿全部松开再发
+            if (frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false }) Owe();
+            return false;
+        }
         InputApplied result;
         lock (_gateLock)
         {
@@ -364,6 +378,27 @@ public sealed class InputPump
         if (frame is ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false } or ControlFrame.SpecialKey) Owe();
         return false;
     }
+
+    /// <summary>
+    /// 挂到 <see cref="Target"/> 说的桌面上（锁里问、锁外切：SetThreadDesktop 不在锁里做）。返回 false = 现在哪里都不让发（回到原来的桌面），
+    /// 或者输入桌面不是那个、挂不上（请桌面那边马上再看一次）。挂上之后到 SendInput 之间输入桌面又换了的话，canApply 里对的
+    /// "这个线程挂着的桌面"和 gate 的对不上，或者 SendInput 送不进去，一样不会落到别的桌面上。
+    /// </summary>
+    private bool Follow(IDesktopAttacher attacher)
+    {
+        string? target;
+        lock (_gateLock) target = Target!();
+        if (target is null)
+        {
+            attacher.ReturnToOriginal();
+            return false;
+        }
+        if (attacher.EnsureAttached(n => SameDesktop(n, target)) && SameDesktop(attacher.Current, target)) return true;
+        _recheck();
+        return false;
+    }
+
+    private static bool SameDesktop(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 文字一段一段发；中途不让发了（换了控制端、进了锁屏）、挡掉了（管理员权限的窗口到了前台）或者没送进去，
@@ -401,7 +436,11 @@ public sealed class InputPump
     private void Release(IDesktopAttacher attacher)
     {
         _releaseNow = false;
-        if (!attacher.EnsureAttached(_allowDesktop))
+        // 允许操作的安全桌面上也能全部松开（按着 Ctrl 进了 UAC 提示，在那上面松开）；Default 一直可以
+        string? target = null;
+        if (Target is { } current)
+            lock (_gateLock) target = current();
+        if (!attacher.EnsureAttached(n => _allowDesktop(n) || (target is not null && SameDesktop(n, target))))
         {
             Defer($"全部松开先等一下：{attacher.Problem ?? "这个线程不在输入桌面上"}");
             return;

@@ -13,8 +13,14 @@ namespace PrivateChat.Agent.Session;
 /// </summary>
 public sealed record DesktopSnapshot(string? Name, bool? Locked, bool OwnSessionIsConsole, bool? ConnectActive, bool LoggedOn, bool ConsentForeground)
 {
-    /// <summary>本会话中确认有系统的 consent.exe 在运行。</summary>
+    /// <summary>
+    /// 输入桌面是 Winlogon 时，最上面那个看得见的窗口是本会话里系统的 consent.exe 的（以 SYSTEM 跑、在 System32 下）：
+    /// 屏幕上显示的确实是 UAC 提示（只有进程在跑不算）。只有这样才走短的确认时间。
+    /// </summary>
     public bool ConsentRunning { get; init; }
+
+    /// <summary>输入桌面是 Winlogon 时最上面那个看得见的窗口（0 = 不知道）：换了就算换了一个界面，重新确认。</summary>
+    public nint TopWindow { get; init; }
 
     /// <summary>现在的控制台会话号（0xFFFFFFFF = 正在切换）。</summary>
     public uint ActiveConsole { get; init; }
@@ -38,8 +44,11 @@ public sealed record SecureDesktopGrant(int? ServerLevel, SecureDesktopLevel Loc
     /// <summary>什么都不给：只有平常的桌面（和 0.8.13 一样）。</summary>
     public static readonly SecureDesktopGrant None = new((int)SecureDesktopLevel.None, SecureDesktopLevel.None, false, false, SecureDesktopLevel.None, false);
 
+    /// <summary>这个版本做到了哪一步：UAC、Ctrl+Alt+Del 界面上能看能操作，锁屏（只限 PIN、免同意）也能。</summary>
+    public const SecureDesktopLevel VersionCap = SecureDesktopLevel.LockScreen;
+
     public static SecureDesktopGrant ForSession(AgentSessionRequest request, SecureDesktopLevel ceiling)
-        => new(request.SecureDesktopLevel, ceiling, request.AllowUac, false, SecureDesktopLevel.UacAlways, false);
+        => new(request.SecureDesktopLevel, ceiling, request.AllowUac, false, VersionCap, true);
 
     // 旧服务器没有发上限。与别的应答合并时保留这个原因，权限仍按最低档算。
     public static int? LowerServerLevel(int? current, int? incoming) =>

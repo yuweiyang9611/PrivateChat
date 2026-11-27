@@ -68,6 +68,9 @@ internal sealed class DesktopWatch
 
     /// <summary>写日志用的说明（界面变了、认不出来的原因）。在这个线程上触发。</summary>
     public event Action<string>? Note;
+
+    /// <summary>每看一次、交给 gate 之前（拿着锁，同一个时间）：锁屏那边要先知道电脑前的人动没动键鼠、锁屏标志（Start 之前设）。</summary>
+    public Action<DesktopSnapshot, long>? BeforeObserve { get; set; }
     /// <summary>看的时候出了意外的错（同样的错只报一次）。在这个线程上触发。</summary>
     public event Action<Exception>? Error;
 
@@ -201,6 +204,11 @@ internal sealed class DesktopWatch
         {
             before = _gate.Kind;
             known = _gate.Known;
+            if (BeforeObserve is { } observing)
+            {
+                try { observing(s, now); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Report(ex); }
+            }
             applied = _gate.Observe(s, kind, now);
             (after, access, reason, epoch) = (_gate.Kind, _gate.Access, _gate.Reason, _gate.Epoch);
             _locked(before, after, applied);

@@ -47,15 +47,23 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
     private bool _temporaryGdi;
     private long? _firstAttempt;
     private const int FirstImageTimeoutMs = 1000;
+    /// <summary>这一段里桌面复制给过真画面没有（只给"一直没有画面就改用 GDI"那条用）。</summary>
+    private bool _imageThisEpoch;
+    /// <summary>
+    /// 刚交出去的那一帧是这一段的真画面（是 _epoch）还是不是（-1）：每一帧都按这一帧本身算（复查第 6 条）——前一帧有画面、这一帧是换显示器、
+    /// 改尺寸、显卡重置后的黑底，就不再算有画面。
+    /// </summary>
     public int ContentEpoch { get; private set; } = -1;
 
     public void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind)
     {
         _epoch = epoch;
         ContentEpoch = -1;
-        _secure = kind == PrivateChat.Contracts.Remote.RemoteDesktopKind.SecurePrompt;
+        // 平常桌面以外（UAC、锁屏）桌面复制可能不让：要有退回 GDI 的路
+        _secure = kind != PrivateChat.Contracts.Remote.RemoteDesktopKind.Normal;
         _temporaryGdi = false;
         _firstAttempt = null;
+        _imageThisEpoch = false;
         _dxgi?.DesktopChanged();
         _gdi.DesktopChanged(epoch, kind);
     }
@@ -108,8 +116,10 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
                 if (_secure) _firstAttempt ??= Environment.TickCount64;
                 var frame = _dxgi.Capture(screen, width, height);
                 if (_secure && _dxgi.Denied) throw new CaptureFallbackException("Windows 安全界面上不能复制桌面");
-                if (_dxgi.HasDesktopImage) ContentEpoch = _epoch;
-                else if (_secure && ContentEpoch != _epoch && Environment.TickCount64 - _firstAttempt >= FirstImageTimeoutMs)
+                var content = _dxgi.HasDesktopImage;
+                ContentEpoch = content ? _epoch : -1;
+                if (content) _imageThisEpoch = true;
+                else if (_secure && !_imageThisEpoch && Environment.TickCount64 - _firstAttempt >= FirstImageTimeoutMs)
                     throw new CaptureFallbackException("Windows 安全界面上一直没有桌面画面");
                 _usingDxgi = true;
                 SetName(_dxgi.Name);

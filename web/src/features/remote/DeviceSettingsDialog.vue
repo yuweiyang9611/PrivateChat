@@ -103,13 +103,13 @@ async function save(): Promise<void> {
       </el-form-item>
       <el-form-item v-if="showSecureSettings" :label="t('remote.secureSettings')" data-testid="device-secure-settings">
         <el-radio-group v-model="secureDesktopLevel" class="flex w-full flex-col !items-start">
-          <el-radio value="Follow">{{ t('remote.secureFollow', { level: t(`remote.secureLevel.${secureLevels[Math.min(ceilingIndex, 2)]}`) }) }}</el-radio>
-          <el-radio v-for="(level, index) in secureLevels" :key="level" :value="level" :disabled="index > ceilingIndex || level === 'LockScreen'">
+          <el-radio value="Follow">{{ t('remote.secureFollow', { level: t(`remote.secureLevel.${secureLevels[Math.max(ceilingIndex, 0)]}`) }) }}</el-radio>
+          <el-radio v-for="(level, index) in secureLevels" :key="level" :value="level" :disabled="index > ceilingIndex">
             {{ t(`remote.secureLevel.${level}`) }}
           </el-radio>
         </el-radio-group>
         <div class="text-xs" style="color: var(--pc-text-muted)">{{ t('remote.secureSeeOnly') }}</div>
-        <div v-if="ceilingIndex < 2" class="text-xs" style="color: var(--pc-text-muted)">
+        <div v-if="ceilingIndex < 3" class="text-xs" style="color: var(--pc-text-muted)">
           {{ t('remote.secureCeilingHint') }}
         </div>
       </el-form-item>

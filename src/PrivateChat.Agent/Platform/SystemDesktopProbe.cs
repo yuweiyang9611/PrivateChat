@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Diagnostics;
 using PrivateChat.Agent.Session;
 
 namespace PrivateChat.Agent.Platform;
@@ -8,7 +7,10 @@ namespace PrivateChat.Agent.Platform;
 /// 真电脑上（服务模式的工作进程，真屏幕）看一眼现在的样子：输入桌面的名字、自己会话的锁屏标志和连接状态（一次 WTS 查询；
 /// 问不到时连接状态再单独问一次，只给"控制台换了会话"那条规则用，见 <see cref="SystemSnapshot"/>）、
 /// 控制台是不是自己的会话、有没有人登录（用户名记 1 秒）、平常桌面上前台的是不是 %SystemRoot%\System32\consent.exe。
-/// 只在 desktop-watch 线程上调（不切桌面、没有窗口）。
+/// 输入桌面是 Winlogon 时再看一眼那上面最上面的、看得见的窗口（EnumDesktopWindows 按 Z 序，第一个看得见的）：是本会话里以 SYSTEM 跑的
+/// System32\consent.exe 的，才算屏幕上显示的是 UAC 提示（ConsentRunning；只是进程在跑不算），这个窗口也记下来（TopWindow，换了就重新确认）。
+/// 打不开 Winlogon、列不出窗口时当作不是（走长的确认时间）。
+/// 每个线程各用各的一份（desktop-watch、采集、声音线程各建一个），不切桌面、没有窗口。
 /// </summary>
 internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
 {
@@ -42,11 +44,53 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         var consent = string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase) && ConsentInForeground();
         // WTSSessionInfoEx 问不到（ConnectState -1）：认不出来、先暂停；"控制台换了会话"那条规则改用单独问的连接状态（WTSConnectState），
         // 不因为这一种查询出错就当成换了用户
+        var winlogon = string.Equals(name, DesktopPolicy.WinlogonDesktop, StringComparison.OrdinalIgnoreCase);
+        var top = winlogon ? TopWindow(InputDesktop.Winlogon) : IntPtr.Zero;
         return SystemSnapshot.Build(name, locked, info.ConnectState, _connectState, active, ownSession, _user is not null, consent) with
         {
-            ConsentRunning = string.Equals(name, DesktopPolicy.WinlogonDesktop, StringComparison.OrdinalIgnoreCase) && HasSystemConsent(),
+            ConsentRunning = top != IntPtr.Zero && OwnedBySystemConsent(top),
+            TopWindow = top,
         };
     }
+
+    private IntPtr _found;
+    private EnumWindowsProc? _enum;
+
+    /// <summary>这个桌面上最上面的、看得见的顶层窗口（打不开、没有：0）。</summary>
+    private IntPtr TopWindow(string desktopName)
+    {
+        var desktop = Native.OpenDesktopW(desktopName, 0, false, Native.DESKTOP_READOBJECTS | Native.DESKTOP_ENUMERATE);
+        if (desktop == IntPtr.Zero) return IntPtr.Zero;
+        try
+        {
+            _found = IntPtr.Zero;
+            _enum ??= (window, _) =>
+            {
+                if (!Native.IsWindowVisible(window)) return true;
+                _found = window;
+                return false;
+            };
+            Native.EnumDesktopWindows(desktop, _enum, IntPtr.Zero);
+            return _found;
+        }
+        finally
+        {
+            Native.CloseDesktop(desktop);
+        }
+    }
+
+    /// <summary>这个窗口是本会话里系统的 consent.exe 的。窗口和进程没变就不再问。</summary>
+    private bool OwnedBySystemConsent(IntPtr window)
+    {
+        Native.GetWindowThreadProcessId(window, out var pid);
+        if (pid == 0) return false;
+        if (_top.Window == window && _top.Pid == pid) return _top.Consent;
+        var consent = Native.ProcessIdToSessionId(pid, out var session) && session == ownSession && IsSystemConsent(pid);
+        _top = (window, pid, consent);
+        return consent;
+    }
+
+    private (IntPtr Window, uint Pid, bool Consent) _top;
 
     /// <summary>
     /// 平常桌面上前台的是不是 consent.exe（PromptOnSecureDesktop=0 时 UAC 提示就在这里）。打不开那个进程时当作不是：
@@ -64,20 +108,6 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         return consent;
     }
 
-    private bool HasSystemConsent()
-    {
-        var found = false;
-        foreach (var candidate in Process.GetProcessesByName("consent"))
-        {
-            using (candidate)
-            {
-                try { found |= candidate.SessionId == ownSession && IsSystemConsent((uint)candidate.Id); }
-                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-            }
-        }
-        return found;
-    }
-
     private static bool IsSystemConsent(uint pid)
     {
         var consent = false;
@@ -89,7 +119,8 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
                 var buffer = new char[1024];
                 var length = buffer.Length;
                 consent = Native.QueryFullProcessImageNameW(process, 0, buffer, ref length)
-                    && string.Equals(new string(buffer, 0, length), ConsentPath, StringComparison.OrdinalIgnoreCase);
+                    && string.Equals(new string(buffer, 0, length), ConsentPath, StringComparison.OrdinalIgnoreCase)
+                    && RunsAsSystem(process);
             }
             finally
             {
@@ -99,9 +130,37 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         return consent;
     }
 
+    /// <summary>进程的令牌是 LocalSystem 的（真的 UAC 提示是这样；用户自己拷一份 consent.exe 到别处跑不是，路径也对不上）。</summary>
+    private static bool RunsAsSystem(IntPtr process)
+    {
+        if (!Native.OpenProcessToken(process, Native.TOKEN_QUERY, out var token)) return false;
+        try
+        {
+            using var identity = new System.Security.Principal.WindowsIdentity(token);
+            return identity.IsSystem;
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Security.SecurityException or UnauthorizedAccessException) { return false; }
+        finally
+        {
+            Native.CloseHandle(token);
+        }
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr param);
+
     private static class Native
     {
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const uint TOKEN_QUERY = 0x0008;
+        public const uint DESKTOP_READOBJECTS = 0x0001;
+        public const uint DESKTOP_ENUMERATE = 0x0040;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr OpenDesktopW(string name, uint flags, bool inherit, uint access);
+        [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr desktop, EnumWindowsProc callback, IntPtr param);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("kernel32.dll")] public static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+        [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
 
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);

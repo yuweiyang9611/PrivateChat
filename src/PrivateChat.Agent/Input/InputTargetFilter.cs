@@ -107,7 +107,7 @@ public sealed class InputTargetFilter(IInputTargetProbe probe)
     private Point? _last;
     private (nint Window, bool ConsentRunning)? _noticed;
 
-    /// <summary>这次远程能不能处理 UAC：能的话什么都不挡。现在没有一次远程能（以后做到操作 UAC 那一步才会打开）。</summary>
+    /// <summary>这次远程能不能处理 UAC（能在 UAC 上操作，见 SessionRunner.UpdateElevatedFilter）：能的话什么都不挡；上限调低、暂停时马上变回不能。</summary>
     public bool UacAllowed { get; set; }
 
     /// <summary>挡掉了一个输入（同一个窗口只说一次）。在调用 <see cref="Allows"/> 的线程上触发。</summary>

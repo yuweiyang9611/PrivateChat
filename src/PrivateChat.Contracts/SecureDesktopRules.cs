@@ -43,9 +43,11 @@ public static class SecureDesktopRules
         => (SecureDesktopLevel)Math.Min((int)FromServer(serverLevel), Math.Min((int)localCeiling, (int)cap));
 
     private static bool Unattended(RemoteConsentType consent) => consent is RemoteConsentType.Unattended or RemoteConsentType.Trusted;
+    /// <summary>认得的同意方式：老服务器、坏服务器发来没定义的数字一律当作什么都不给（不当成"点同意"那一种）。</summary>
+    private static bool Known(RemoteConsentType consent) => consent is RemoteConsentType.Prompt || Unattended(consent);
 
     /// <summary>这种界面、这种远程至少要到哪一级才能看（平常的桌面是 None；登录界面、认不出来的是 null：哪一级都不行）。</summary>
-    public static SecureDesktopLevel? Required(RemoteDesktopKind kind, RemoteConsentType consent) => kind switch
+    public static SecureDesktopLevel? Required(RemoteDesktopKind kind, RemoteConsentType consent) => !Known(consent) ? null : kind switch
     {
         RemoteDesktopKind.Normal => SecureDesktopLevel.None,
         RemoteDesktopKind.SecurePrompt => Unattended(consent) ? SecureDesktopLevel.UacAlways : SecureDesktopLevel.UacWhenAsked,
@@ -60,9 +62,12 @@ public static class SecureDesktopRules
         var allowed = kind switch
         {
             RemoteDesktopKind.Normal => true,
-            RemoteDesktopKind.SecurePrompt => Unattended(consent)
-                ? level >= SecureDesktopLevel.UacAlways
-                : control && allowUac && level >= SecureDesktopLevel.UacWhenAsked,
+            RemoteDesktopKind.SecurePrompt => consent switch
+            {
+                RemoteConsentType.Unattended or RemoteConsentType.Trusted => level >= SecureDesktopLevel.UacAlways,
+                RemoteConsentType.Prompt => control && allowUac && level >= SecureDesktopLevel.UacWhenAsked,
+                _ => false,
+            },
             RemoteDesktopKind.LockScreen => Unattended(consent) && level >= SecureDesktopLevel.LockScreen,
             _ => false,
         };

@@ -27,7 +27,7 @@ public sealed partial class TrayUi
     {
         var check = new CheckBox { Text = "也允许处理管理员确认（UAC）", AutoSize = true };
         col.Controls.Add(check);
-        col.Controls.Add(Text("勾上后，对方能看到「你要允许此应用对你的设备进行更改吗？」这个界面，告诉你点哪个。", color: Color.DimGray));
+        col.Controls.Add(Text("勾上后，对方能替你在「你要允许此应用对你的设备进行更改吗？」上点「是」。", color: Color.DimGray));
         return check;
     }
 }

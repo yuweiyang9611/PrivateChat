@@ -61,14 +61,20 @@ it('服务模式报了本机上限才显示档位，禁用更高的选项，只�
     expect(update).toHaveBeenLastCalledWith('pc', expect.objectContaining({ secureDesktopLevel: 'None' }))
     await nextTick()
 
-    for (const ceiling of ['UacAlways', 'LockScreen'] as const) {
-      device.value = { ...device.value, secureCeiling: ceiling }
-      open.value = true
-      await nextTick()
-      expect(option('Follow')?.closest('label')?.textContent).toContain(i18n.global.t('remote.secureLevel.UacAlways'))
-      expect(section()?.textContent).not.toContain(i18n.global.t('remote.secureCeilingHint'))
-      expect(option('LockScreen')?.disabled).toBe(true)
-    }
+    // 本机只到 UAC：锁屏那一项不能选，提示去托盘菜单打开；本机连锁屏也开了：都能选，"跟那台电脑"写的是锁屏那一档
+    device.value = { ...device.value, secureCeiling: 'UacAlways' }
+    open.value = true
+    await nextTick()
+    expect(option('Follow')?.closest('label')?.textContent).toContain(i18n.global.t('remote.secureLevel.UacAlways'))
+    expect(section()?.textContent).toContain(i18n.global.t('remote.secureCeilingHint'))
+    expect(option('UacAlways')?.disabled).toBe(false)
+    expect(option('LockScreen')?.disabled).toBe(true)
+    device.value = { ...device.value, secureCeiling: 'LockScreen' }
+    open.value = true
+    await nextTick()
+    expect(option('Follow')?.closest('label')?.textContent).toContain(i18n.global.t('remote.secureLevel.LockScreen'))
+    expect(section()?.textContent).not.toContain(i18n.global.t('remote.secureCeilingHint'))
+    expect(option('LockScreen')?.disabled).toBe(false)
     device.value = { ...device.value, agentMode: 'user', serviceMode: false }
     open.value = true
     await nextTick()

@@ -98,7 +98,9 @@ internal static class ServiceHost
             case Native.SERVICE_CONTROL_SESSIONCHANGE:
                 // WTSSESSION_NOTIFICATION：cbSize、dwSessionId
                 var session = eventData != IntPtr.Zero ? (uint)Marshal.ReadInt32(eventData, 4) : ConsoleSession.None;
+                // 7 = WTS_SESSION_LOCK、8 = WTS_SESSION_UNLOCK（解锁还要锁屏标志也对上才算，见 SessionLockNotice）
                 if (eventType == 7) SessionLockNotice.Record(session);
+                else if (eventType == 8) SessionLockNotice.Unlocked(session);
                 Changes.Writer.TryWrite(new SessionChange(eventType, session));
                 return 0;
             default:

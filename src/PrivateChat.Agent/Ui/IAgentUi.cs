@@ -4,7 +4,11 @@ using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent.Ui;
 
-public sealed record ConsentAnswer(bool Accept, bool AllowUac = false);
+/// <summary>
+/// 同意窗口的回答。WindowsSession、LogonTime：回答的界面进程在哪个 Windows 会话、那一次登录是什么时候（服务模式才有）：
+/// 勾了"也允许处理管理员确认"只对这个人这一次登录算数，起工作进程时控制台换了人就不认（见 Service/ConsoleState.cs 的 ConsentBinding）。
+/// </summary>
+public sealed record ConsentAnswer(bool Accept, bool AllowUac = false, uint? WindowsSession = null, DateTime? LogonTime = null);
 
 public enum AgentState { NeedsSetup, Registering, Connecting, Online, InSession }
 
@@ -55,7 +59,7 @@ public interface IAgentUi
 /// 无界面模式（--headless）：设备码打印到标准输出并写到数据目录的 device-code.txt，
 /// 同意与否由 --consent 决定（accept / decline / ignore；wait = 像没人点的同意窗口那样挂着，直到请求被取消或超时），剪贴板只在内存里。
 /// </summary>
-public sealed class HeadlessUi(string dataDir, string? serverUrl, string consent) : IAgentUi
+public sealed partial class HeadlessUi(string dataDir, string? serverUrl, string consent) : IAgentUi
 {
     private string _clipboard = "";
 

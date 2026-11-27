@@ -451,7 +451,7 @@ export default {
     serviceSwitchHint: '弹出管理员确认（UAC）时这边看不到。想让家人能看到提示：在那台电脑右下角的托盘图标上点右键，选「装成系统服务…」。',
     secureSettings: '锁屏和管理员确认（UAC）时',
     secureFollow: '跟那台电脑的设置（现在：{level}）',
-    secureSeeOnly: '这个版本可以查看管理员确认，需要电脑前的人点击。锁屏时暂停。',
+    secureSeeOnly: '能处理管理员确认（UAC）时，家人可以替对方点「是」。锁屏只给输了 PIN 或在免同意名单里的家人。',
     secureCeilingHint: '要先在那台电脑上打开（右下角托盘菜单）',
     secureLevel: {
       None: '都不允许',
@@ -533,6 +533,9 @@ export default {
       secureDesktop: '远程画面与操作已暂停',
       securePrompt: '对方电脑：Windows 安全提示（管理员确认）',
       securePromptHint: '现在只能看，请告诉对方点哪个',
+      lockScreen: '对方电脑：锁屏',
+      lockScreenHint: '现在只能看',
+      typePasswordPlaceholder: '在这里输入密码或 PIN（这边不显示），回车发送',
       securePromptPrimary: '管理员确认一般在主显示器上：切过去',
       secureDesktopHint: '请对方在电脑上解锁或处理 Windows 安全提示。回到桌面后会自动恢复。',
       userModePaused: '这台电脑的远程协助没装成系统服务，弹出管理员确认（UAC）或锁屏时这边看不到，也点不了。',

@@ -84,7 +84,8 @@ internal sealed partial class WorkerSessionHost(
                 return;
             }
             _session = session;
-            SessionLockNotice.Locked += OnSessionLock;
+            CheckConsentBinding(session);
+            SessionLockNotice.Changed += OnSessionLock;
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
@@ -108,9 +109,14 @@ internal sealed partial class WorkerSessionHost(
             lock (_authority)
             {
                 _peer = peer;
-                start = startInfo() with { Request = Request, Grant = _grant, LockUntil = SessionLockNotice.Deadline(session) };
+                var (lockGeneration, lockHeld) = SessionLockNotice.Current(session);
+                start = startInfo() with
+                {
+                    Request = Request, Grant = _grant, LockGeneration = lockGeneration, LockHeld = lockHeld, SecureSuspended = _suspended,
+                };
             }
             _dryInputPath = start.DryInputPath;
+            _console = ConsoleState.For(start.TestDesktopPath);
             _audit.Start(start.Grant!);
             var receive = peer.RunAsync(ct);
             await peer.CallAsync("start", PipePeer.With(start), CallTimeout, ct);
@@ -127,14 +133,15 @@ internal sealed partial class WorkerSessionHost(
         }
     }
 
-    private async void OnSessionLock(uint session, long until)
+    private async void OnSessionLock(uint session, long generation, bool held)
     {
         try
         {
             PipePeer? peer;
             lock (_authority) peer = session == _session ? _peer : null;
-            if (peer is not null) await peer.NotifyAsync("sessionLock", new JsonObject { ["until"] = until }, _cts.Token);
+            if (peer is not null) await peer.NotifyAsync("sessionLock", new JsonObject { ["generation"] = generation, ["held"] = held }, _cts.Token);
         }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
         catch (Exception ex) { Finish($"锁屏通知没送到：{ex.Message}"); }
     }
 
@@ -143,25 +150,22 @@ internal sealed partial class WorkerSessionHost(
         switch (cmd)
         {
             case "sendSas":
-                return SendSecureAttention();
+                return SendSecureAttention(message);
             case "secureFrame":
-                lock (_authority)
-                    return new JsonObject { ["see"] = Environment.TickCount64 >= SessionLockNotice.Deadline(_session) && !_finished.Task.IsCompleted && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt,
-                        Request.Mode, Request.Consent, _grant).See };
+                return new JsonObject { ["see"] = ApprovesFrame(message["kind"] is { } k ? (RemoteDesktopKind)k.GetValue<int>() : RemoteDesktopKind.SecurePrompt) };
             case "desktop":
-                var kind = (RemoteDesktopKind)message["kind"]!.GetValue<int>();
-                DesktopAccess access;
-                lock (_authority) access = DesktopPolicy.Decide(kind, Request.Mode, Request.Consent, _grant);
-                _audit.Desktop(message["generation"]!.GetValue<int>(), kind, access.See && message["see"]!.GetValue<bool>(),
-                    access.Operate && message["operate"]?.GetValue<bool>() == true);
+                OnDesktopReport(message);
                 return [];
+            case "unlockedByRemote" or "unlockedLocally" or "physicalInput":
+                OnLockScreenEvent(cmd, message);
+                return null;
             case "finished":
                 Finish(message["reason"]?.GetValue<string>() ?? "ended");
                 return null;
             case "readClipboard":
-                return new JsonObject { ["text"] = OwnsConsole() ? await ui.ReadClipboardAsync(_session) : null };
+                return new JsonObject { ["text"] = ClipboardAllowed(message) && OwnsConsole() ? await ui.ReadClipboardAsync(_session) : null };
             case "writeClipboard":
-                if (OwnsConsole()) await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "", _session);
+                if (ClipboardAllowed(message) && OwnsConsole()) await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "", _session);
                 return [];
             default:
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
@@ -182,11 +186,12 @@ internal sealed partial class WorkerSessionHost(
 
     public async ValueTask DisposeAsync()
     {
-        SessionLockNotice.Locked -= OnSessionLock;
+        SessionLockNotice.Changed -= OnSessionLock;
         lock (_authority) _grant = SecureDesktopGrant.None;
+        JsonObject? stopped = null;
         if (_peer is { } peer)
         {
-            try { await peer.CallAsync("stop", null, TimeSpan.FromSeconds(8), CancellationToken.None); }
+            try { stopped = await peer.CallAsync("stop", null, TimeSpan.FromSeconds(8), CancellationToken.None); }
             catch (Exception ex) { AgentLog.Warn($"远程 {Id}：叫工作进程停下没回音：{ex.Message}"); }
         }
         await _cts.CancelAsync();
@@ -204,6 +209,7 @@ internal sealed partial class WorkerSessionHost(
         if (_peer is { } p) await p.Channel.DisposeAsync();
         Finish("stopped");
         _audit.End();
+        await FinishLockScreenAsync(stopped);
         _cts.Dispose();
     }
 }

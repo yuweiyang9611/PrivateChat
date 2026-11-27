@@ -6,6 +6,7 @@ public sealed partial class SessionRunner
 {
     private readonly SasThrottle _sas = new();
     private long _winlogonObservedAt = -1;
+    private int _sasPresses;
 
     private RemoteFeatures SecureAttentionFeature()
     {
@@ -16,6 +17,7 @@ public sealed partial class SessionRunner
     private void RequestSecureAttention(GateStamp stamp)
     {
         var send = _service?.SendSas;
+        int desktop;
         lock (_desktop)
         {
             var gate = _gate!;
@@ -30,6 +32,10 @@ public sealed partial class SessionRunner
                 Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "请稍等两秒再按 Ctrl+Alt+Del"));
                 return;
             }
+            // 按的时候报给服务的是第几次桌面状态：服务那边已经收到更新的（换了界面）就不发
+            ReportDesktop(gate);
+            desktop = _auditSequence - 1;
+            _sasPresses++;
         }
         _ = DispatchAsync();
 
@@ -38,7 +44,7 @@ public sealed partial class SessionRunner
             try
             {
                 var sentAt = Environment.TickCount64;
-                if (await send(_cts.Token) is { } reason)
+                if (await send(desktop, _cts.Token) is { } reason)
                     Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, reason));
                 else
                 {

@@ -45,6 +45,8 @@ public sealed class ConstantProbe(uint ownSession) : IDesktopProbe
 /// （name null = 打不开输入桌面，locked null = 问不到锁屏标志，active null = 问不到连接状态）。
 /// console false 时控制台换成了别的会话；active false 时自己的会话断开了（loggedOn 也是 false 时算 Connected，没人登录的登录界面）。
 /// info false（不写是 true）：WTSSessionInfoEx 问不到，锁屏标志、连接状态都按问不到算；active 还是单独问到的连接状态（"控制台换了会话"那条规则用）。
+/// consentRunning：Winlogon 上最上面的窗口是系统的 consent.exe 的（不写是 false：走长的确认时间）。
+/// physical：一个数，变了就算电脑前的人刚动了真的键鼠（见 Session/Presence.cs 的 FilePresence）。开发模式的服务也按这个文件看锁没锁（Service/ConsoleState.cs）。
 /// 读不到、写到一半读到坏的：还用上一次读到的（一开始是平常的桌面）。
 /// </summary>
 public sealed class FileDesktopProbe(string path, uint ownSession) : IDesktopProbe
@@ -53,21 +55,40 @@ public sealed class FileDesktopProbe(string path, uint ownSession) : IDesktopPro
     private readonly Lock _gate = new();
     private DesktopSnapshot _last = DesktopSnapshot.Normal(ownSession);
 
+    private int _physical;
+
     /// <summary>假的输入桌面现在叫什么（键鼠线程的假 attacher 用：它也要知道现在不在 Default 上）。</summary>
     public string? InputDesktopName() => Snapshot().Name;
+
+    /// <summary>文件里的 physical 计数（测试脚本加一 = 电脑前的人动了真的键鼠，见 Session/Presence.cs 的 FilePresence）；上一次读到的。</summary>
+    public int PhysicalCount
+    {
+        get
+        {
+            Snapshot();
+            lock (_gate) return _physical;
+        }
+    }
 
     public DesktopSnapshot Snapshot()
     {
         DesktopSnapshot next;
+        int physical;
         try
         {
-            next = Parse(File.ReadAllText(path), ownSession);
+            var json = File.ReadAllText(path);
+            next = Parse(json, ownSession);
+            physical = JsonNode.Parse(json) is JsonObject o && o.TryGetPropertyValue("physical", out var p) && p is not null ? p.GetValue<int>() : 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
         {
             lock (_gate) return _last;
         }
-        lock (_gate) return _last = next;
+        lock (_gate)
+        {
+            _physical = physical;
+            return _last = next;
+        }
     }
 
     /// <summary>解析文件内容（格式不对抛 JsonException / InvalidOperationException）。</summary>

@@ -96,12 +96,25 @@ public class DesktopGateTests
         now += 100;
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
         Assert.True(gate.CanSee());
-        gate.AnnounceLock(now + DesktopGate.RecentLockMs);
+        // 服务说锁上了：马上停，之后看到的 UAC 也当锁屏，一直到服务确认解锁；放开以后要再看准才给
+        gate.HoldLock(true);
         Assert.False(gate.CanSee());
-        now += 200;
-        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
         Assert.Equal(RemoteDesktopKind.LockScreen, gate.Kind);
+        for (var i = 0; i < 100; i++)
+        {
+            now += 50;
+            gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
+            Assert.Equal(RemoteDesktopKind.LockScreen, gate.Kind);
+            Assert.False(gate.CanSee());
+        }
+        gate.HoldLock(false);
+        now += 50;
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
         Assert.False(gate.CanSee());
+        now += 100;
+        gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, now);
+        Assert.Equal(RemoteDesktopKind.SecurePrompt, gate.Kind);
+        Assert.True(gate.CanSee());
     }
 
     [Fact]
@@ -520,9 +533,10 @@ public class DesktopGateTests
         // 说了会回 DesktopSeen 之后就能看了（界面已经看准了，直接生效）
         Assert.True(gate.SetViewer(Acks));
         Assert.True(gate.Access.See);
-        // ViewerHello 不带 FollowsDesktop：还是看不了
-        Assert.True(gate.SetViewer(RemoteViewerFeatures.None));
-        Assert.False(gate.Access.See);
+        // 同一个控制端说过的只增不减：又说一次不带 FollowsDesktop 的 ViewerHello 也不收回
+        Assert.False(gate.SetViewer(RemoteViewerFeatures.None));
+        Assert.True(gate.Access.See);
+        Assert.True(gate.ViewerAcks);
     }
 
     /// <summary>
@@ -570,10 +584,10 @@ public class DesktopGateTests
         Assert.False(gate.Access.See);
         Assert.True(gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 250));
         Assert.True(gate.Access.See);
-        // 看准了以后来回发 ViewerHello：变紧马上，再变松也马上（界面没变）
-        Assert.True(gate.SetViewer(RemoteViewerFeatures.None));
-        Assert.False(gate.Access.See);
-        Assert.True(gate.SetViewer(Acks));
+        // 看准了以后来回发 ViewerHello：说过的不收回，什么都不变
+        Assert.False(gate.SetViewer(RemoteViewerFeatures.None));
+        Assert.True(gate.Access.See);
+        Assert.False(gate.SetViewer(Acks));
         Assert.True(gate.Access.See);
 
         // 那一下其实是锁屏：只看了一次的 UAC 在 ViewerHello 时不给看，下一次就认出是锁屏
@@ -754,8 +768,9 @@ public class DesktopGateTests
         Assert.Equal(-1, gate.SeenEpoch);
     }
 
+    /// <summary>复查第 5 条：回到平常桌面那一段的围栏，同一个控制端不能靠再发一次"不回 DesktopSeen"的 ViewerHello 清掉（清掉的话它能对着旧画面点、写剪贴板）。</summary>
     [Fact]
-    public void A_viewer_that_stops_acking_leaves_no_fence_behind()
+    public void A_viewer_that_stops_acking_cannot_clear_an_armed_fence()
     {
         var gate = Started(UacAllowed);
         gate.Observe(Winlogon, RemoteDesktopKind.SecurePrompt, 150);
@@ -763,10 +778,15 @@ public class DesktopGateTests
         gate.Observe(Default, RemoteDesktopKind.Normal, 300);
         Assert.True(gate.Observe(Default, RemoteDesktopKind.Normal, 400));
         Assert.True(gate.FenceArmed);
-        // 又说了一次 ViewerHello、不带 AcksDesktop：它开不了围栏，不能就这样一直挡着
         Assert.False(gate.SetViewer(RemoteViewerFeatures.FollowsDesktop));
-        Assert.False(gate.FenceArmed);
+        Assert.True(gate.FenceArmed);
+        Assert.False(gate.CanApply(Item(gate), "Default"));
+        Assert.False(gate.CanUseClipboard(gate.Generation));
+        // 它照样能回 DesktopSeen（说过的不收回）：画出新画面以后围栏才开
+        gate.MarkFresh(500);
+        Assert.True(gate.OnSeen(gate.Epoch));
         Assert.True(gate.CanApply(Item(gate), "Default"));
+        Assert.True(gate.CanUseClipboard(gate.Generation));
     }
 
     [Fact]

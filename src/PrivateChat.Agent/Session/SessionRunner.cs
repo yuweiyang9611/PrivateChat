@@ -21,11 +21,15 @@ namespace PrivateChat.Agent.Session;
 /// Filter：管理员权限的窗口不收远程的按下、滚轮、文字、特殊键（和 InputController 里的是同一个）；OwnSession：工作进程所在的 Windows 会话；
 /// Attacher：键鼠线程（<see cref="InputPump"/>）挂在哪个桌面上，在那个线程上建（真注入时是 DesktopFollower，键鼠只写日志、测试画面时是假的）；
 /// Probe：desktop-watch 线程怎么看这台电脑现在的样子（真屏幕是 SystemDesktopProbe，测试画面一直是平常的桌面，测试钩子按文件来）；
-/// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；这一步一律只有平常的桌面）。
+/// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的，之后只会被服务调低）。
+/// ConfirmSecureFrame / ConfirmDesktopFrame：安全界面、锁屏上的每一帧发之前问服务（按种类；后一个优先）；ReportDesktop：报给服务这次的桌面状态（事件日志、剪贴板核对）；
+/// SendSas：请服务按 Ctrl+Alt+Del（带着按的时候是第几次桌面状态）；Presence：看电脑前的人有没有动真的键鼠（在那个线程上建）；
+/// NotifyService：锁屏那边要告诉服务的通知（远程替人解了锁、之后有人用了）。
 /// </summary>
 public sealed record ServiceSession(InputTargetFilter Filter, uint OwnSession, Func<IDesktopAttacher> Attacher, IDesktopProbe Probe, SecureDesktopGrant Grant,
     Func<CancellationToken, bool>? ConfirmSecureFrame = null, Func<int, RemoteDesktopKind, bool, bool, Task>? ReportDesktop = null,
-    Func<CancellationToken, Task<string?>>? SendSas = null);
+    Func<int, CancellationToken, Task<string?>>? SendSas = null, Func<RemoteDesktopKind, CancellationToken, bool>? ConfirmDesktopFrame = null,
+    Func<IPresenceSource>? Presence = null, Action<string, System.Text.Json.Nodes.JsonObject>? NotifyService = null);
 
 /// <summary>
 /// 一次远程会话的数据面：连 /ws/remote/{id}/agent，控制端在线时采集 → 编码 → 发送，收到的键鼠注入系统。
@@ -268,8 +272,8 @@ public sealed partial class SessionRunner : ISessionHost
         {
             service.Filter.Blocked += OnElevatedBlocked;
             _grant = service.Grant;
-            _gate = new DesktopGate(request.Mode, kind => (DesktopPolicy.Decide(kind, request.Mode, request.Consent, _grant),
-                DesktopPolicy.Reason(kind, request.Mode, request.Consent, _grant)));
+            _gate = new DesktopGate(request.Mode, kind => DecideDesktop(kind, request));
+            UpdateElevatedFilter();
             _gate.Stale += OnGateStale;
             _gate.StaleDropped += OnStaleDropped;
         }
@@ -393,7 +397,11 @@ public sealed partial class SessionRunner : ISessionHost
         try
         {
             await foreach (var frame in c.Outgoing.Reader.ReadAllAsync(ct))
-                await c.Socket.SendAsync(frame, WebSocketMessageType.Binary, true, ct);
+            {
+                if (_gate is null) await c.Socket.SendAsync(frame, WebSocketMessageType.Binary, true, ct);
+                // 服务模式：画面、声音出队时再对一次段号（收紧之前排进去的扔掉，见 HandOff）
+                else if (HandOff(c.Socket, frame, ct) is { } send) await send;
+            }
         }
         catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException or ObjectDisposedException)
         {
@@ -701,6 +709,7 @@ public sealed partial class SessionRunner : ISessionHost
         var grant = service.Grant;
         AgentLog.Info($"锁屏、管理员确认（UAC）时：这次远程最多到 {grant.Effective}（服务器 {grant.ServerLevel?.ToString() ?? "没说"}，本机上限 {grant.LocalCeiling}，" +
             $"这个版本 {grant.Cap}{(grant.CapOperate ? "" : "，只能看")}）；输入桌面每 {DesktopWatch.IntervalMs} ms 看一次（{DesktopWatch.ThreadName}）");
+        StartLockScreen(service);
         var watch = new DesktopWatch(service.Probe, _desktop, gate, service.OwnSession, () => _sourceDenied,
             (before, after, applied) =>
             {
@@ -713,8 +722,12 @@ public sealed partial class SessionRunner : ISessionHost
                 }
                 if (_peer) ReportDesktop(gate);
             },
-            // 排着的键鼠代数对不上了，都会丢掉；按着的松开（只在允许的桌面上发，不在就等回到那里）
-            () => _pump?.RequestReleaseAll(),
+            // 排着的键鼠代数对不上了，都会丢掉；按着的松开（只在允许的桌面上发，不在就等回到那里）；交到一半的画面、声音交完
+            () =>
+            {
+                _pump?.RequestReleaseAll();
+                MediaBarrier();
+            },
             detail =>
             {
                 const string reason = "这台电脑换了用户或被远程桌面接管，远程结束了";
@@ -728,6 +741,7 @@ public sealed partial class SessionRunner : ISessionHost
                 });
             });
         watch.Note += note => AgentLog.Info(note);
+        watch.BeforeObserve = ObserveLockScreen;
         watch.Error += ex =>
         {
             AgentLog.Error("desktop-watch 看输入桌面时出错（先当认不出来、暂停）", ex);
@@ -751,8 +765,12 @@ public sealed partial class SessionRunner : ISessionHost
             (item, attached) => _peer && !_cts.IsCancellationRequested && _gate!.CanApply(item, attached),
             ApplyInput,
             InputFailed,
-            // 这一步还只在平常的桌面上注入（和 0.8.13 一样）：全部松开也只在 Default 上发，键鼠线程不切桌面
-            name => string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase));
+            // 全部松开一直能在 Default 上发；允许操作的安全桌面（Target）上也能
+            name => string.Equals(name, InputDesktop.Default, StringComparison.OrdinalIgnoreCase))
+        {
+            // 每个输入之前跟到现在允许操作的那个桌面上（UAC、Ctrl+Alt+Del、锁屏；平常的桌面就是 Default）；哪里都不让操作时回到原来的桌面
+            Target = () => _gate!.Access.Operate && !_gate.FollowFailed ? _gate.Name : null,
+        };
         pump.Overflowed += () =>
         {
             AgentLog.Warn("键鼠排队满了（这台电脑处理不过来），丢掉了一段文字");
@@ -783,6 +801,7 @@ public sealed partial class SessionRunner : ISessionHost
     /// <summary>服务模式：在键鼠线程上、拿着 _desktop 锁调的（只是 SendInput，不等东西）。</summary>
     private InputApplied ApplyInput(ControlFrame frame)
     {
+        NoteInjected(frame);
         // 文字被挡掉了要告诉键鼠线程：剩下的段不发了
         if (frame is ControlFrame.Text t)
             return !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
@@ -1541,7 +1560,7 @@ public sealed partial class SessionRunner : ISessionHost
                 // Winlogon 既可能是确认窗口，也可能已经是锁屏。采集线程只核对，不放宽 desktop-watch 的决定。
                 var observed = videoProbe.Snapshot();
                 lock (_desktop)
-                    if (gate.SawConsentProcess && !observed.ConsentRunning)
+                    if (gate.SawConsentProcess && !observed.ConsentRunning || gate.TopWindow != 0 && observed.TopWindow != gate.TopWindow)
                     {
                         _watch!.RequestRecheck();
                         return false;
@@ -1716,7 +1735,11 @@ public sealed partial class SessionRunner : ISessionHost
                             ReportDesktop(gate);
                             epochChanged = gate.Epoch != captureEpoch;
                         }
-                        if (release) _pump?.RequestReleaseAll();
+                        if (release)
+                        {
+                            _pump?.RequestReleaseAll();
+                            MediaBarrier();
+                        }
                         if (epochChanged) continue;
                     }
                     else see = false;
@@ -2099,7 +2122,7 @@ public sealed partial class SessionRunner : ISessionHost
                     else planner.Learn(quality, changed, changedTiles, key || encoded.IsKey, sustained, bytes);
                 }
                 if (_gate is not null && (needEpochKey && !encoded.IsKey ||
-                    epochKind == RemoteDesktopKind.SecurePrompt && _service!.ConfirmSecureFrame?.Invoke(_cts.Token) != true))
+                    epochKind is RemoteDesktopKind.SecurePrompt or RemoteDesktopKind.LockScreen && !ServiceConfirms(epochKind)))
                 {
                     _keyRequested = true;
                     continue;
@@ -2214,7 +2237,7 @@ public sealed partial class SessionRunner : ISessionHost
             {
                 KeepLineAudioAlive();
                 var listening = _audioOn && _peer && _connection is not null;
-                var (epoch, secureSound) = listening ? AudioDesktop(probe) : (-1, false);
+                var (epoch, secureSound) = listening ? AudioDesktop(probe) : (-1, null);
                 if (_gate is not null && epoch != audioEpoch)
                 {
                     source?.Dispose();
@@ -2268,7 +2291,7 @@ public sealed partial class SessionRunner : ISessionHost
                     var peak = AudioLeveler.Peak(frame);
                     // 没有声音（或只有量化噪声）超过 200 ms 就不发了：安静的时候不占流量
                     silentPackets = peak <= 2 ? silentPackets + 1 : 0;
-                    if (silentPackets <= 10 && (!secureSound || _service!.ConfirmSecureFrame?.Invoke(_cts.Token) == true))
+                    if (silentPackets <= 10 && (secureSound is not { } soundKind || ServiceConfirms(soundKind)))
                     {
                         var now = _clock.ElapsedMilliseconds;
                         // 时间戳按包数往前走（每包 20 ms）；停过一阵之后从当前时间重新起算，控制端据此知道中间断过
@@ -2419,6 +2442,7 @@ public sealed partial class SessionRunner : ISessionHost
                 AgentLog.Warn($"{DesktopWatch.ThreadName} 线程 1 秒内没退出，不等它了");
             AgentLog.Info($"这次远程在各种界面上的时间：{watch.Summary()}");
         }
+        StopLockScreen();
         if (_connection?.Socket is { State: WebSocketState.Open } socket)
         {
             try

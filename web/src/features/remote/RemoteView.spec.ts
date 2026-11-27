@@ -280,3 +280,63 @@ it('从空设备列表加载运行方式，暂停时只给在线的按用户运�
     devices.value = []
   }
 })
+
+it('锁屏上能看时显示锁屏标签和 Ctrl+Alt+Del，输入文字时不显示打的字；电脑前有人在用时说明为什么停了', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const label = () => root.querySelector<HTMLElement>('[data-testid=remote-lock-screen]')
+  const lock = (d: Partial<DesktopState>): DesktopState =>
+    ({ epoch: 7, kind: DesktopKind.LockScreen, see: true, operate: true, sas: false, fresh: true, reason: DesktopReason.None, fromTimestamp: 30, ...d })
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.SecureAttention })
+    events.desktop(lock({}))
+    events.desktopSeen(7)
+    await nextTick()
+    expect(label()?.textContent).toContain('对方电脑：锁屏')
+    expect(root.querySelector('[data-testid=remote-secure-prompt]')).toBeNull()
+    expect(root.querySelector('[data-testid=secure-prompt-sas]')).not.toBeNull()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-type]')!.click()
+    await nextTick()
+    await nextTick()
+    const input = root.querySelector<HTMLInputElement>('[data-testid=remote-text] input') ?? root.querySelector<HTMLInputElement>('input[data-testid=remote-text]')
+    expect(input?.type).toBe('password')
+    // 电脑前有人动了键鼠：还能看，不能操作，标签上说明
+    events.desktop(lock({ epoch: 8, operate: false, reason: DesktopReason.LocalUser }))
+    await nextTick()
+    expect(label()?.textContent).toContain('电脑前有人在用')
+    expect(label()?.getAttribute('data-desktop-reason')).toBe('LocalUser')
+    expect(root.querySelector('[data-testid=secure-prompt-sas]')).toBeNull()
+    expect(root.querySelector('[data-testid=remote-type]')).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
+it('回到平常桌面那一段还没回执时不显示 Ctrl+Alt+Del（被控端这时也不会按）', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const item = () => root.querySelector('[data-testid=remote-sas]')
+  const normal = (d: Partial<DesktopState>): DesktopState =>
+    ({ epoch: 9, kind: DesktopKind.Normal, see: true, operate: true, sas: false, fresh: false, reason: DesktopReason.None, fromTimestamp: 0, ...d })
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.SecureAttention })
+    events.desktop(normal({}))
+    await nextTick()
+    expect(item()).toBeNull()
+    events.desktop(normal({ fresh: true, fromTimestamp: 40 }))
+    await nextTick()
+    expect(item()).toBeNull()
+    events.desktopSeen(9)
+    await nextTick()
+    expect(item()).not.toBeNull()
+    expect(root.querySelector('[data-testid=secure-prompt-sas]')).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})

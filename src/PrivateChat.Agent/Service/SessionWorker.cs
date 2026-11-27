@@ -18,7 +18,9 @@ namespace PrivateChat.Agent.Service;
 /// 工作进程只在 PRIVATECHAT_AGENT_TEST=1、而且自己不是以 SYSTEM 跑的时候认（见 <see cref="SessionWorker.TestSeamsAllowed"/>）。
 /// TestElevatedRegion："right" = 主显示器的右半边当作管理员权限的窗口（<see cref="RegionTargetProbe"/>）。
 /// Grant：这次远程在锁屏、UAC 上最多能到哪一步（服务定的；没给 = 什么都不给，只有平常的桌面）。
-/// TestDesktopPath：假的输入桌面（<see cref="FileDesktopProbe"/>：每次都读这个文件，测试脚本改它来装成锁屏、UAC）。
+/// TestDesktopPath：假的输入桌面（<see cref="FileDesktopProbe"/>：每次都读这个文件，测试脚本改它来装成锁屏、UAC；里面的 physical 计数装成电脑前有人动了键鼠）。
+/// LockGeneration、LockHeld：服务手里这个会话"按锁屏算"的那一份（见 Platform/SessionLockNotice），之后有变化经 sessionLock 通知。
+/// SecureSuspended：服务说先停一下安全界面（和服务器的连接断了、重连后的补发还没用上），之后经 suspend 通知。
 /// 后加的字段都放在最后、带默认值（服务和工作进程是同一个 exe，缺了就是 null）。
 /// </summary>
 internal sealed record WorkerStart(
@@ -31,13 +33,17 @@ internal sealed record WorkerStart(
     string? DryInputPath = null,
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
-    string? TestDesktopPath = null, int TestHoldFreshMs = 0, long LockUntil = 0);
+    string? TestDesktopPath = null, int TestHoldFreshMs = 0, long LockGeneration = 0, bool LockHeld = false, bool SecureSuspended = false);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
 /// 里面跑的就是普通模式下的 <see cref="SessionRunner"/>（截屏、编码、中继和快速线路、声音、键鼠），剪贴板经服务转给界面进程。
 /// 服务说停（stop）、管道断了、服务进程没了，都收掉会话退出——不会留下一个没人管的 SYSTEM 进程在截屏。
-/// 管道协议（<see cref="PipePeer"/>）：服务 → 工作进程 start{WorkerStart}、stop；工作进程 → 服务 finished{reason}（通知）、readClipboard、writeClipboard{text}。
+/// 管道协议（<see cref="PipePeer"/>）：服务 → 工作进程 start{WorkerStart}、stop（回 {unlockedByRemote, certain, localSinceUnlock, lockSeconds}）、
+/// restrict{上限}、sessionLock{generation, held}、suspend{on}；
+/// 工作进程 → 服务 finished{reason}、desktop{generation, kind, see, operate}、unlockedByRemote{at, lastInjectedAt, certain}、unlockedLocally{at}、
+/// physicalInput{at}（这几样是通知），secureFrame{kind}（回 {see}）、sendSas{id, expires, desktop}（回 {ok, reason}）、
+/// readClipboard{desktop}、writeClipboard{text, desktop}（desktop：工作进程最后报的是第几次桌面状态，服务对不上就不转）。
 /// </summary>
 internal static class SessionWorker
 {
@@ -50,7 +56,8 @@ internal static class SessionWorker
         WatchService(servicePid, stop);
         SessionRunner? runner = null;
         SecureDesktopGrant? pendingLimit = null;
-        long lockUntil = 0;
+        (long Generation, bool Held)? lockHold = null;
+        bool? suspended = null;
         var gate = new SemaphoreSlim(1, 1);
         try
         {
@@ -68,8 +75,12 @@ internal static class SessionWorker
                         {
                             if (runner is not null) throw new InvalidOperationException("已经在远程了");
                             if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
-                            runner = Create(start, new WorkerUi(peer!), peer!);
-                            runner.AnnounceLock(Math.Max(lockUntil, start.LockUntil));
+                            var ui = new WorkerUi(peer!);
+                            runner = Create(start, ui, peer!);
+                            ui.DesktopSequence = () => runner?.DesktopSequence ?? -1;
+                            runner.HoldLock(start.LockGeneration, start.LockHeld);
+                            if (lockHold is { } hold) runner.HoldLock(hold.Generation, hold.Held);
+                            runner.SuspendSecure(suspended ?? start.SecureSuspended);
                             runner.Start();
                         }
                         finally
@@ -89,8 +100,18 @@ internal static class SessionWorker
                         await gate.WaitAsync();
                         try
                         {
-                            lockUntil = Math.Max(lockUntil, message["until"]!.GetValue<long>());
-                            runner?.AnnounceLock(lockUntil);
+                            var generation = message["generation"]!.GetValue<long>();
+                            if (lockHold is not { } old || generation > old.Generation) lockHold = (generation, message["held"]!.GetValue<bool>());
+                            runner?.HoldLock(lockHold.Value.Generation, lockHold.Value.Held);
+                        }
+                        finally { gate.Release(); }
+                        return [];
+                    case "suspend":
+                        await gate.WaitAsync();
+                        try
+                        {
+                            suspended = message["on"]!.GetValue<bool>();
+                            runner?.SuspendSecure(suspended.Value);
                         }
                         finally { gate.Release(); }
                         return [];
@@ -106,10 +127,10 @@ internal static class SessionWorker
                         finally { gate.Release(); }
                         return [];
                     case "stop":
-                        await StopAsync();
+                        var report = await StopAsync();
                         // 先让回答发出去再断
                         _ = Task.Delay(200).ContinueWith(_ => stop.Cancel(), TaskScheduler.Default);
-                        return [];
+                        return report;
                     default:
                         throw new InvalidOperationException($"不认识的命令 {cmd}");
                 }
@@ -125,7 +146,7 @@ internal static class SessionWorker
         AgentLog.Info("工作进程退出");
         return 0;
 
-        async Task StopAsync()
+        async Task<JsonObject> StopAsync()
         {
             await gate.WaitAsync();
             try
@@ -133,8 +154,12 @@ internal static class SessionWorker
                 if (runner is { } r)
                 {
                     runner = null;
+                    // 锁屏上的汇总在收尾之前取（之后键鼠线程、desktop-watch 都停了，不会再变）
+                    var report = r.LockScreenReport();
                     await r.DisposeAsync();
+                    return report;
                 }
+                return [];
             }
             finally
             {
@@ -163,25 +188,45 @@ internal static class SessionWorker
         Func<IDesktopAttacher> attacher = dryInput is not null || pattern
             ? () => new FakeDesktopAttacher(desktopFile is null ? null : desktopFile.InputDesktopName)
             : () => new DesktopFollower();
+        // 电脑前的人有没有动真的键鼠：测试钩子按文件里的 physical 计数；测试画面、键鼠只写日志时没有；真电脑上用原始输入（Raw Input）
+        Func<IPresenceSource> presence = desktopFile is not null ? () => new FilePresence(desktopFile)
+            : dryInput is not null || pattern ? () => new NoPresence() : () => new RawInputPresence();
+        var sasId = 0;
         IFrameSource Source() => !pattern ? ScreenCaptures.Create(outputs) : new DesktopPatternSource(
             start.BusyPattern ? new BusyPatternSource() : new TestPatternSource(), start.TestHoldFreshMs);
         IAudioSource Audio() => pattern ? new TestToneSource() : new WasapiLoopback();
         return new SessionRunner(start.Request, start.Server, Source, () => start.ValidatedEncoders, Audio, input, ui,
             new ServiceSession(filter, own, attacher, probe, start.Grant ?? SecureDesktopGrant.None,
-                ct => ConfirmFrame(peer, ct),
+                ct => ConfirmFrame(peer, RemoteDesktopKind.SecurePrompt, ct),
                 (generation, kind, see, operate) => peer.NotifyAsync("desktop", new JsonObject
                 {
                     ["generation"] = generation, ["kind"] = (int)kind, ["see"] = see, ["operate"] = operate,
-                }, CancellationToken.None), async ct =>
+                }, CancellationToken.None), async (desktop, ct) =>
                 {
-                    var reply = await peer.CallAsync("sendSas", null, TimeSpan.FromSeconds(5), ct);
+                    // 带上第几次、几时过期、按的时候是第几次桌面状态：服务那边过期了、桌面已经换了的都不发（等不到回音不等于没按下去）
+                    var request = new JsonObject
+                    {
+                        ["id"] = Interlocked.Increment(ref sasId), ["expires"] = Environment.TickCount64 + SasExpiryMs, ["desktop"] = desktop,
+                    };
+                    JsonObject reply;
+                    try { reply = await peer.CallAsync("sendSas", request, TimeSpan.FromSeconds(5), ct); }
+                    catch (TimeoutException) { return "这台电脑没有回音，不知道 Ctrl+Alt+Del 按下去没有，请看一下画面"; }
                     return reply["ok"]?.GetValue<bool>() == true ? null : reply["reason"]?.GetValue<string>() ?? "这次远程不能按 Ctrl+Alt+Del";
-                }));
+                },
+                (kind, ct) => ConfirmFrame(peer, kind, ct),
+                presence,
+                (cmd, body) => _ = peer.NotifyAsync(cmd, body, CancellationToken.None)));
     }
 
-    private static bool ConfirmFrame(PipePeer peer, CancellationToken ct)
+    /// <summary>Ctrl+Alt+Del 的请求多久之后服务就不认了（等不到回音的话，过了这个时间也不会再按下去）。</summary>
+    internal const int SasExpiryMs = 2000;
+
+    private static bool ConfirmFrame(PipePeer peer, RemoteDesktopKind kind, CancellationToken ct)
     {
-        try { return peer.CallAsync("secureFrame", null, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true; }
+        try
+        {
+            return peer.CallAsync("secureFrame", new JsonObject { ["kind"] = (int)kind }, TimeSpan.FromSeconds(2), ct).GetAwaiter().GetResult()["see"]?.GetValue<bool>() == true;
+        }
         catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or PipeCallException or ObjectDisposedException) { return false; }
     }
 
@@ -238,14 +283,17 @@ internal static class SessionWorker
     {
         private static readonly TimeSpan ClipboardTimeout = TimeSpan.FromSeconds(5);
 
+        /// <summary>最后报给服务的是第几次桌面状态（剪贴板请求带上，服务对不上就不转）。</summary>
+        public Func<int> DesktopSequence { get; set; } = () => -1;
+
         public event Action? DisconnectRequested { add { } remove { } }
         public event Action? SetupRequested { add { } remove { } }
 
         public async Task<string?> ReadClipboardAsync()
-            => (await peer.CallAsync("readClipboard", null, ClipboardTimeout, CancellationToken.None))["text"]?.GetValue<string>();
+            => (await peer.CallAsync("readClipboard", new JsonObject { ["desktop"] = DesktopSequence() }, ClipboardTimeout, CancellationToken.None))["text"]?.GetValue<string>();
 
         public Task WriteClipboardAsync(string text)
-            => peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text }, ClipboardTimeout, CancellationToken.None);
+            => peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text, ["desktop"] = DesktopSequence() }, ClipboardTimeout, CancellationToken.None);
 
         public Task<string?> AskSetupAsync(string? error, CancellationToken ct) => Task.FromResult<string?>(null);
         public void ShowDeviceCode(string? code, string? serverUrl) { }

@@ -16,7 +16,7 @@ namespace PrivateChat.Agent.Service;
 /// 它把"断开"、显示器变化报回去。"重新设置"要管理员：以管理员身份起 --configure（服务只认管理员给的服务器地址）。
 /// 管道断了（服务停了、升级、换了控制台会话）就退出，服务会再起。日志在 %LOCALAPPDATA%\PrivateChat\Agent\helper.log。
 /// </summary>
-internal static class HelperProcess
+internal static partial class HelperProcess
 {
     /// <param name="headlessDir">开发模式（--service-dev）：用无界面的 HeadlessUi，设备码、状态写到这个目录，同意由 consent 决定。</param>
     public static int Run(string pipe, int servicePid, string? headlessDir = null, string consent = "ignore")
@@ -132,8 +132,10 @@ internal static class HelperProcess
             case "readClipboard":
                 return new JsonObject { ["text"] = await ui.ReadClipboardAsync() };
             case "writeClipboard":
-                await ui.WriteClipboardAsync(message["text"]?.GetValue<string>() ?? "");
+                await WriteClipboardAsync(ui, message);
                 return [];
+            case "clipboardEpoch" or "lock" or "lastInput" or "showRemoteNotice":
+                return await HandleLockScreen(ui, cmd, message);
             case "quit":
                 quit();
                 return null;

@@ -1,3 +1,5 @@
+using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using PrivateChat.Contracts.Remote;
@@ -15,17 +17,78 @@ public sealed partial class SessionRunner
     private long _uacOperateMs;
     private long _enteredAt;
     private int _auditSequence;
+    private long _lockMs;
+    /// <summary>服务说的"按锁屏算"到了第几代（只认更新的）。</summary>
+    private long _lockGeneration = -1;
+    /// <summary>服务说先停一下安全界面（和服务器的连接断了、重连后的补发还没到）：平常桌面以外一律什么都不给。</summary>
+    private bool _secureSuspended;
+    /// <summary>
+    /// 最后交给传输的那一下（中继的 SendAsync、快速线路的 SendVideo / SendAudio）和收紧排成一队：交之前拿着它再对一次段号、能不能看；
+    /// 收紧的一方改完 gate、放开 _desktop 之后也拿一下它（<see cref="MediaBarrier"/>）。这之后不会再有旧的一段的画面、声音交出去。
+    /// 次序：先 _mediaLock 再 _desktop；拿着 _desktop 时不拿它。
+    /// </summary>
+    private readonly Lock _mediaLock = new();
+    /// <summary>中继发送队列里哪些是画面、声音（属于哪一段）：出队时再对一次，过时的扔掉。</summary>
+    private readonly ConditionalWeakTable<byte[], StrongBox<int>> _mediaEpochs = new();
 
-    internal void AnnounceLock(long until)
+    /// <summary>
+    /// 这种界面上这次远程能不能看 / 操作（gate 用）：按服务给的上限（_grant）；服务说先停一下时平常桌面以外一律不给
+    /// （原因说成"暂时看不到，正在重试"）。拿着 _desktop 锁调。
+    /// </summary>
+    private (DesktopAccess Access, RemoteDesktopReason Reason) DecideDesktop(RemoteDesktopKind kind, AgentSessionRequest request)
     {
-        if (until <= Environment.TickCount64) return;
+        if (_secureSuspended && kind != RemoteDesktopKind.Normal) return (DesktopAccess.None, RemoteDesktopReason.CannotFollow);
+        return (DesktopPolicy.Decide(kind, request.Mode, request.Consent, _grant), DesktopPolicy.Reason(kind, request.Mode, request.Consent, _grant));
+    }
+
+    /// <summary>
+    /// 能在 UAC 上操作的远程（这次远程的上限够、点同意的勾了）：管理员权限的窗口也收它的键鼠，第 1 小步的过滤关掉（它本来就能替人点"是"）；
+    /// 够不着的照旧挡。调低上限、先停一下时跟着变回去。拿着 _desktop 锁调（构造时不用）。
+    /// </summary>
+    private void UpdateElevatedFilter()
+    {
+        if (_service is not { } service) return;
+        var operate = !_secureSuspended && DesktopPolicy.Decide(RemoteDesktopKind.SecurePrompt, Request.Mode, Request.Consent, _grant).Operate;
+        if (service.Filter.UacAllowed == operate) return;
+        service.Filter.UacAllowed = operate;
+        AgentLog.Info(operate ? "这次远程能处理管理员确认：管理员权限的窗口也收它的键鼠" : "这次远程不能处理管理员确认：管理员权限的窗口不收它的键鼠");
+    }
+
+    /// <summary>服务说的"按锁屏算"（第几代、按不按）：只认比手里新的。</summary>
+    internal void HoldLock(long generation, bool held)
+    {
+        bool release;
         lock (_desktop)
         {
-            _gate!.AnnounceLock(until);
-            if (_peer) ReportDesktop(_gate);
+            if (generation <= _lockGeneration) return;
+            _lockGeneration = generation;
+            var gate = _gate!;
+            var before = gate.Generation;
+            gate.HoldLock(held);
+            release = before != gate.Generation;
+            if (_peer) ReportDesktop(gate);
         }
-        _pump?.RequestReleaseAll();
-        _watch?.RequestRecheck();
+        AgentLog.Info(held ? $"服务说这个会话锁上了（第 {generation} 代）：平常桌面、UAC 都先按锁屏算" : $"服务确认这个会话解锁了（第 {generation} 代）");
+        Narrowed(release);
+    }
+
+    /// <summary>服务说先停 / 接着来（和服务器的连接断了；重连后补发的请求已经用上了）。</summary>
+    internal void SuspendSecure(bool on)
+    {
+        bool release;
+        lock (_desktop)
+        {
+            if (_secureSuspended == on) return;
+            _secureSuspended = on;
+            UpdateElevatedFilter();
+            var gate = _gate!;
+            var before = gate.Generation;
+            gate.Restrict();
+            release = before != gate.Generation;
+            if (_peer) ReportDesktop(gate);
+        }
+        AgentLog.Info(on ? "和服务器的连接断了：安全界面、锁屏先都不给，等重连后补发的请求用上" : "重连后补发的请求用上了：安全界面、锁屏照常");
+        Narrowed(release);
     }
 
     internal void RestrictGrant(SecureDesktopGrant limit)
@@ -34,6 +97,7 @@ public sealed partial class SessionRunner
         lock (_desktop)
         {
             _grant = _grant.Restrict(limit);
+            UpdateElevatedFilter();
             _resendConfig = true;
             var gate = _gate!;
             var generation = gate.Generation;
@@ -41,8 +105,44 @@ public sealed partial class SessionRunner
             release = generation != gate.Generation;
             if (_peer) ReportDesktop(gate);
         }
+        Narrowed(release);
+    }
+
+    /// <summary>gate 刚收紧过（在 _desktop 锁外调）：排着的键鼠作废、按着的松开；交到一半的画面、声音交完；请 desktop-watch 再看一次。</summary>
+    private void Narrowed(bool release)
+    {
         if (release) _pump?.RequestReleaseAll();
+        MediaBarrier();
         _watch?.RequestRecheck();
+    }
+
+    /// <summary>等正在交给传输的那一份交完（之后再交的都会对上新的段号）。在 _desktop 锁外调。</summary>
+    private void MediaBarrier()
+    {
+        if (_gate is null) return;
+        lock (_mediaLock) { }
+    }
+
+    /// <summary>中继：画面、声音放进发送队列时记下是哪一段的。</summary>
+    private bool SendMedia(byte[] frame, int epoch)
+    {
+        _mediaEpochs.AddOrUpdate(frame, new StrongBox<int>(epoch));
+        return Send(frame);
+    }
+
+    /// <summary>
+    /// 服务模式的中继发送：画面、声音出队时拿着 _mediaLock 再对一次段号、能不能看，过时的扔掉（返回 null）；别的帧照常发。
+    /// SendAsync 在锁里起头（交给 WebSocket），在锁外等它发完。
+    /// </summary>
+    private ValueTask? HandOff(ClientWebSocket socket, byte[] frame, CancellationToken ct)
+    {
+        if (!_mediaEpochs.TryGetValue(frame, out var epoch)) return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+        lock (_mediaLock)
+        {
+            lock (_desktop)
+                if (!_peer || _gate!.Epoch != epoch.Value || !_gate.CanSee()) return null;
+            return socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, ct);
+        }
     }
 
     private void TrackDesktop(DesktopGate gate)
@@ -53,6 +153,7 @@ public sealed partial class SessionRunner
         var now = Environment.TickCount64;
         if (_reportedDesktop is { Kind: RemoteDesktopKind.SecurePrompt, See: true }) _uacViewedMs += now - _enteredAt;
         if (_reportedDesktop is { Kind: RemoteDesktopKind.SecurePrompt, Operate: true }) _uacOperateMs += now - _enteredAt;
+        if (_reportedDesktop is { Kind: RemoteDesktopKind.LockScreen, See: true }) _lockMs += now - _enteredAt;
         _reportedDesktop = state;
         _enteredAt = now;
         if (_service?.ReportDesktop is { } report) _ = report(_auditSequence++, state.Kind, state.See, state.Operate);
@@ -66,7 +167,9 @@ public sealed partial class SessionRunner
         {
             var ms = _uacViewedMs + (_reportedDesktop is { Kind: RemoteDesktopKind.SecurePrompt, See: true } ? Environment.TickCount64 - _enteredAt : 0);
             var operate = _uacOperateMs + (_reportedDesktop is { Kind: RemoteDesktopKind.SecurePrompt, Operate: true } ? Environment.TickCount64 - _enteredAt : 0);
-            return report with { Secure = new((int)(ms / 1000), (int)(operate / 1000), 0, 0, false, false) };
+            var locked = _lockMs + (_reportedDesktop is { Kind: RemoteDesktopKind.LockScreen, See: true } ? Environment.TickCount64 - _enteredAt : 0);
+            // 重新锁屏是服务在这次远程结束之后做的，这里还不知道：记在事件日志和给电脑前的人的提示里
+            return report with { Secure = new((int)(ms / 1000), (int)(operate / 1000), (int)(locked / 1000), _sasPresses, _relock.UnlockedByRemote is not null, false) };
         }
     }
 
@@ -91,7 +194,7 @@ public sealed partial class SessionRunner
 
         bool Relay()
         {
-            if (Send(RemoteFrames.VideoFrame(ts, frame.IsKey, frame.Data))) return true;
+            if (SendMedia(RemoteFrames.VideoFrame(ts, frame.IsKey, frame.Data), epoch)) return true;
             _keyRequested = true;
             _telemetry?.OnRelaySendDrop();
             return false;
@@ -107,28 +210,43 @@ public sealed partial class SessionRunner
             {
                 await foreach (var packet in _mediaQueue.Reader.ReadAllAsync(_cts.Token))
                 {
-                    lock (_desktop)
-                        if (!_peer || _cts.IsCancellationRequested || packet.Line != _line || _gate!.Epoch != packet.Epoch || !_gate.CanSee()) continue;
-                    if (packet.Audio) packet.Line.Publisher.SendAudio(packet.Timestamp, packet.Data);
-                    else packet.Line.Publisher.SendVideo(packet.Timestamp, packet.Data);
+                    // 对段号和交给快速线路排成一队（见 _mediaLock）：收紧之后不会再有旧的一段交出去
+                    lock (_mediaLock)
+                    {
+                        lock (_desktop)
+                            if (!_peer || _cts.IsCancellationRequested || packet.Line != _line || _gate!.Epoch != packet.Epoch || !_gate.CanSee()) continue;
+                        if (packet.Audio) packet.Line.Publisher.SendAudio(packet.Timestamp, packet.Data);
+                        else packet.Line.Publisher.SendVideo(packet.Timestamp, packet.Data);
+                    }
                 }
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
         });
     }
 
-    private (int Epoch, bool Secure) AudioDesktop(Platform.IDesktopProbe? probe)
+    /// <summary>
+    /// 安全界面、锁屏上的这一帧画面（这一包声音）发之前问服务：它按自己手里的上限（和锁屏通知）再批一次。问不到、超时都不发。
+    /// </summary>
+    private bool ServiceConfirms(RemoteDesktopKind kind)
     {
-        if (_gate is null) return (0, false);
+        if (_service!.ConfirmDesktopFrame is { } confirm) return confirm(kind, _cts.Token);
+        return kind == RemoteDesktopKind.SecurePrompt && _service.ConfirmSecureFrame?.Invoke(_cts.Token) == true;
+    }
+
+    /// <summary>声音这一包属于哪一段；Secure：是安全界面、锁屏上的（要问服务），平常桌面上是 null。</summary>
+    private (int Epoch, RemoteDesktopKind? Secure) AudioDesktop(Platform.IDesktopProbe? probe)
+    {
+        if (_gate is null) return (0, null);
         DesktopSnapshot observed;
         try { observed = probe!.Snapshot(); }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception) { return (-1, false); }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception) { return (-1, null); }
         var kind = DesktopPolicy.Classify(observed);
         lock (_desktop)
         {
             if (_gate.Kind != kind || !string.Equals(_gate.Name, observed.Name, StringComparison.OrdinalIgnoreCase)
-                || (_gate.SawConsentProcess && !observed.ConsentRunning) || !_gate.CanSee()) return (-1, false);
-            return (_gate.Epoch, kind == RemoteDesktopKind.SecurePrompt);
+                || (_gate.SawConsentProcess && !observed.ConsentRunning) || (_gate.TopWindow != 0 && observed.TopWindow != _gate.TopWindow)
+                || !_gate.CanSee()) return (-1, null);
+            return (_gate.Epoch, kind == RemoteDesktopKind.Normal ? null : kind);
         }
     }
 
@@ -143,7 +261,7 @@ public sealed partial class SessionRunner
         lock (_desktop)
         {
             if (!_peer || epoch != _gate.Epoch || !_gate.CanSee()) return false;
-            return line is null ? Send(RemoteFrames.Audio(timestamp, RemoteAudioCodec.Opus, Audio.AudioFormat.Channels, packet))
+            return line is null ? SendMedia(RemoteFrames.Audio(timestamp, RemoteAudioCodec.Opus, Audio.AudioFormat.Channels, packet), epoch)
                 : _mediaQueue!.Writer.TryWrite(new(line, epoch, timestamp, packet.ToArray(), true));
         }
     }

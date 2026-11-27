@@ -16,7 +16,7 @@ namespace PrivateChat.Agent.Service;
 /// - 同意：没有界面进程（没人登录、刚好在重启）就当没人回答，立刻返回 null（不让控制端白等 30 秒）；有就等它回答，请求取消时叫它收起窗口；
 /// - 设置：服务的服务器地址决定它装哪个版本（以 SYSTEM 运行），不能让普通用户改——这里不问界面进程，等管理员设置（<see cref="Setup"/>）。
 /// </summary>
-internal sealed class HelperBridgeUi : IAgentUi
+internal sealed partial class HelperBridgeUi : IAgentUi
 {
     private readonly Lock _gate = new();
     private PipePeer? _peer;
@@ -62,6 +62,7 @@ internal sealed class HelperBridgeUi : IAgentUi
         if (_deviceCode.Code is not null) Notify("showDeviceCode", new JsonObject { ["code"] = _deviceCode.Code, ["server"] = _deviceCode.Server });
         if (_problem.Problem is not null) Notify("showConnectionProblem", new JsonObject { ["problem"] = PipePeer.With(_problem.Problem), ["server"] = _problem.Server });
         if (_banner is not null) Notify("showBanner", new JsonObject { ["request"] = PipePeer.With(_banner) });
+        ReplayNotice(session);
     }
 
     /// <summary>界面进程发来的通知（断开、显示器）。</summary>
@@ -147,7 +148,10 @@ internal sealed class HelperBridgeUi : IAgentUi
 
     public async Task<ConsentAnswer?> AskConsentAsync(AgentSessionRequest request, bool offerUac, CancellationToken ct)
     {
-        if (Peer is not { } peer)
+        PipePeer? peer;
+        uint session;
+        lock (_gate) (peer, session) = (_peer, _session);
+        if (peer is null)
         {
             AgentLog.Info($"{request.ControllerName} 请求远程，但这台电脑前没有登录的人（或界面进程不在），没人能点同意");
             return null;
@@ -156,7 +160,17 @@ internal sealed class HelperBridgeUi : IAgentUi
         {
             var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request), ["offerUac"] = offerUac },
                 TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds) + 10), ct);
-            return reply["answer"]?.GetValue<bool>() is { } accept ? new(accept, accept && offerUac && reply["allowUac"]?.GetValue<bool>() == true) : null;
+            if (reply["answer"]?.GetValue<bool>() is not { } accept) return null;
+            var allowUac = accept && offerUac && reply["allowUac"]?.GetValue<bool>() == true;
+            // 勾选只对回答的这个人算：记下它在哪个会话、哪一次登录；回答回来时界面进程已经换了（换了用户）就不认这个勾选
+            bool same;
+            lock (_gate) same = _peer == peer && _session == session;
+            if (allowUac && !same)
+            {
+                AgentLog.Warn("同意窗口回答回来时界面进程已经换了，不认\"也允许处理管理员确认\"的勾选");
+                allowUac = false;
+            }
+            return new(accept, allowUac, session, allowUac ? ConsoleSession.Info(session).LogonTime : null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -206,10 +220,11 @@ internal sealed class HelperBridgeUi : IAgentUi
         return (await peer.CallAsync("readClipboard", null, TimeSpan.FromSeconds(5), CancellationToken.None))["text"]?.GetValue<string>();
     }
 
-    private static async Task WriteClipboardAsync(string text, PipePeer? peer)
+    private async Task WriteClipboardAsync(string text, PipePeer? peer)
     {
         if (peer is null) return;
-        await peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text }, TimeSpan.FromSeconds(5), CancellationToken.None);
+        // 带上现在的作废编号：界面进程写之前对一次，之间换了界面（InvalidateClipboard）就不写
+        await peer.CallAsync("writeClipboard", new JsonObject { ["text"] = text, ["epoch"] = ClipboardEpoch }, TimeSpan.FromSeconds(5), CancellationToken.None);
     }
 }
 

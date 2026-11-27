@@ -81,7 +81,7 @@ internal static class AgentServiceHost
             if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
             if (dev is null) ServiceFixups.Apply();
             var settings = new SecureDesktopSettings(dev);
-            var bridge = new HelperBridgeUi();
+            var bridge = new HelperBridgeUi { DataDir = dataDir };
             var helpers = new HelperSupervisor(bridge, dev is null ? [] : ["--headless-ui", dataDir, "--consent", dev.Consent]);
             AgentService? agent = null;
             var telemetry = new TelemetryEnvironment(
@@ -108,6 +108,7 @@ internal static class AgentServiceHost
             ServiceUpdate.SignalReady();
             var run = agent.RunAsync(stop.Token);
             var ui = helpers.RunAsync(changes, stop.Token);
+            _ = RelockAtStart.RunAsync(bridge, dataDir, dev?.TestDesktop, stop.Token);
             var admin = dev is null ? new AdminPipe(bridge, () => bridge.State, settings, agent.LocalCeilingChangedAsync).RunAsync(stop.Token) : Task.CompletedTask;
             try
             {
