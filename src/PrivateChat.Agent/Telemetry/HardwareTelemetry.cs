@@ -376,15 +376,19 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
     /// （每次连上都会查一次更新，见 AgentService.ConnectAsync；等的时候又重连了就从重连算起）。
     /// false = 等的这会儿断开了、或者要换版本 / 退出了。
     /// </summary>
+    private static int _probeSoon;
+    internal static void ProbeSoon() => Interlocked.Exchange(ref _probeSoon, 1);
+
     private async Task<bool> ReadyToProbeAsync(CancellationToken ct)
     {
-        await updateChecked.WaitAsync(ct);
+        if (Volatile.Read(ref _probeSoon) == 0) await updateChecked.WaitAsync(ct);
         while (true)
         {
             TimeSpan left;
             lock (_gate)
             {
                 if (_server is null || _suspended) return false;
+                if (Volatile.Read(ref _probeSoon) != 0) return true;
                 left = ProbeAfterConnect - Stopwatch.GetElapsedTime(_connectedAt);
             }
             if (left <= TimeSpan.Zero) return true;
@@ -429,6 +433,7 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
             if (sessionActive() || _suspended) return null;
             _interrupted = null;
             process = _environment.StartProbe(output);
+            Interlocked.Exchange(ref _probeSoon, 0);
             _probe = process;
         }
         AgentLog.Info("开始探测这台电脑的显卡、编码器和截屏（子进程，最多 60 秒）");

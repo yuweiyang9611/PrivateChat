@@ -7,7 +7,7 @@ namespace PrivateChat.Agent.Service;
 
 /// <summary>
 /// 服务的自动升级：服务自己没法在运行中换掉自己的 exe 再"重启自己"，所以交给一个小进程：
-/// 1. 服务下载、核对好新版本（ProgramData\…\update，只有 SYSTEM 和管理员能写），起 --apply-update（会话 0、SYSTEM、不在任何作业里），然后自己退出；
+/// 1. 服务下载、核对好新版本（服务数据目录里的 update，只有 SYSTEM 和管理员能写），起 --apply-update（会话 0、SYSTEM、不在任何作业里），然后自己退出；
 /// 2. --apply-update 等服务进程退出 → 把 Program Files 里的 exe 改名成 .old、新的放进去 → 启动服务 → 等新服务报"起来了"（<see cref="ServicePaths.ReadyEvent"/>），最多 60 秒；
 /// 3. 新服务起不来：停掉它、换回旧的、再启动，并记下这个版本失败过（update-failed.json），6 小时内不再试它。
 /// --apply-update 用的是旧版本的 exe（它自己就是 .old 那个文件）：新版本坏了也换得回来。
@@ -26,7 +26,7 @@ internal static class ServiceUpdate
         CheckSigned(staged, version, fromVersion);
         var start = new ProcessStartInfo(ServicePaths.ProgramExe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory };
         foreach (var arg in new[] { "--apply-update", staged, version, fromVersion, Environment.ProcessId.ToString() }) start.ArgumentList.Add(arg);
-        foreach (var (name, value) in ServicePaths.SystemChildEnvironment) start.Environment[name] = value;
+        foreach (var (name, value) in ServicePaths.SystemChildEnvironment()) start.Environment[name] = value;
         using var process = Process.Start(start) ?? throw new InvalidOperationException("换版本的进程起不来");
         AgentLog.Info($"新版本 {version} 交给换版本的进程 {process.Id}，服务退出");
     }
@@ -45,8 +45,15 @@ internal static class ServiceUpdate
     /// <summary>新服务起来了：告诉在等的 --apply-update。</summary>
     public static void SignalReady()
     {
-        if (EventWaitHandle.TryOpenExisting(ServicePaths.ReadyEvent, out var ready))
-            using (ready) ready.Set();
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(ServicePaths.ReadyEvent, out var ready))
+                using (ready) ready.Set();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
+        {
+            AgentLog.Warn("更新使用的系统名称无法打开。");
+        }
     }
 
     /// <summary>--apply-update 新文件 新版本号 旧版本号 服务进程号。返回 0 = 换好了，1 = 换回了旧的。</summary>
@@ -77,7 +84,14 @@ internal static class ServiceUpdate
             TryStart();
             return 1;
         }
-        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, ServicePaths.ReadyEvent);
+        using var ready = UpdateReadiness.Open(() =>
+        {
+            var acl = new System.Security.AccessControl.EventWaitHandleSecurity();
+            acl.SetSecurityDescriptorSddlForm("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)");
+            var handle = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, ServicePaths.ReadyEvent, out var created, acl);
+            return (handle, created);
+        }, TryStart, ex => AgentLog.Error("没能准备更新，重新启动原来的服务", ex));
+        if (ready is null) return 1;
         try
         {
             if (File.Exists(old)) File.Delete(old);

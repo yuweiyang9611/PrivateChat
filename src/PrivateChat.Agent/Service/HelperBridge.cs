@@ -20,12 +20,16 @@ internal sealed class HelperBridgeUi : IAgentUi
 {
     private readonly Lock _gate = new();
     private PipePeer? _peer;
+    private readonly TaskCompletionSource? _firstHelper = HandoverImport.Adopted
+        ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null;
     private uint _session = ConsoleSession.None;
     private (AgentState State, string Detail) _state = (AgentState.Connecting, "正在启动");
     private (string? Code, string? Server) _deviceCode;
     private (ConnectionProblem? Problem, string? Server) _problem;
     private AgentSessionRequest? _banner;
-    private readonly Channel<string> _setup = Channel.CreateUnbounded<string>();
+    private sealed record Setting(string Text, string? Requester, TaskCompletionSource Saved);
+    private readonly Channel<Setting> _setup = Channel.CreateUnbounded<Setting>();
+    private Setting? _activeSetting;
 
     public event Action? DisconnectRequested;
     public event Action? SetupRequested;
@@ -57,6 +61,7 @@ internal sealed class HelperBridgeUi : IAgentUi
             _session = peer is null ? ConsoleSession.None : session;
         }
         if (peer is null) return;
+        _firstHelper?.TrySetResult();
         Notify("setState", new JsonObject { ["state"] = _state.State.ToString(), ["detail"] = _state.Detail });
         if (_deviceCode.Code is not null) Notify("showDeviceCode", new JsonObject { ["code"] = _deviceCode.Code, ["server"] = _deviceCode.Server });
         if (_problem.Problem is not null) Notify("showConnectionProblem", new JsonObject { ["problem"] = PipePeer.With(_problem.Problem), ["server"] = _problem.Server });
@@ -87,13 +92,15 @@ internal sealed class HelperBridgeUi : IAgentUi
     /// 管理员（安装程序、--configure，经管理管道）给的配置串：交给 AskSetupAsync，并叫 AgentService 重新设置（它在等的话直接拿到）。
     /// 界面进程那边的"重新设置"不走这里（普通用户不能改服务器地址），它自己以管理员身份起 --configure。
     /// </summary>
-    public void AdminSetup(string text)
+    public Task AdminSetup(string text, string? requester = null)
     {
         // 先叫"重新设置"再交配置串：AgentService 正在等配置串时"重新设置"什么都不做（同步就判断完了），配置串到了它直接拿去用；
         // 连着服务器时先被打断、回到等配置串，再拿到这一份。反过来的话，等着的那边拿到配置串刚开始登记就被"重新设置"打断，又回去干等
-        while (_setup.Reader.TryRead(out _)) { } // 只留最新的
+        while (_setup.Reader.TryRead(out var old)) old.Saved.TrySetCanceled();
         SetupRequested?.Invoke();
-        _setup.Writer.TryWrite(text);
+        var setting = new Setting(text, requester, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        _setup.Writer.TryWrite(setting);
+        return setting.Saved.Task;
     }
 
     private PipePeer? Peer
@@ -120,7 +127,35 @@ internal sealed class HelperBridgeUi : IAgentUi
     {
         if (error is { Length: > 0 }) AgentLog.Warn($"配置无效：{error}");
         AgentLog.Info("等管理员设置服务器（安装程序或\"重新设置\"）");
-        return await _setup.Reader.ReadAsync(ct);
+        _activeSetting = await _setup.Reader.ReadAsync(ct);
+        return _activeSetting.Text;
+    }
+
+    internal AgentConfig SaveSetting(AgentConfig existing, HandoverPayload payload, string directory)
+    {
+        var setting = _activeSetting ?? throw new IOException("找不到这次设置。");
+        try
+        {
+            using var guard = setting.Requester is null ? null : SafeDirectory.TransactionLock(Guid.Empty, wait: false);
+            var owner = setting.Requester is null ? existing.OwnerSid : InstallTransaction.ReadOwner();
+            if (setting.Requester is not null && existing.HasServer && !ImportRules.SameServer(existing.ServerUrl, payload.ServerUrl))
+                owner = setting.Requester;
+            var config = ImportRules.Merge(existing, payload with { OwnerSid = owner }, Dpapi.Protect, replace: true);
+            config.OwnerSid = owner;
+            if (setting.Requester is not null) InstallTransaction.PrepareSetup(config);
+            var path = Path.Combine(directory, "config.json");
+            using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                config.Save(file);
+                file.Flush(true);
+            }
+            SafeDirectory.Replace(path + ".tmp", path);
+            if (setting.Requester is not null) InstallTransaction.CompleteSetup(required: true);
+            setting.Saved.TrySetResult();
+            return config;
+        }
+        catch (Exception ex) { setting.Saved.TrySetException(ex); throw; }
+        finally { _activeSetting = null; }
     }
 
     public void ShowDeviceCode(string? code, string? serverUrl)
@@ -143,7 +178,17 @@ internal sealed class HelperBridgeUi : IAgentUi
 
     public async Task<bool?> AskConsentAsync(AgentSessionRequest request, CancellationToken ct)
     {
-        if (Peer is not { } peer)
+        // 刚移交的设备可能在托盘连上前就收到服务器补发的请求。只等原控制台会话。
+        var session = ConsoleSession.ActiveId();
+        var peer = PeerIn(session);
+        if (peer is null && _firstHelper is { } first)
+        {
+            if (session == ConsoleSession.None) return null;
+            try { await first.Task.WaitAsync(TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds)), ct); }
+            catch (TimeoutException) { return null; }
+            lock (_gate) peer = _session == session ? _peer : null;
+        }
+        if (peer is null)
         {
             AgentLog.Info($"{request.ControllerName} 请求远程，但这台电脑前没有登录的人（或界面进程不在），没人能点同意");
             return null;
@@ -152,7 +197,7 @@ internal sealed class HelperBridgeUi : IAgentUi
         {
             var reply = await peer.CallAsync("askConsent", new JsonObject { ["request"] = PipePeer.With(request) },
                 TimeSpan.FromSeconds(Math.Max(1, request.ExpiresInSeconds) + 10), ct);
-            return reply["answer"]?.GetValue<bool?>();
+            return session == ConsoleSession.ActiveId() && PeerIn(session) == peer ? reply["answer"]?.GetValue<bool?>() : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

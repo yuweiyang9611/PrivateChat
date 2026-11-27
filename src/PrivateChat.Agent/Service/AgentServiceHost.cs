@@ -5,30 +5,6 @@ using PrivateChat.Agent.Telemetry;
 namespace PrivateChat.Agent.Service;
 
 /// <summary>
-/// 装成系统服务后的路径和名字。程序在 Program Files（普通用户只能读），数据在 ProgramData（只有 SYSTEM 和管理员能动，见 Installer）。
-/// </summary>
-internal static class ServicePaths
-{
-    public const string ServiceName = "PrivateChatAgent";
-
-    public static string ProgramDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PrivateChat", "Agent");
-    public static string ProgramExe => Path.Combine(ProgramDir, "PrivateChat.Agent.exe");
-    public static string DataDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PrivateChat", "Agent");
-    public static string LogDir => Path.Combine(DataDir, "logs");
-    /// <summary>单文件程序解压原生库的地方（DOTNET_BUNDLE_EXTRACT_BASE_DIR）：SYSTEM 进程别解压到普通用户能写的临时目录里。</summary>
-    public static string RuntimeDir => Path.Combine(DataDir, "runtime");
-
-    /// <summary>新服务起来了：--apply-update 等的就是它（见 <see cref="ServiceUpdate"/>）。</summary>
-    public const string ReadyEvent = @"Global\PrivateChat.Agent.ServiceReady";
-
-    /// <summary>SYSTEM 子进程（工作进程、探测）的环境变量：和服务一样解压到 ProgramData 里。</summary>
-    public static IReadOnlyDictionary<string, string?> SystemChildEnvironment => new Dictionary<string, string?>
-    {
-        ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") ?? RuntimeDir,
-    };
-}
-
-/// <summary>
 /// 服务（PrivateChat.Agent.exe --service，SCM 起的，LocalSystem，会话 0）：就是普通模式的 <see cref="AgentService"/>，换掉几样（<see cref="AgentHooks"/>）：
 /// 界面交给控制台会话里的界面进程（<see cref="HelperBridgeUi"/> + <see cref="HelperSupervisor"/>），远程在 SYSTEM 工作进程里跑（<see cref="WorkerSessionHost"/>），
 /// 硬件探测在控制台会话里做、显示器用界面进程报的，新版本交给 --apply-update 换（<see cref="ServiceUpdate"/>）。
@@ -47,15 +23,15 @@ internal static class AgentServiceHost
 
     public static int Run()
     {
-        return ServiceHost.Run(ServicePaths.ServiceName, (changes, ct) => RunCore(ServicePaths.DataDir, ServicePaths.LogDir, Environment.MachineName, dev: null, changes, ct));
+        return ServiceHost.Run(ServicePaths.ServiceName, (changes, ct) =>
+            RunCore(ServicePaths.DataDir, ServicePaths.LogDir, Environment.MachineName, dev: null, changes, ct));
     }
 
+#if DEBUG
     public static int RunDev(DevOptions dev)
     {
-#if DEBUG
         if (dev.Handover is not null && SessionWorker.TestSeamsAllowed()
             && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") == "before-payload") return InstallerExit.HandoverFailed;
-#endif
         SessionLauncher.CurrentUserOnly = true;
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         AgentLog.Init(dev.DataDir, console: true, fileName: "service.log");
@@ -76,6 +52,8 @@ internal static class AgentServiceHost
         }
     }
 
+#endif
+
     private static async Task<int> RunCore(string dataDir, string logDir, string name, DevOptions? dev,
         System.Threading.Channels.ChannelReader<ServiceHost.SessionChange> changes, CancellationToken ct)
     {
@@ -88,7 +66,7 @@ internal static class AgentServiceHost
             var helpers = new HelperSupervisor(bridge, dev is null ? [] : ["--headless-ui", dataDir, "--consent", dev.Consent]);
             AgentService? agent = null;
             var telemetry = new TelemetryEnvironment(
-                output => SessionProbeProcess.Start(output, ServicePaths.SystemChildEnvironment),
+                output => SessionProbeProcess.Start(output, ServicePaths.SystemChildEnvironment()),
                 ConsoleLocked,
                 () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
             var hooks = new AgentHooks(
@@ -96,16 +74,29 @@ internal static class AgentServiceHost
                 SessionFactory: (request, server) => new WorkerSessionHost(request,
                     () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, false, dev?.DryInputPath, dev?.TestElevated,
                         SecureDesktopGrant.None, dev?.TestDesktop),
-                    bridge, logDir),
+                    bridge, logDir, agent!.SessionConsole),
                 Telemetry: telemetry,
                 Screens: () => bridge.Screens,
                 ApplyUpdate: ServiceUpdate.Begin,
-                DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null));
+                DeviceChanged: ServiceDeviceMarker.Publisher(dev is not null),
+                AskBeforeActive: AskBeforeActive);
+            bool AskBeforeActive()
+            {
+#if DEBUG
+                if (dev is not null)
+                {
+                    if (!SessionWorker.TestSeamsAllowed()) return true;
+                    var fake = Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_CONSOLE_SID");
+                    return SwitchDecision.AskBeforeActive(agent!.OwnerSid, fake ?? agent.OwnerSid);
+                }
+#endif
+                return SwitchDecision.AskBeforeActive(InstallTransaction.ReadOwner(), ConsoleSession.UserSid(ConsoleSession.ActiveId()));
+            }
             agent = new AgentService(new AgentOptions(dataDir, name, UsePattern: false, DryInputPath: null, Headless: true), bridge, hooks);
             agent.NotifyDeviceChanged(agent.PairedDeviceId);
             bridge.DisplayChanged += agent.DisplayChanged;
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
-            if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) bridge.AdminSetup(dev.Server);
+            if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) _ = bridge.AdminSetup(dev.Server);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             agent.RestartRequested += stop.Cancel; // 新版本由 --apply-update 换上、重启服务：这个进程结束
             ServiceUpdate.SignalReady();

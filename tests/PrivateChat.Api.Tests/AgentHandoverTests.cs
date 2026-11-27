@@ -10,6 +10,28 @@ public sealed class AgentHandoverTests
 {
     private static readonly Guid Device = Guid.NewGuid();
     private const string Sid = "S-1-5-21-1-2-3-1001";
+    [Fact]
+    public void Preview_contains_only_the_displayed_device_and_canonical_destination()
+    {
+        var request = (Adopt with { DeviceName = "家里的电脑" }).Validate();
+        var preview = HandoverPreview.From(request);
+        Assert.Equal(new HandoverPreview("adopt", "https://example.invalid/path", Device, "家里的电脑"), preview.Validate());
+        Assert.NotEqual(preview, HandoverPreview.From(request with { DeviceId = Guid.NewGuid() }));
+        Assert.Throws<HandoverException>(() => (preview with { DeviceName = "bad\nname" }).Validate());
+    }
+
+    [Fact]
+    public void Cleanup_proof_binds_requester_transaction_kind_device_and_server_path()
+    {
+        var id = Guid.NewGuid();
+        var proof = new TransferProof(id, Device, "adopt", "https://EXAMPLE.invalid:443/path/", Sid);
+        Assert.True(proof.Covers(id, Device, "adopt", "https://example.invalid/path", Sid));
+        Assert.False(proof.Covers(Guid.NewGuid(), Device, "adopt", proof.ServerUrl, Sid));
+        Assert.False(proof.Covers(id, null, "setup", proof.ServerUrl, Sid));
+        Assert.False(proof.Covers(id, Device, "adopt", "https://example.invalid/Path", Sid));
+        Assert.False(proof.Covers(id, Device, "adopt", proof.ServerUrl, "other"));
+    }
+
     private static HandoverPayload Setup => new(1, "setup", "https://example.invalid/path/", "client", "secret", null, null, Sid);
     private static string Token(string fields) => Convert.ToBase64String(Encoding.ASCII.GetBytes(fields)).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".signature";
     private static HandoverPayload Adopt => Setup with { Kind = "adopt", DeviceId = Device, DeviceToken = Token($"{Device:N}.{Guid.NewGuid():N}.123") };
@@ -95,15 +117,12 @@ public sealed class AgentHandoverTests
         Assert.Equal(expected, SwitchRules.FinalCode(receipt, outcome, exit));
 
     [Theory]
-    [InlineData(false, false, null, false)]
-    [InlineData(false, true, 0, false)]
-    [InlineData(true, false, null, true)]
-    [InlineData(true, true, null, false)]
-    [InlineData(true, true, 5, false)]
-    [InlineData(true, true, 10, false)]
-    [InlineData(true, true, 0, true)]
-    public void Tray_waits_for_commit(bool registered, bool hasTransaction, int? outcome, bool retire) =>
-        Assert.Equal(retire, SwitchRules.Retire(registered, hasTransaction, outcome));
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void Tray_waits_for_transaction_to_finish(bool registered, bool pending, bool retire) =>
+        Assert.Equal(retire, SwitchRules.Retire(registered, pending));
 
     [Theory]
     [InlineData("HTTPS://User:Secret@Example.Invalid/private?token=x", "https://example.invalid:443")]
@@ -116,10 +135,10 @@ public sealed class AgentHandoverTests
     {
         var paired = new AgentConfig { ServerUrl = "http://old.invalid/path", DeviceId = Device, DeviceTokenProtected = "old" };
         var same = HandoverApproval.Describe(paired, Adopt, true);
-        Assert.Equal(new HandoverApproval("http://old.invalid:80", false), same);
+        Assert.Equal(new HandoverApproval("http://old.invalid:80/path", false), same);
         var fresh = HandoverApproval.Describe(null, Setup, false);
         var replacement = HandoverApproval.Describe(paired, Setup, true);
-        Assert.Equal(new HandoverApproval("https://example.invalid:443", true), replacement);
+        Assert.Equal(new HandoverApproval("https://example.invalid:443/path", true), replacement);
         Assert.False(fresh.Covers(replacement));
         Assert.True(replacement.Covers(fresh));
         Assert.False(replacement.Covers(same));
@@ -127,10 +146,10 @@ public sealed class AgentHandoverTests
     }
 
     [Fact]
-    public void Service_owner_survives_setup_on_another_server()
+    public void New_server_uses_requesting_owner()
     {
         var old = new AgentConfig { ServerUrl = "https://old.invalid", OwnerSid = "S-1-5-21-4-5-6-1002" };
-        Assert.Equal("S-1-5-21-4-5-6-1002", ImportRules.Merge(old, Setup, Protect, true).OwnerSid);
+        Assert.Equal(Sid, ImportRules.Merge(old, Setup, Protect, true).OwnerSid);
         Assert.Equal("S-1-12-1-1-2-3-4", (Setup with { OwnerSid = "S-1-12-1-1-2-3-4" }).Validate().OwnerSid);
     }
 
@@ -148,12 +167,15 @@ public sealed class AgentHandoverTests
     [InlineData(false)]
     public void Setup_updates_access_and_only_keeps_pairing_on_same_server(bool same)
     {
-        var existing = new AgentConfig { ServerUrl = same ? Setup.ServerUrl.TrimEnd('/') : "http://other.invalid", DeviceId = Device, DeviceTokenProtected = "sealed" };
-        Assert.Equal(!same, ImportRules.Replaces(existing, Setup.Validate()));
-        var config = ImportRules.Merge(existing, Setup, Protect, replace: !same);
+        var ended = Guid.NewGuid();
+        var existing = new AgentConfig { ServerUrl = same ? Setup.ServerUrl.TrimEnd('/') : "http://other.invalid",
+            DeviceId = Device, DeviceTokenProtected = "sealed", RetiredSession = ended };
+        Assert.True(ImportRules.Replaces(existing, Setup.Validate()));
+        var config = ImportRules.Merge(existing, Setup, Protect, replace: true);
         Assert.Equal(Setup.ServerUrl.TrimEnd('/'), config.ServerUrl);
         Assert.Equal(same ? Device : null, config.DeviceId);
         Assert.Equal(same ? "sealed" : "", config.DeviceTokenProtected);
+        Assert.Equal(same ? ended : (Guid?)null, config.RetiredSession);
         Assert.Equal("protected-secret", config.AccessClientSecretProtected);
         Assert.Equal("client", config.AccessClientId);
         Assert.Equal(Sid, config.OwnerSid);
@@ -196,7 +218,7 @@ public sealed class AgentHandoverTests
     [InlineData(6, false, "系统服务没能启动")]
     [InlineData(7, false, "要管理员同意才能继续")]
     [InlineData(8, false, "系统服务已经添加为另一台设备")]
-    [InlineData(9, false, "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成")]
+    [InlineData(9, false, "数据文件夹被占用或无法安全打开，请稍后再试")]
     [InlineData(10, false, "上次安装还没有恢复完成，请重新运行安装或卸载程序")]
     public void Receipt_messages(int code, bool committed, string message)
     {

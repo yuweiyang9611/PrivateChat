@@ -38,7 +38,8 @@ internal static class ServiceControl
     {
         using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}", writable: true)
             ?? throw new InvalidOperationException($"服务 {name} 的注册表项不存在");
-        key.SetValue("Environment", variables.Select(v => $"{v.Key}={v.Value}").ToArray(), RegistryValueKind.MultiString);
+        key.SetValue("Environment", Service.RecoveryRules.Environment(key.GetValue("Environment") as string[], variables), RegistryValueKind.MultiString);
+        key.Flush();
     }
 
     public static bool Exists(string name) => State(name) is not null;
@@ -141,24 +142,46 @@ internal static class ServiceControl
     // 新装和覆盖安装使用同一份服务权限。交互用户只能查询和读取，不能启动或改服务。
     internal static void Secure(string name)
     {
-        using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
-        const string acl = "D:(A;;0x201fd;;;SY)(A;;0xf01ff;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+        const string acl = "O:BAD:(A;;0x201fd;;;SY)(A;;0xf01ff;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
         var descriptor = new System.Security.AccessControl.RawSecurityDescriptor(acl);
-        if (Matches()) return;
         var bytes = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(bytes, 0);
-        if (!Native.SetServiceObjectSecurity(service.Handle, 4, bytes)) throw Failed("设置服务权限");
-        if (!Matches()) throw new IOException("服务权限没有恢复");
+        SetAccess(name, bytes);
+    }
 
-        bool Matches()
+    internal static byte[] ReadAccess(string name)
+    {
+        using var service = OpenService(name, 0x20000); // READ_CONTROL
+        return ReadAccess(service.Handle);
+    }
+
+    private static byte[] ReadAccess(nint handle)
+    {
+        Native.QueryServiceObjectSecurity(handle, 5, null, 0, out var size);
+        if (size <= 0) throw Failed("查询服务权限");
+        var actual = new byte[size];
+        if (!Native.QueryServiceObjectSecurity(handle, 5, actual, actual.Length, out _)) throw Failed("核对服务权限");
+        return actual;
+    }
+
+    internal static void SetAccess(string name, byte[] bytes)
+    {
+        using var service = OpenService(name, Native.SERVICE_ALL_ACCESS);
+        var expected = new System.Security.AccessControl.RawSecurityDescriptor(bytes, 0);
+        var changes = Differences();
+        if (changes == 0) return;
+        if (!Native.SetServiceObjectSecurity(service.Handle, changes, bytes)) throw Failed("设置服务权限");
+        if (Differences() != 0) throw new IOException("服务权限没有恢复");
+
+        uint Differences()
         {
-            Native.QueryServiceObjectSecurity(service.Handle, 4, null, 0, out var size);
-            if (size <= 0) throw Failed("查询服务权限");
-            var actual = new byte[size];
-            if (!Native.QueryServiceObjectSecurity(service.Handle, 4, actual, actual.Length, out _)) throw Failed("核对服务权限");
-            var current = new System.Security.AccessControl.RawSecurityDescriptor(actual, 0).DiscretionaryAcl;
-            return current is not null && current.Cast<System.Security.AccessControl.GenericAce>()
-                .SequenceEqual(descriptor.DiscretionaryAcl!.Cast<System.Security.AccessControl.GenericAce>());
+            var actual = new System.Security.AccessControl.RawSecurityDescriptor(ReadAccess(service.Handle), 0);
+            uint owner = actual.Owner == expected.Owner ? 0u : 1u;
+            var current = actual.DiscretionaryAcl;
+            var wanted = expected.DiscretionaryAcl;
+            bool same = current is null ? wanted is null : wanted is not null && current.Cast<System.Security.AccessControl.GenericAce>()
+                .SequenceEqual(wanted.Cast<System.Security.AccessControl.GenericAce>());
+            return owner | (same ? 0u : 4u);
         }
     }
 

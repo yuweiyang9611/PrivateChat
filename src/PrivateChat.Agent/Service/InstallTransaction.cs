@@ -12,6 +12,10 @@ internal sealed class InstallTransaction
     private const string Public = @"SOFTWARE\PrivateChat\InstallState";
     private const string Access = "O:BAG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
     public Guid Id { get; init; }
+    public byte[]? OriginalServiceAccess { get; init; }
+    public string? OriginalImage { get; set; }
+    public string? NewImage { get; set; }
+    public string? BackupImage { get; set; }
     public required InstalledService Service { get; init; }
     public InstallData.Saved? Previous { get; set; }
     public int? Sas { get; init; }
@@ -24,24 +28,25 @@ internal sealed class InstallTransaction
     public bool StopAttempted { get; set; }
     public bool MachineSettings { get; set; }
     public bool ChangingService { get; set; }
+    public bool? ImportWindow { get; set; }
     public bool ChangingImage { get; set; }
     public bool ReadyToResume { get; set; }
     public bool UnsafeImageRestored { get; set; }
     public bool UnsafeImageSaved { get; set; }
     public SavedValue? RawSas { get; init; }
-    public InstallRecord? Installation { get; init; }
+    public InstallRecord? Installation { get; set; }
     public bool HadExe { get; init; }
     public bool HadParent { get; init; }
     public bool HadDirectory { get; init; }
     public string? UnsafeProgram { get; init; }
     public string? OriginalIdentity { get; set; }
     public string? StageIdentity { get; set; }
-    public required string PlannedAside { get; init; }
+    public string? PlannedAside { get; init; }
     public bool Parked { get; set; }
     public string? Aside { get; set; }
     public string? RecoveryIdentity { get; set; }
     public required string Stage { get; init; }
-    public required string RecoveryStage { get; init; }
+    public string RecoveryStage { get; init; } = "";
     public required string Backup { get; init; }
     public required string RemovedImage { get; init; }
     public required string UnsafeBackup { get; init; }
@@ -73,6 +78,10 @@ internal sealed class InstallTransaction
     {
         var security = new RegistrySecurity();
         security.SetSecurityDescriptorSddlForm(Access + (readable ? "(A;CI;KR;;;BU)" : ""));
+        // 中间项必须允许用户读取设备标记和事务状态。
+        var parentSecurity = new RegistrySecurity();
+        parentSecurity.SetSecurityDescriptorSddlForm(Access + "(A;CI;KR;;;BU)");
+        using var parent = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\PrivateChat", RegistryKeyPermissionCheck.ReadWriteSubTree, parentSecurity);
         return Registry.LocalMachine.CreateSubKey(path, RegistryKeyPermissionCheck.ReadWriteSubTree, security);
     }
 
@@ -84,16 +93,22 @@ internal sealed class InstallTransaction
             ? JsonSerializer.Deserialize<InstallTransaction>(json) ?? throw new InvalidDataException("恢复记录读不出来") : null;
     }
 
-    internal void Begin()
+    internal void Begin(HandoverPayload? payload = null, bool alreadyPresent = false)
     {
         Save();
-        Set(Public, "Current", Id.ToString("N"));
+        if (payload?.OwnerSid is { } requester)
+            Set(Public, Id.ToString("N") + ".proof", JsonSerializer.Serialize(new TransferProof(Id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester, alreadyPresent)));
+        using var installer = System.Diagnostics.Process.GetCurrentProcess();
+        Set(Public, Id.ToString("N") + ".installer", $"{installer.Id}/{installer.StartTime.ToFileTimeUtc()}");
+        Set(Public, "Pending", Id.ToString("N"));
+        Set(Public, "Current", Id.ToString("N")); // 兼容正在运行的上一版托盘。
     }
 
     internal static Guid? Current()
     {
         using var key = Registry.LocalMachine.OpenSubKey(Public);
-        return key?.GetValue("Current") is string id ? Guid.ParseExact(id, "N") : null;
+        if (key?.GetValue("Pending") is string id) return RecoveryRules.Pending(id, key.GetValue(id) as int?) ? Guid.ParseExact(id, "N") : null;
+        return key?.GetValue("Current") is string prior && key.GetValue(prior) is null ? Guid.ParseExact(prior, "N") : null;
     }
 
     internal static int? Outcome(Guid id)
@@ -102,12 +117,60 @@ internal sealed class InstallTransaction
         return key?.GetValue(id.ToString("N")) as int?;
     }
 
-    internal static void Finish(Guid id, int code) => Set(Public, id.ToString("N"), code);
-    internal static void Clear() { Set(Private, "Permit", null); Set(Private, "Recovery", null); }
+    internal static TransferProof? Proof(Guid id)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        var name = id.ToString("N");
+        if (key is null || (key.GetValue("Latest") as string != name && key.GetValue("Pending") as string != name)) return null;
+        return key.GetValue(name + ".proof") is string text ? JsonSerializer.Deserialize<TransferProof>(text) : null;
+    }
+
+    internal static void Finish(Guid id, int code, HandoverPayload? payload = null)
+    {
+        using var key = OpenWritable(Public, true);
+        var name = id.ToString("N");
+        if (payload?.OwnerSid is { } requester && key.GetValue(name + ".proof") is null)
+            key.SetValue(name + ".proof", JsonSerializer.Serialize(new TransferProof(id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester)));
+        key.SetValue("Latest", name);
+        key.SetValue(name, code);
+        key.Flush();
+        // 重跑同一笔时不占两个位置。过期结果只能让旧托盘保留凭据。
+        var history = (key.GetValue("History") as string[] ?? []).Where(n => n != name).Append(name).TakeLast(64).ToArray();
+        key.SetValue("History", history, RegistryValueKind.MultiString);
+        key.DeleteValue(name + ".process", false);
+        foreach (var value in key.GetValueNames())
+        {
+            var attempt = value.Split('.')[0];
+            if (Guid.TryParseExact(attempt, "N", out _) && !history.Contains(attempt) && attempt != (key.GetValue("Pending") as string))
+                key.DeleteValue(value, false);
+        }
+        key.Flush();
+    }
+    internal static void Clear()
+    {
+        Set(Private, "Permit", null);
+        Set(Public, "Pending", null);
+        Set(Public, "Current", null);
+        Set(Private, "Recovery", null);
+    }
+
+    internal static void RemoveState()
+    {
+        Registry.LocalMachine.DeleteSubKeyTree(Public, false);
+        Registry.LocalMachine.DeleteSubKeyTree(Private, false);
+        ServiceDeviceMarker.ClearRegistration();
+    }
+
     internal static void Claim(Guid id)
     {
         using var process = System.Diagnostics.Process.GetCurrentProcess();
         Set(Public, id.ToString("N") + ".process", $"{process.Id}/{process.StartTime.ToFileTimeUtc()}");
+    }
+
+    internal static bool MatchesInstaller(Guid id, int pid, long created)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Public);
+        return key?.GetValue(id.ToString("N") + ".installer") as string == $"{pid}/{created}";
     }
 
     internal static bool Importing(Guid id)
@@ -115,13 +178,13 @@ internal sealed class InstallTransaction
         using var key = Registry.LocalMachine.OpenSubKey(Public);
         if (key?.GetValue(id.ToString("N") + ".process") is not string claim) return false;
         var parts = claim.Split('/');
+        if (parts.Length != 2 || !int.TryParse(parts[0], out var pid) || !long.TryParse(parts[1], out var created)) return false;
         try
         {
-            using var process = System.Diagnostics.Process.GetProcessById(int.Parse(parts[0]));
-            return process.StartTime.ToFileTimeUtc() == long.Parse(parts[1]) && !process.HasExited;
+            using var process = new ObservedProcess(pid);
+            return process.Created == created && !process.HasExited;
         }
-        catch (ArgumentException) { return false; }
-        catch (System.ComponentModel.Win32Exception) { return ServiceControl.ProcessId(ServicePaths.ServiceName) == int.Parse(parts[0]); }
+        catch (System.ComponentModel.Win32Exception) { return ServiceControl.ProcessId(ServicePaths.ServiceName) == pid; }
     }
 
     internal static void Grant(Permit permit) => Set(Private, "Permit", JsonSerializer.Serialize(permit));
@@ -136,6 +199,36 @@ internal sealed class InstallTransaction
         key.Flush();
         return permit;
     });
+
+    // 重新设置的两个登记值要等配置落盘后再改。开机时只完成与磁盘配置相同的那一次。
+    private sealed record SetupBinding(string Server, string? Owner, Guid? Device, string SealedSecret, string Client);
+
+    internal static void PrepareSetup(AgentConfig config) => Set(Private, "Configure", JsonSerializer.Serialize(Binding(config)));
+
+    private static SetupBinding Binding(AgentConfig config) =>
+        new(config.ServerUrl, config.OwnerSid, config.DeviceId, config.AccessClientSecretProtected, config.AccessClientId);
+
+    internal static void CompleteSetup(bool required = false)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Private);
+        if (key?.GetValue("Configure") is not string text)
+        {
+            if (required) throw new IOException("找不到这次设置的记录。");
+            return;
+        }
+        var expected = JsonSerializer.Deserialize<SetupBinding>(text);
+        var saved = InstallData.ReadConfig(InstalledService.Command);
+        if (saved is not null && Binding(saved) == expected)
+        {
+            var device = saved.DeviceToken.Length > 0 ? saved.DeviceId : null;
+            Set(Public, "Latest", null);
+            ServiceDeviceMarker.Publish(device);
+            WriteOwner(saved.OwnerSid);
+            if (ServiceDeviceMarker.ReadChecked() != device || ReadOwner() != saved.OwnerSid) throw new IOException("没能保存这次设置。");
+        }
+        else if (required) throw new IOException("没能核对这次设置。");
+        Set(Private, "Configure", null);
+    }
 
     internal static string? ReadOwner()
     {

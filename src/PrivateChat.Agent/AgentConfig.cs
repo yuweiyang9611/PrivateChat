@@ -16,6 +16,7 @@ public sealed class AgentConfig
     public string AccessClientSecretProtected { get; set; } = "";
     public string DeviceTokenProtected { get; set; } = "";
     public Guid? DeviceId { get; set; }
+    public Guid? RetiredSession { get; set; }
     public string? OwnerSid { get; set; }
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };

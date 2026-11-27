@@ -458,7 +458,8 @@ public static class AgentHubEvents
 public sealed record AgentSessionRequest(Guid SessionId, string ControllerName, RemoteSessionMode Mode, RemoteConsentType Consent, DateTimeOffset ExpiresAt, bool Active, int ExpiresInSeconds);
 public sealed record AgentSessionEnded(Guid SessionId, string Reason);
 public sealed record AgentScreen(int Width, int Height, bool Primary);
-public sealed record AgentReport(string Version, string Os, IReadOnlyList<AgentScreen> Screens);
+public sealed record AgentReport(string Version, string Os, IReadOnlyList<AgentScreen> Screens, string? Mode = null,
+    IReadOnlyList<string>? Features = null, int? SecureCeiling = null);
 
 /// <summary>ICE 服务器，和浏览器的 RTCIceServer 一个形状。</summary>
 public sealed record RemoteIceServer(IReadOnlyList<string> Urls, string? Username = null, string? Credential = null);

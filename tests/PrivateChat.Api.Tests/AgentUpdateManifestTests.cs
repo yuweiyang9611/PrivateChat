@@ -85,6 +85,7 @@ public class AgentUpdateManifestTests
         Assert.Equal(["--headless", "--server", "http://localhost:8080", "--updated-from", "0.0.1"],
             UpdateManifest.RelaunchArguments(["--headless", "--pretend-version", "0.0.1", "--server", "http://localhost:8080", "--updated-from", "0.5.0"], "0.0.1"));
 
+        Assert.Equal(["--headless", "--updated-from", "0.6.1"], UpdateManifest.RelaunchArguments(["--after-switch", "5", "--install", "--headless"], "0.6.1"));
         Assert.Equal(["--updated-from", "0.6.1"], UpdateManifest.RelaunchArguments([], "0.6.1"));
     }
 }

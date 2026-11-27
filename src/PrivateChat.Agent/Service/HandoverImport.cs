@@ -6,20 +6,20 @@ namespace PrivateChat.Agent.Service;
 
 internal static class HandoverImport
 {
+    internal static bool Adopted { get; private set; }
+
     internal static async Task<int?> BeforeStartAsync(AgentServiceHost.DevOptions? dev, string dir, CancellationToken ct)
     {
         var endpoint = dev?.Handover;
         Guid id = default;
         InstallTransaction.Permit? permit = null;
-        Process? installer = null;
+        ObservedProcess? installer = null;
         if (dev is null)
         {
             var args = ServiceHost.StartArguments;
             if (args.Length == 0)
             {
-                var journal = InstallTransaction.Read();
-                return journal is not null && !RecoveryRules.CanBoot(journal.Handover, journal.ReadyToResume, InstallTransaction.Outcome(journal.Id))
-                    ? InstallerExit.HandoverFailed : null;
+                return Installer.RecoverForBoot() ? null : InstallerExit.HandoverFailed;
             }
             if (args is not ["--transaction", var transaction, "--handover-pipe", var name, "--handover-pid", var pid]
                 || !Guid.TryParseExact(transaction, "N", out id) || HandoverEndpoint.Parse(name, pid) is not { } requested)
@@ -30,9 +30,8 @@ internal static class HandoverImport
                 if (InstallTransaction.Current() != id) throw new HandoverException();
                 permit = InstallTransaction.Consume(id, endpoint);
                 InstallTransaction.Claim(id);
-                installer = Process.GetProcessById(endpoint.Pid);
-                _ = installer.Handle;
-                if (installer.StartTime.ToFileTimeUtc() != permit.InstallerCreated || installer.HasExited) throw new HandoverException();
+                installer = new ObservedProcess(endpoint.Pid);
+                if (installer.Created != permit.InstallerCreated || installer.HasExited) throw new HandoverException();
             }
             catch (Exception)
             {
@@ -45,6 +44,7 @@ internal static class HandoverImport
         else if (ServiceDeviceMarker.TestDirectory is { } state)
         {
             Directory.CreateDirectory(state);
+            if (endpoint is not null) File.WriteAllText(Path.Combine(state, "pending"), endpoint.Name);
             File.WriteAllText(Path.Combine(state, "installed"), Environment.ProcessId.ToString());
             if (endpoint is not null) id = Guid.ParseExact(endpoint.Name[HandoverEndpoint.Prefix.Length..], "N");
         }
@@ -61,6 +61,7 @@ internal static class HandoverImport
         try
         {
             await using var channel = await endpoint.ConnectAsync(limit.Token);
+            HandoverPayload? received = null;
             HandoverPayload payload;
             try
             {
@@ -70,22 +71,42 @@ internal static class HandoverImport
                     var nonce = await Console.In.ReadLineAsync(limit.Token);
                     await channel.SendAsync(new JsonObject { ["cmd"] = "fixture", ["nonce"] = nonce }, limit.Token);
                 }
+                var preview = development && dev?.Fixture != true ? await HandoverPipe.PreviewAsync(channel, limit.Token) : null;
+                if (preview is not null && SessionWorker.TestSeamsAllowed() &&
+                    Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_PREVIEW") is { } approve)
+                {
+                    File.WriteAllText(Path.Combine(dir, "preview.json"), System.Text.Json.JsonSerializer.Serialize(preview));
+                    while (!File.Exists(approve)) await Task.Delay(50, limit.Token);
+                }
 #endif
                 payload = await HandoverPipe.RequestAsync(channel, TimeSpan.FromSeconds(30), limit.Token);
 #if DEBUG
+                if (preview is not null && preview != HandoverPreview.From(payload)) throw new HandoverException();
+                if (development && SessionWorker.TestSeamsAllowed() &&
+                    Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_HOLD") is { } release)
+                {
+                    File.WriteAllText(Path.Combine(dir, "payload-received"), "1");
+                    while (!File.Exists(release)) await Task.Delay(50, limit.Token);
+                }
                 if (development && SessionWorker.TestSeamsAllowed()
                     && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") is { } failure && failure is "after-payload" or "stuck")
                 {
                     if (failure == "after-payload" && ServiceDeviceMarker.TestDirectory is { } stateDir) File.Delete(Path.Combine(stateDir, "installed"));
                     throw new HandoverException();
                 }
+                if (development && dev?.Fixture != true)
+                {
+                    using var requester = System.Security.Principal.WindowsIdentity.GetCurrent();
+                    payload = payload with { OwnerSid = requester.User!.Value };
+                }
 #endif
+                received = payload;
                 result = development ? Save() : InstallTransaction.Locked(id, Save);
             }
             catch (Exception ex)
             {
                 var code = ex is HandoverException error ? error.Code : InstallerExit.HandoverFailed;
-                RecordFailure(code);
+                RecordFailure(code, received);
                 result = HandoverResult.FromCode(code);
             }
 #if DEBUG
@@ -108,7 +129,19 @@ internal static class HandoverImport
                 var existing = File.Exists(path) ? AgentConfig.Parse(File.ReadAllText(path)) : new AgentConfig();
                 var priorOwner = development ? existing.OwnerSid : InstallTransaction.ReadOwner();
                 existing.OwnerSid = priorOwner ?? existing.OwnerSid;
-                var config = ImportRules.Merge(existing, payload, Dpapi.Protect, permit?.Replace == true);
+                var replace = permit?.Replace == true;
+#if DEBUG
+                if (dev?.Fixture == true && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH_FAIL") == "after-publish") replace = true;
+#endif
+                if (ImportRules.AlreadySaved(existing, payload) && !SwitchDecision.CredentialMatches(existing, payload))
+                    throw new HandoverException(InstallerExit.OtherDevice);
+                var config = ImportRules.Merge(existing, payload, Dpapi.Protect, replace);
+                if (payload.RetiringSession is { } retired && payload.Kind == "adopt")
+                {
+                    // 同设备沿用旧配对，只更新不要重开的会话。
+                    if (ReferenceEquals(config, existing)) config = AgentConfig.Parse(File.ReadAllText(path));
+                    config.RetiredSession = retired;
+                }
                 var device = config.DeviceTokenProtected.Length == 0 ? null : config.DeviceId;
                 var oldMarker = development ? existing.DeviceId : ServiceDeviceMarker.Read();
                 bool replaced = false, hadConfig = File.Exists(path);
@@ -130,9 +163,24 @@ internal static class HandoverImport
                             throw new HandoverException();
 #endif
                     }
+                    var persisted = AgentConfig.Parse(File.ReadAllText(path));
+                    if (!ImportRules.SameServer(persisted.ServerUrl, config.ServerUrl) || persisted.DeviceId != config.DeviceId
+                        || persisted.AccessClientId != config.AccessClientId || persisted.AccessClientSecretProtected != config.AccessClientSecretProtected
+                        || persisted.DeviceTokenProtected != config.DeviceTokenProtected || (replaced && persisted.OwnerSid != config.OwnerSid))
+                        throw new HandoverException();
+                    if (payload.Kind == "adopt" && !SwitchDecision.CredentialMatches(persisted, payload))
+                        throw new HandoverException(InstallerExit.OtherDevice);
+                    if (!replaced) publish(device);
+                    if (!development && (ServiceDeviceMarker.ReadChecked() != device || InstallTransaction.ReadOwner() != config.OwnerSid))
+                        throw new HandoverException();
                     limit.Token.ThrowIfCancellationRequested();
                     if (installer?.HasExited == true) throw new HandoverException();
-                    if (development) WriteTestOutcome(0); else InstallTransaction.Finish(id, 0);
+                    if (development) WriteTestOutcome(0, payload); else InstallTransaction.Finish(id, 0, payload);
+                    if (payload.Kind == "adopt")
+                    {
+                        Adopted = true;
+                        Telemetry.HardwareTelemetry.ProbeSoon();
+                    }
                     return HandoverResult.FromCode(0, device) with { Message = "设置已保存" };
                 }
                 catch
@@ -157,27 +205,32 @@ internal static class HandoverImport
             return InstallerExit.HandoverFailed;
         }
 
-        void RecordFailure(int code)
+        void RecordFailure(int code, HandoverPayload? payload = null)
         {
-            if (development) WriteTestOutcome(code); else Fail(id, code);
+            if (development) WriteTestOutcome(code, payload); else Fail(id, code, payload);
         }
 
-        void WriteTestOutcome(int code)
+        void WriteTestOutcome(int code, HandoverPayload? payload = null)
         {
 #if DEBUG
             if (ServiceDeviceMarker.TestDirectory is { } test)
             {
                 var outcome = Path.Combine(test, id.ToString("N") + ".outcome");
+                if (payload?.OwnerSid is { } requester)
+                    File.WriteAllText(Path.ChangeExtension(outcome, ".proof"), System.Text.Json.JsonSerializer.Serialize(
+                        new TransferProof(id, payload.DeviceId, payload.Kind, payload.ServerUrl, requester)));
                 File.WriteAllText(outcome + ".tmp", code.ToString());
+                File.WriteAllText(Path.Combine(test, "latest"), id.ToString("N"));
                 File.Move(outcome + ".tmp", outcome, true);
+                File.Delete(Path.Combine(test, "pending"));
             }
 #endif
         }
     }
 
-    private static void Fail(Guid id, int code) => InstallTransaction.Locked(id, () =>
+    private static void Fail(Guid id, int code, HandoverPayload? payload = null) => InstallTransaction.Locked(id, () =>
     {
-        if (InstallTransaction.Outcome(id) is null) InstallTransaction.Finish(id, code);
+        if (InstallTransaction.Outcome(id) is null) InstallTransaction.Finish(id, code, payload);
         return code;
     });
 }

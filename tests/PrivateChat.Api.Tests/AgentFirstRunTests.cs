@@ -1,0 +1,94 @@
+using PrivateChat.Agent.Service;
+using PrivateChat.Agent.Ui;
+using Xunit;
+
+namespace PrivateChat.Api.Tests;
+
+public class AgentFirstRunTests
+{
+    [Theory]
+    [InlineData(FirstRunOffer.Offer)]
+    [InlineData(FirstRunOffer.Disabled)]
+    [InlineData(FirstRunOffer.AlreadyConfigured)]
+    [InlineData(FirstRunOffer.Reset)]
+    [InlineData(FirstRunOffer.NotSingleFile)]
+    [InlineData(FirstRunOffer.BadSignature)]
+    [InlineData(FirstRunOffer.ServicePresent)]
+    [InlineData(FirstRunOffer.NotConsole)]
+    [InlineData(FirstRunOffer.NetworkDrive)]
+    [InlineData(FirstRunOffer.RemovableDrive)]
+    [InlineData(FirstRunOffer.SubstitutedDrive)]
+    [InlineData(FirstRunOffer.OtherDrive)]
+    [InlineData(FirstRunOffer.Busy)]
+    public void AvailabilityChecksEachCondition(object reason)
+    {
+        var expected = (FirstRunOffer)reason;
+        var drive = expected switch
+        {
+            FirstRunOffer.NetworkDrive => DriveType.Network,
+            FirstRunOffer.RemovableDrive => DriveType.Removable,
+            FirstRunOffer.OtherDrive => DriveType.Unknown,
+            _ => DriveType.Fixed,
+        };
+        Assert.Equal(expected, FirstRunRules.Availability(
+            enabled: expected != FirstRunOffer.Disabled,
+            hasToken: expected == FirstRunOffer.AlreadyConfigured,
+            isReset: expected == FirstRunOffer.Reset,
+            singleFile: expected != FirstRunOffer.NotSingleFile,
+            signed: expected != FirstRunOffer.BadSignature,
+            servicePresent: expected == FirstRunOffer.ServicePresent,
+            atConsole: expected != FirstRunOffer.NotConsole,
+            drive, substituted: expected == FirstRunOffer.SubstitutedDrive, busy: expected == FirstRunOffer.Busy));
+    }
+
+    [Theory]
+    [InlineData(ElevationKind.Full, "在安装窗口")]
+    [InlineData(ElevationKind.Limited, "如果 Windows 弹出确认窗口，请点「是」。")]
+    [InlineData(ElevationKind.Standard, "需要家里管电脑的人输入管理员密码。")]
+    public void ServiceRemainsPrimaryAtEachElevation(object elevation, string expectedStart)
+    {
+        var choice = FirstRunRules.Choice((ElevationKind)elevation);
+        Assert.Equal("装成系统服务（推荐）", choice.Primary);
+        Assert.Equal("只在这个账户里运行（不用管理员）", choice.Secondary);
+        Assert.StartsWith(expectedStart, choice.Instructions);
+        Assert.EndsWith("在安装窗口核对服务器和发起安装的账户，再点「安装」。", choice.Instructions);
+    }
+
+    [Theory]
+    [InlineData(InstallerExit.Ok, false, true, null, InstallerExit.Ok, false, FirstRunOutcome.Committed)]
+    [InlineData(InstallerExit.Cancelled, true, false, null, null, true, FirstRunOutcome.Resume)]
+    [InlineData(InstallerExit.Cancelled, true, true, InstallerExit.Cancelled, null, false, FirstRunOutcome.Resume)]
+    [InlineData(InstallerExit.Failed, true, false, null, null, false, FirstRunOutcome.Resume)]
+    [InlineData(InstallerExit.Failed, true, true, null, null, true, FirstRunOutcome.Stuck)]
+    [InlineData(InstallerExit.Failed, true, true, null, InstallerExit.Failed, false, FirstRunOutcome.Stuck)]
+    [InlineData(InstallerExit.Failed, true, true, InstallerExit.Failed, InstallerExit.Failed, false, FirstRunOutcome.Resume)]
+    [InlineData(InstallerExit.Signature, true, true, InstallerExit.Signature, null, true, FirstRunOutcome.Resume)]
+    [InlineData(InstallerExit.Failed, true, true, InstallerExit.Failed, null, false, FirstRunOutcome.Stuck)]
+    [InlineData(InstallerExit.Failed, false, true, InstallerExit.Failed, InstallerExit.Failed, false, FirstRunOutcome.Stuck)]
+    [InlineData(InstallerExit.RollbackIncomplete, true, true, InstallerExit.RollbackIncomplete, InstallerExit.RollbackIncomplete, false, FirstRunOutcome.Stuck)]
+    public void FallbackRequiresConfirmedRemovalAndRollback(int code, bool noService, bool payloadRequested,
+        int? receipt, int? transactionOutcome, bool noTransaction, object outcome) =>
+        Assert.Equal((FirstRunOutcome)outcome,
+            FirstRunRules.Outcome(HandoverResult.FromCode(code), noService, payloadRequested, receipt, transactionOutcome, noTransaction));
+
+    [Theory]
+    [InlineData("https://example.org/", "https://example.org:443")]
+    [InlineData("HTTPS://Example.ORG:8443/tenant/a?key=value", "https://example.org:8443/tenant/a")]
+    [InlineData("http://[::1]/tenant", "http://[::1]:80/tenant")]
+    [InlineData("PCA1.@@", "")]
+    [InlineData("", "")]
+    public void SetupPreviewShowsTheCanonicalAddress(string input, string expected) =>
+        Assert.Equal(expected, FirstRunRules.SetupAddress(input));
+
+    [Fact]
+    public void SetupPreviewRejectsOversizedInputBeforeTrimming() =>
+        Assert.Empty(FirstRunRules.SetupAddress("https://example.org/" + new string(' ', FirstRunRules.MaxSetupChars)));
+
+    [Fact]
+    public void SetupPreviewDecodesTheAddressFromTheSetupCode()
+    {
+        var json = System.Text.Encoding.UTF8.GetBytes("""{"v":1,"url":"https://example.org/family","id":"id","secret":"secret"}""");
+        var code = "PCA1." + Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.Equal("https://example.org:443/family", FirstRunRules.SetupAddress(code));
+    }
+}

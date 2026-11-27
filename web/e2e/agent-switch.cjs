@@ -50,10 +50,10 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
   const marker = (dir) => read(path.join(state(dir), 'device-id'))
   const setup = { v: 1, kind: 'setup', serverUrl: base, accessClientId: 'switch-test',
     accessClientSecret: randomUUID(), deviceId: null, deviceToken: null, ownerSid: 'S-1-5-21-1-2-3-1001' }
-  function start(args, dir, fail = '') {
+  function start(args, dir, fail = '', extraEnv = {}) {
     const proc = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: { ...process.env, PRIVATECHAT_AGENT_TEST: '1',
       PRIVATECHAT_AGENT_TEST_SERVICE_STATE: state(dir), PRIVATECHAT_AGENT_TEST_SWITCH_FAIL: fail,
-      PRIVATECHAT_AGENT_AUTOUPDATE: 'off', PRIVATECHAT_AGENT_TELEMETRY: 'off' } })
+      PRIVATECHAT_AGENT_AUTOUPDATE: 'off', PRIVATECHAT_AGENT_TELEMETRY: 'off', ...extraEnv } })
     children.add(proc)
     proc.once('exit', () => children.delete(proc))
     return proc
@@ -129,6 +129,12 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
     const proc = start(['--install', pca, '--switch-dev', dir], dir, fail)
     return until(() => proc.exitCode === null ? null : { code: proc.exitCode }, '命令行安装退出')
   }
+  const firstRun = (userDir, serviceDir, fail = '', reset = false) => {
+    cliDirs.add(serviceDir)
+    return start(['--headless', '--server', base, '--data-dir', userDir, '--name', '首次运行测试电脑', '--source', 'pattern',
+      '--setup-choice', 'service', '--switch-dev', serviceDir, ...(reset ? ['--reset-setup'] : [])], serviceDir, fail,
+    { PRIVATECHAT_AGENT_SERVICE_SWITCH: '1' })
+  }
   async function confirm(code) {
     const { deviceId } = await api('POST', '/api/auth/device/confirm', { code })
     devices.add(deviceId)
@@ -179,8 +185,19 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       await stop(adopted.proc)
       const same = await direct(adoptDir, { ...payload, accessClientId: 'changed', accessClientSecret: 'changed',
         serverUrl: 'https://example.invalid', ownerSid: 'S-1-5-21-4-5-6-1002' })
-      check('同一设备沿用已经保存的服务器、密钥和所有者', same.result.code === 0 && same.boundary.config === oldConfig)
+      check('同一设备沿用已经保存的服务器、密钥和所有者', same.result.code === 8 && same.boundary.config === oldConfig)
       await stop(same.proc)
+      const verified = await direct(adoptDir, { ...payload, accessClientSecret: 'ignored' })
+      check('同一服务器同一设备由服务解密确认，原配对和凭据保持原样',
+        verified.result.code === 0 && verified.boundary.config === oldConfig && verified.boundary.outcome === '0')
+      await stop(verified.proc)
+      const unreadable = { ...JSON.parse(oldConfig), DeviceTokenProtected: 'invalid' }
+      fs.writeFileSync(path.join(adoptDir, 'config.json'), JSON.stringify(unreadable))
+      const refused = await direct(adoptDir, payload)
+      check('服务无法解开已有令牌时拒绝接手，不覆盖原设备凭据',
+        refused.result.code === 8 && JSON.parse(refused.boundary.config).DeviceTokenProtected === 'invalid')
+      await stop(refused.proc)
+      fs.writeFileSync(path.join(adoptDir, 'config.json'), oldConfig)
       const failed = await direct(adoptDir, { ...setup, accessClientId: 'changed' }, false, 'after-publish')
       check('发布后提交前出错，服务先还原配对再报失败', failed.result.code === 5 && failed.boundary.config === oldConfig
         && failed.boundary.marker === payload.deviceId && failed.boundary.outcome === '5')
@@ -189,6 +206,73 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       check('另一个设备的交接返回 8，配置和标记保持原值', !conflict.result.committed && conflict.result.code === 8
         && read(path.join(adoptDir, 'config.json')) === oldConfig && marker(adoptDir) === payload.deviceId)
       await stop(conflict.proc)
+      const setupDir = path.join(work, 'first-user'), dest = path.join(work, 'first-service')
+      cliDirs.add(dest)
+      const firstRun = start(['--headless', '--data-dir', setupDir, '--server', setup.serverUrl, '--switch-dev', dest],
+        dest, '', { PRIVATECHAT_AGENT_TEST_SWITCH: 'setup' })
+      await until(() => firstRun.exitCode !== null, '首次设置交接')
+      check('首次设置通过协调器提交后退出，清理本次记录', firstRun.exitCode === 0
+        && read(path.join(setupDir, 'agent.log')).includes('测试交接结果 0')
+        && !fs.existsSync(path.join(setupDir, 'switch-pending.json')) && !!read(path.join(dest, 'config.json')))
+      const choiceUser = path.join(work, 'choice-user'), choiceService = path.join(work, 'choice-service')
+      cliDirs.add(choiceService)
+      const approveChoice = path.join(work, 'approve-choice')
+      const choice = start(['--headless', '--server', setup.serverUrl, '--data-dir', choiceUser,
+        '--setup-choice', 'service', '--switch-dev', choiceService], choiceService, '', { PRIVATECHAT_AGENT_SERVICE_SWITCH: '1',
+          PRIVATECHAT_AGENT_TEST_SWITCH_PREVIEW: approveChoice })
+      const preview = JSON.parse(await until(() => read(path.join(choiceService, 'preview.json')), '用户仍在等确认'))
+      check('确认前只预览服务器和电脑信息，原进程没有开始交接', choice.exitCode === null
+        && Object.keys(preview).sort().join() === 'DeviceId,DeviceName,Kind,ServerUrl'
+        && preview.ServerUrl === setup.serverUrl && preview.Kind === 'setup' && !!preview.DeviceName
+        && !fs.existsSync(path.join(choiceUser, 'switch-pending.json')) && !fs.existsSync(path.join(choiceService, 'config.json')))
+      fs.writeFileSync(approveChoice, '1')
+      await until(() => choice.exitCode !== null, '首次运行的服务选项')
+      check('首次运行选项使用同一协调器，服务保存后不在本地登记', choice.exitCode === 0
+        && JSON.parse(read(path.join(choiceService, 'config.json'))).ServerUrl === setup.serverUrl
+        && !fs.existsSync(path.join(choiceUser, 'config.json')) && !fs.existsSync(path.join(choiceUser, 'switch-pending.json')))
+      const malformed = path.join(work, 'invalid-marker'), missing = path.join(work, 'missing-service')
+      fs.mkdirSync(malformed)
+      fs.writeFileSync(path.join(malformed, 'switch-pending.json'), '{')
+      const normal = start(['--headless', '--data-dir', malformed, '--server', setup.serverUrl, '--switch-dev', missing], missing)
+      await until(() => fs.existsSync(path.join(malformed, 'config.json')), '无服务时按用户继续')
+      check('损坏的用户记录不会挡住原程序启动', normal.exitCode === null && !fs.existsSync(state(missing)))
+      await stop(normal)
+      // 模拟调用方在收尾前退出。同一设备标记可以早于本次失败。
+      const interrupted = path.join(work, 'interrupted'), restartService = path.join(work, 'restart-service')
+      const registry = state(restartService), tx = randomUUID()
+      cliDirs.add(restartService)
+      fs.mkdirSync(interrupted)
+      fs.mkdirSync(registry, { recursive: true })
+      const attempt = { Attempt: { Id: tx, Pid: process.pid, Created: 1 }, Kind: 'adopt', DeviceId: payload.deviceId,
+        At: new Date().toISOString(), Failed: false }
+      fs.writeFileSync(path.join(interrupted, 'config.json'), oldConfig)
+      fs.writeFileSync(path.join(interrupted, 'switch-pending.json'), JSON.stringify(attempt))
+      fs.writeFileSync(path.join(interrupted, 'autostart-enabled'), '1')
+      fs.writeFileSync(path.join(interrupted, 'autostart-initialized'), '1')
+      fs.writeFileSync(path.join(registry, 'device-id'), payload.deviceId)
+      fs.writeFileSync(path.join(registry, 'installed'), '0')
+      fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.outcome'), '5')
+      const proofFile = fs.readdirSync(state(dest)).find(name => name.endsWith('.proof'))
+      fs.writeFileSync(path.join(registry, 'latest'), tx.replaceAll('-', ''))
+      const requester = JSON.parse(read(path.join(state(dest), proofFile))).Requester
+      attempt.Server = setup.serverUrl
+      fs.writeFileSync(path.join(interrupted, 'switch-pending.json'), JSON.stringify(attempt))
+      fs.writeFileSync(path.join(registry, tx.replaceAll('-', '') + '.proof'), JSON.stringify({
+        Transaction: tx, DeviceId: payload.deviceId, Kind: 'adopt', ServerUrl: setup.serverUrl, Requester: requester }))
+      const retryArgs = ['--headless', '--data-dir', interrupted, '--switch-dev', restartService]
+      const failedStart = start(retryArgs, restartService)
+      await until(() => failedStart.exitCode !== null, '本次失败后重开')
+      check('旧设备标记相同也服从本次失败，配对和自启保留', oldConfig === read(path.join(interrupted, 'config.json'))
+        && !!read(path.join(interrupted, 'switch-pending.json')) && !!read(path.join(interrupted, 'autostart-enabled')))
+      fs.unlinkSync(path.join(registry, 'device-id'))
+      const retried = start(retryArgs, restartService, '', { PRIVATECHAT_AGENT_TEST_RETRY: 'accept' })
+      await until(() => retried.exitCode !== null, '未完成的交接重试')
+      const cleaned = JSON.parse(read(path.join(interrupted, 'config.json')))
+      check('重开后用原配对重试，本次提交只清发送方的配对和自启', retried.exitCode === 0
+        && marker(restartService) === payload.deviceId && cleaned.DeviceId === null && cleaned.DeviceTokenProtected === ''
+        && cleaned.AccessClientSecretProtected === JSON.parse(oldConfig).AccessClientSecretProtected
+        && !fs.existsSync(path.join(interrupted, 'switch-pending.json')) && !fs.existsSync(path.join(interrupted, 'autostart-enabled'))
+        && !fs.existsSync(path.join(interrupted, 'autostart-initialized')))
     } else {
       await api('POST', '/api/auth/local/login', { usernameOrEmail: 'admin@example.com', password: 'admin123' })
       const paired = path.join(work, 'paired')
@@ -203,7 +287,8 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       check('服务配对后在线，标记是新设备的编号', row.id === id && await until(() => marker(paired) === id, '设备编号'))
       const schema = read(path.join(root, 'web/src/api/schema.d.ts'))
       const contracts = read(path.join(root, 'src/PrivateChat.Contracts/RemoteControl.cs'))
-      if ('agentMode' in row || /\bagentMode\??:/.test(schema) || /\bAgentMode\b/.test(contracts)) check('网页 API 报告系统服务模式', row.agentMode === 'service')
+      const hasMode = 'agentMode' in row || /\bagentMode\??:/.test(schema) || /\bAgentMode\b/.test(contracts)
+      if (hasMode) check('网页 API 报告系统服务模式', row.agentMode === 'service')
       else { console.log('SKIP  此版本的设备 API 没有 agentMode'); results.push({ name: 'agentMode', skipped: true }) }
       await stop(first.proc)
       await until(async () => (await deviceList()).some(d => d.id === id && !d.online), '原来的设备离线')
@@ -227,10 +312,44 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
       check('已有其他设备时返回 8，继续用原来的配置和设备', other.result.code === 8 && !other.result.committed
         && read(configPath) === previous && marker(paired) === id)
       await stop(other.proc)
+      await require('./agent-switch-move.cjs')({ work, base, start, stop, until, check, api, confirm, online, deviceList,
+        read, cliDirs, results, hasMode, signal })
       const installed = await cli(cliDir, '')
       const cliId = await confirm(await until(() => read(path.join(cliDir, 'device-code.txt')), '命令行设备码'))
       await online(cliId)
       check('命令行安装返回 0，开发服务配对上线', installed.code === 0 && await until(() => marker(cliDir) === cliId, '命令行设备编号'))
+
+      const userDir = path.join(work, 'first-run-user')
+      const serviceDir = path.join(work, 'first-run-service')
+      const source = firstRun(userDir, serviceDir)
+      const serviceId = await confirm(await until(() => read(path.join(serviceDir, 'device-code.txt')), '首次运行的服务设备码'))
+      const serviceRow = await online(serviceId)
+      await until(() => source.exitCode !== null, '首次运行的原进程退出')
+      check('首次安装后服务接手，原进程退出且没有配对或自启记录', source.exitCode === 0
+        && await until(() => marker(serviceDir) === serviceId, '首次运行的服务标记')
+        && !read(path.join(userDir, 'device-code.txt')) && !read(path.join(userDir, 'config.json'))
+        && !fs.existsSync(path.join(userDir, 'autostart-initialized')))
+      if ('agentMode' in serviceRow || /\bagentMode\??:/.test(schema) || /\bAgentMode\b/.test(contracts))
+        check('首次安装后网页 API 报告系统服务模式', serviceRow.agentMode === 'service')
+      else { console.log('SKIP  此版本的设备 API 没有 agentMode'); results.push({ name: 'firstRunAgentMode', skipped: true }) }
+
+      const fallbackDir = path.join(work, 'first-run-fallback')
+      const failedServiceDir = path.join(work, 'first-run-failed-service')
+      const fallback = firstRun(fallbackDir, failedServiceDir, 'before-payload')
+      const fallbackId = await confirm(await until(() => read(path.join(fallbackDir, 'device-code.txt')), '退回按用户运行的设备码'))
+      await online(fallbackId)
+      const token = JSON.parse(read(path.join(fallbackDir, 'config.json'))).DeviceTokenProtected
+      check('取配置前安装失败，原进程按用户配对上线', fallback.exitCode === null && !!token && !fs.existsSync(failedServiceDir))
+      await stop(fallback)
+      await until(async () => (await deviceList()).some(d => d.id === fallbackId && !d.online), '按用户运行的设备离线')
+
+      const resetServiceDir = path.join(work, 'reset-service')
+      const reset = firstRun(fallbackDir, resetServiceDir, '', true)
+      await until(() => fs.existsSync(path.join(fallbackDir, 'reset-setup.txt')), '重新设置进入设置流程')
+      await until(() => read(path.join(fallbackDir, 'state.txt')) === 'Online', '重新设置后按用户上线')
+      await online(fallbackId)
+      check('已有令牌时重新设置，原进程继续用同一设备上线', reset.exitCode === null && !fs.existsSync(resetServiceDir)
+        && JSON.parse(read(path.join(fallbackDir, 'config.json'))).DeviceTokenProtected === token)
     }
   } finally {
     const errors = []
@@ -238,7 +357,7 @@ async function run(localOnly = false, base = process.env.E2E_BASE, signal) {
     for (const sock of sockets) await clean(() => sock.destroy())
     for (const server of servers) if (server.listening) await clean(() => server.close())
     await Promise.all([...children].map(proc => clean(() => stop(proc))))
-    // CLI 的开发服务是孙进程，按路径和启动时间核对后等待退出。
+    // CLI 和首次设置的开发服务是孙进程，按路径和启动时间核对后等待退出。
     for (const dir of cliDirs) await clean(() => {
       const installedFile = path.join(state(dir), 'installed')
       const pid = Number(read(installedFile))

@@ -126,8 +126,11 @@ internal static class InstallCarry
     internal static (T? Value, bool Valid) Optional<T>(Func<string?> read, Func<string, T> parse) where T : class
     {
         try { return (read() is { } text ? parse(text) : null, true); }
-        catch (Exception ex) when (ReadError(ex)) { return (null, false); }
+        catch (Exception ex) when (RejectedRecord(ex)) { return (null, false); }
     }
+
+    internal static bool RejectedRecord(Exception ex) => ex is JsonException or InvalidDataException
+        or FileNotFoundException or DirectoryNotFoundException or System.ComponentModel.Win32Exception { NativeErrorCode: 2 or 3 };
 
     internal static bool ReadError(Exception ex) => ex is System.ComponentModel.Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException or JsonException;
 }
@@ -144,8 +147,45 @@ internal static class InstallProcessRules
 
 internal enum RestoreTree { Original, RemovePublished, RewritePublished, BuildFresh, LeaveAlone }
 
+internal enum RestoreImage { VerifyCurrent, RestoreBackup, RemoveNew, Missing, Reject }
+
+internal static class UpdateReadiness
+{
+    internal static T? Open<T>(Func<(T Event, bool Created)> create, Action restart, Action<Exception> report) where T : class, IDisposable
+    {
+        try
+        {
+            var (ready, created) = create();
+            if (created) return ready;
+            ready.Dispose();
+            throw new IOException("更新使用的系统名称已被占用。");
+        }
+        catch (Exception ex)
+        {
+            restart();
+            report(ex);
+            return null;
+        }
+    }
+}
+
 internal static class RecoveryRules
 {
+    internal static bool Pending(string? id, int? outcome) => id is not null && outcome != InstallerExit.Ok;
+
+    internal static RestoreImage Image(string? current, string? original, string? staged, string? copy, bool backup, bool hadExe)
+    {
+        if (current is not null && (current == original || current == copy)) return RestoreImage.VerifyCurrent;
+        if (staged is not null && current is not null && current != staged) return RestoreImage.Reject;
+        if (backup) return RestoreImage.RestoreBackup;
+        if (!hadExe) return current is null ? RestoreImage.Missing : RestoreImage.RemoveNew;
+        return current is not null && staged is null ? RestoreImage.VerifyCurrent : RestoreImage.Reject;
+    }
+
+    internal static string[] Environment(string[]? current, IReadOnlyDictionary<string, string> changes) =>
+        (current ?? []).Where(line => !changes.Keys.Any(k => line.StartsWith(k + "=", StringComparison.OrdinalIgnoreCase)))
+            .Concat(changes.Select(v => $"{v.Key}={v.Value}")).ToArray();
+
     internal static RestoreTree Tree(bool registered, bool parked, string? current, string? original, string? staged, string? recovery)
     {
         if (!parked && current is not null && current == original) return RestoreTree.Original;
@@ -156,7 +196,7 @@ internal static class RecoveryRules
     internal static bool Permit(Guid requested, Guid? active, Guid granted, string pipe, string grantedPipe, int pid, int grantedPid, int? outcome) =>
         requested == active && requested == granted && pipe == grantedPipe && pid == grantedPid && outcome is null;
 
-    internal static bool CanBoot(bool handover, bool restored, int? outcome) => !handover || restored || outcome == 0;
+    internal static bool CanBoot(bool importWindow, bool restored, int? outcome) => !importWindow || restored || outcome == 0;
 }
 
 internal static class InstallerExit
@@ -174,7 +214,7 @@ internal static class InstallerExit
         ServiceStartFailed => "系统服务没能启动",
         NotElevated => "要管理员同意才能继续",
         OtherDevice => "系统服务已经添加为另一台设备",
-        DirectoryUntrusted => "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成",
+        DirectoryUntrusted => "数据文件夹被占用或无法安全打开，请稍后再试",
         RollbackIncomplete => "上次安装还没有恢复完成，请重新运行安装或卸载程序",
         _ => "操作没有完成",
     };

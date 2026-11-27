@@ -28,6 +28,9 @@
     <Compile Include="..\..\src\PrivateChat.Agent\ReleaseSignature.cs" Link="Agent\ReleaseSignature.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Service\InstallRules.cs" Link="Agent\InstallRules.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Service\Handover.cs" Link="Agent\Handover.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\RegistrationPoll.cs" Link="Agent\RegistrationPoll.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Service\SwitchDecision.cs" Link="Agent\SwitchDecision.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Ui\FirstRunRules.cs" Link="Agent\FirstRunRules.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\AgentConfig.cs" Link="Agent\AgentConfig.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\PendingUpdateStatus.cs" Link="Agent\PendingUpdateStatus.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\CommandLines.cs" Link="Agent\CommandLines.cs" />

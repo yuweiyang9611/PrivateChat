@@ -5,7 +5,7 @@ using PrivateChat.Agent.Platform;
 
 namespace PrivateChat.Agent.Service;
 
-/// <summary>安装期间暂时禁止 SCM 启动服务。0.8.13 的升级进程不在服务作业里，所以也单独检查。</summary>
+/// <summary>安装期间停止服务，保留原启动类型。0.8.13 的升级进程不在服务作业里，所以也单独检查。</summary>
 internal sealed class InstalledService
 {
     private const string Name = ServicePaths.ServiceName;
@@ -29,13 +29,12 @@ internal sealed class InstalledService
             EnvironmentValues = key.GetValue("Environment") as string[], Recovery = ServiceControl.ReadRecovery(Name) };
     }
 
-    internal void Stop(Action? beforeDisable = null)
+    internal void Stop(Action? beforeStop = null)
     {
         if (Busy(updaterOnly: true)) throw new IOException("服务正在自动更新，请等更新完成后再试。");
         if (Registered)
         {
-            beforeDisable?.Invoke();
-            ServiceControl.SetStartType(Name, 4); // SERVICE_DISABLED，挡住恢复重启和其他启动请求
+            beforeStop?.Invoke();
             if (!ServiceControl.Stop(Name, TimeSpan.FromSeconds(30))) throw new TimeoutException("服务没有及时停下来，请稍后再试。");
         }
         var timer = Stopwatch.StartNew();

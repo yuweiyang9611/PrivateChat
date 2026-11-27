@@ -45,8 +45,8 @@ async function api(method, url, body) {
 }
 
 /** 转发入口：mode = pass 原样转发；tamper 把清单里的 SHA-256 改掉；bad-exe 发一个"对得上清单、但不是程序"的文件 */
-function startEntry() {
-  const upstream = new URL(BASE)
+function startEntry(base = BASE) {
+  const upstream = new URL(base)
   const garbage = crypto.randomBytes(4096)
   const state = { mode: 'pass', manifestHits: 0, installerHits: 0, nextManifestGate: null }
   const server = http.createServer(async (req, res) => {
@@ -117,7 +117,9 @@ function agentPids(dataDir, { probes = false } = {}) {
 }
 const killAgents = (dataDir) => { for (const pid of agentPids(dataDir, { probes: true })) try { process.kill(pid) } catch { /* 已退出 */ } }
 
-;(async () => {
+module.exports = { startEntry }
+
+if (require.main === module) (async () => {
   const startedAt = new Date().toISOString()
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-agent-update-'))
   const exe = path.join(work, 'app', 'PrivateChat.Agent.exe')

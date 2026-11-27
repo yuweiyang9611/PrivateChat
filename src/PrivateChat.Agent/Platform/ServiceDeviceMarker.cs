@@ -17,6 +17,12 @@ internal static class ServiceDeviceMarker
         return null;
     }
 
+    internal static Guid? ReadChecked()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Key);
+        return key?.GetValue("DeviceId") is { } value ? Guid.Parse((string)value) : null;
+    }
+
     public static Guid? Read(string? developmentDirectory = null)
     {
         try
@@ -25,8 +31,7 @@ internal static class ServiceDeviceMarker
             if (developmentDirectory is { } dir && SessionWorker.TestSeamsAllowed())
                 return Guid.TryParse(File.ReadAllText(Path.Combine(dir, "device-id")), out var testId) ? testId : null;
 #endif
-            using var key = Registry.LocalMachine.OpenSubKey(Key);
-            return Guid.TryParse(key?.GetValue("DeviceId") as string, out var value) ? value : null;
+            return ReadChecked();
         }
         catch (Exception) { return null; }
     }
@@ -54,10 +59,12 @@ internal static class ServiceDeviceMarker
         {
             using var existing = Registry.LocalMachine.OpenSubKey(Key, writable: true);
             existing?.DeleteValue("DeviceId", throwOnMissingValue: false);
+            existing?.Flush();
             return;
         }
         using var key = Registry.LocalMachine.CreateSubKey(Key);
         key.SetValue("DeviceId", id.Value.ToString("D"), RegistryValueKind.String);
+        key.Flush();
     }
 
     internal static void ClearRegistration()

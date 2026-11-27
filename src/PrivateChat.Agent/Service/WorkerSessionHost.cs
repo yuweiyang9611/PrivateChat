@@ -18,7 +18,7 @@ internal sealed class WorkerSessionHost(
     AgentSessionRequest request,
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
-    string logDir) : ISessionHost
+    string logDir, uint? approvedConsole = null) : ISessionHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -45,8 +45,8 @@ internal sealed class WorkerSessionHost(
         var ct = _cts.Token;
         try
         {
-            var session = ConsoleSession.ActiveId();
-            if (session == ConsoleSession.None)
+            var session = approvedConsole ?? ConsoleSession.ActiveId();
+            if (session == ConsoleSession.None || session != ConsoleSession.ActiveId())
             {
                 Finish("这台电脑的屏幕正在切换用户，起不来远程");
                 return;
@@ -55,7 +55,7 @@ internal sealed class WorkerSessionHost(
             var pipe = $"PrivateChat.Agent.W.{Convert.ToHexString(RandomNumberGenerator.GetBytes(16))}";
             var process = _process = SessionLauncher.StartAsSystem(session, Environment.ProcessPath!,
                 ["--session-worker", pipe, Environment.ProcessId.ToString(), logDir, .. SessionLauncher.CurrentUserOnly ? new[] { "--console" } : []],
-                environment: new Dictionary<string, string?> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") });
+                environment: ServicePaths.SystemChildEnvironment());
             AgentLog.Info($"远程 {request.SessionId}：工作进程 {process.Id}（会话 {session}）");
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connect.CancelAfter(ConnectTimeout);

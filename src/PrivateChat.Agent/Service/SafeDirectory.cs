@@ -5,9 +5,9 @@ using Microsoft.Win32.SafeHandles;
 
 namespace PrivateChat.Agent.Service;
 
-internal sealed class DirectoryUntrustedException(Exception? cause = null)
-    : IOException(cause is Win32Exception { NativeErrorCode: 32 or 33 }
-        ? "有程序正开着 ProgramData 里的 PrivateChat 文件夹，请关掉后再试。"
+internal sealed class DirectoryUntrustedException(Exception? cause = null, bool inUse = false)
+    : IOException(inUse || cause is Win32Exception { NativeErrorCode: 32 or 33 }
+        ? "有程序正开着远程协助的数据目录，请关掉后再试。"
         : InstallerExit.Message(InstallerExit.DirectoryUntrusted), cause);
 
 /// <summary>旧树只通过已打开的目录句柄逐层访问。新树由安装程序自己创建，整棵改名就位。</summary>
@@ -61,7 +61,7 @@ internal static class SafeDirectory
     }
 
     // Program Files 的顶层不能由普通用户占名。内核在进程退出时释放锁并删除文件。
-    internal static unsafe SafeFileHandle TransactionLock(Guid id)
+    internal static unsafe SafeFileHandle TransactionLock(Guid id, bool wait = true)
     {
         var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), $"PrivateChat.{id:N}.lock");
         var sd = new RawSecurityDescriptor(LogFileSecurity);
@@ -77,6 +77,7 @@ internal static class SafeDirectory
                 if (!handle.IsInvalid) return handle;
                 var error = Error();
                 handle.Dispose();
+                if (!wait && error.NativeErrorCode is 32 or 303) throw new IOException("另一个安装或卸载程序正在运行，请稍后再试。");
                 if (error.NativeErrorCode is not (32 or 303)) throw error;
                 Thread.Sleep(100);
             }
@@ -91,6 +92,17 @@ internal static class SafeDirectory
     internal static void Publish(string staged, string path)
     {
         if (!MoveFileExW(staged, path, 8)) throw new DirectoryUntrustedException(Error());
+    }
+
+    internal static void PublishOriginal(SafeFileHandle original, string path)
+    {
+        // FILE_RENAME_INFO 的文件名跟在长度后，按原生指针宽度对齐。
+        var name = System.Text.Encoding.Unicode.GetBytes(path);
+        var offset = 2 * IntPtr.Size;
+        var buffer = new byte[offset + sizeof(int) + name.Length + IntPtr.Size];
+        BitConverter.GetBytes(name.Length).CopyTo(buffer, offset);
+        name.CopyTo(buffer, offset + sizeof(int));
+        if (!SetFileInformationByHandle(original, 3, buffer, buffer.Length)) throw new DirectoryUntrustedException(Error());
     }
 
     internal static SafeFileHandle OpenRoot(string path, bool deleting = false)
@@ -193,6 +205,19 @@ internal static class SafeDirectory
         catch (Win32Exception ex) when (ex.NativeErrorCode is FileNotFound or PathNotFound or 5) { return null; }
     }
 
+    internal static void RestoreProgramAccess(string path, string expected)
+    {
+        const uint writeDacl = 0x40000;
+        var descriptor = new RawSecurityDescriptor(ProgramFileSecurity);
+        var bytes = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(bytes, 0);
+        using var handle = CreateFileW(path, ReadAccess | writeDacl, FileShare.Read, 0, FileMode.Open, OpenReparsePoint, 0);
+        if (handle.IsInvalid) throw Error();
+        if (Identity(handle) != expected || File.GetAttributes(handle).HasFlag(FileAttributes.ReparsePoint))
+            throw new DirectoryUntrustedException();
+        if (!SetKernelObjectSecurity(handle, 0x80000004, bytes)) throw Error();
+    }
+
     internal static bool CanRemove(SafeFileHandle handle)
     {
         if (!GetFileInformationByHandle(handle, out var info)) throw Error();
@@ -274,6 +299,9 @@ internal static class SafeDirectory
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfo info);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, [Out] byte[] info, int size);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref byte info, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, byte[] info, int size);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint info, byte[] descriptor);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint info, [Out] byte[]? descriptor, uint size, out uint needed);
 }

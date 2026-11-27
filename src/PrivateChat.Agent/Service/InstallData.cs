@@ -9,12 +9,11 @@ namespace PrivateChat.Agent.Service;
 /// <summary>每次安装都换整棵树。旧内容先在内存里全部核对好，才写进新树。</summary>
 internal sealed class InstallData
 {
-    internal static readonly string Root = Path.GetDirectoryName(ServicePaths.DataDir)!;
     internal sealed record Saved(AgentConfig Config, InstallRecord Installation, FailedUpdate? Failure, PendingUpdateStatus? Pending, bool Complete);
 
-    internal static Saved? ReadPrevious(string path, string? image, string? identity = null)
+    internal static Saved? ReadPrevious(string? path, string? image, string? identity = null)
     {
-        if (!string.Equals(image, InstalledService.Command, StringComparison.OrdinalIgnoreCase)) return null;
+        if (path is null || !string.Equals(image, InstalledService.Command, StringComparison.OrdinalIgnoreCase)) return null;
         try
         {
             using var root = SafeDirectory.OpenRoot(path);
@@ -29,24 +28,56 @@ internal sealed class InstallData
             var pending = InstallCarry.Optional(() => SafeDirectory.ReadRecord(agent, "pending-update-status.json"), PendingUpdateStatus.Parse);
             return new(config, install, failure.Value, pending.Value, failure.Valid && pending.Valid);
         }
-        catch (Exception ex) when (InstallCarry.ReadError(ex)) { return null; }
+        catch (Exception ex) when (InstallCarry.RejectedRecord(ex)) { return null; }
+        catch (Exception ex) when (InstallCarry.ReadError(ex)) { throw new DirectoryUntrustedException(ex, inUse: true); }
     }
 
     internal static AgentConfig? ReadConfig(string? image) => ReadVerified(image, "config.json", AgentConfig.Parse) is { HasServer: true } config ? config : null;
-    internal static InstallRecord? ReadInstallation(string? image) => ReadVerified(image, "install.json", InstallRecord.Read);
+    internal static InstallRecord? ReadInstallation(string? image, string? path = null, string? identity = null) =>
+        ReadVerified(image, "install.json", InstallRecord.Read, path, identity);
 
-    private static T? ReadVerified<T>(string? image, string name, Func<string, T> parse) where T : class
+    private static T? ReadVerified<T>(string? image, string name, Func<string, T> parse, string? path = null, string? identity = null) where T : class
     {
         if (!string.Equals(image, InstalledService.Command, StringComparison.OrdinalIgnoreCase)) return null;
         try
         {
-            using var root = SafeDirectory.OpenRoot(Root);
+            using var root = SafeDirectory.OpenRoot(path ?? ServicePaths.Root);
+            if (identity is not null && SafeDirectory.Identity(root) != identity) return null;
             if (SafeDirectory.Verdict(root) != DirectoryVerdict.Ok) return null;
             using var agent = SafeDirectory.OpenChild(root, "Agent");
             return agent is not null && SafeDirectory.Verdict(agent) == DirectoryVerdict.Ok && SafeDirectory.ReadRecord(agent, name) is { } text
                 ? parse(text) : null;
         }
-        catch (Exception ex) when (InstallCarry.ReadError(ex)) { return null; }
+        catch (Exception ex) when (InstallCarry.RejectedRecord(ex)) { return null; }
+        catch (Exception ex) when (InstallCarry.ReadError(ex)) { throw new DirectoryUntrustedException(ex, inUse: true); }
+    }
+
+    internal static void CheckRollbackRoot(string rootPath, string identity)
+    {
+        try
+        {
+            using var root = SafeDirectory.OpenRoot(rootPath);
+            if (SafeDirectory.Identity(root) != identity || SafeDirectory.Verdict(root) != DirectoryVerdict.Ok)
+                throw new DirectoryUntrustedException();
+            using var agent = SafeDirectory.OpenChild(root, "Agent");
+            if (agent is null || SafeDirectory.Verdict(agent) != DirectoryVerdict.Ok) throw new DirectoryUntrustedException();
+            using var runtime = SafeDirectory.OpenChild(agent, "runtime");
+            if (runtime is not null) CheckRuntime(runtime, 0);
+        }
+        catch (Exception ex) when (ex is not DirectoryUntrustedException && InstallCarry.ReadError(ex))
+        { throw new DirectoryUntrustedException(ex, inUse: true); }
+
+        static void CheckRuntime(SafeFileHandle directory, int depth)
+        {
+            if (depth > 8 || !SafeDirectory.CanRemove(directory) || !File.GetAttributes(directory).HasFlag(FileAttributes.Directory))
+                throw new DirectoryUntrustedException();
+            foreach (var name in SafeDirectory.Names(directory))
+            {
+                using var child = SafeDirectory.OpenChild(directory, name);
+                if (child is null || !SafeDirectory.CanRemove(child)) throw new DirectoryUntrustedException();
+                if (File.GetAttributes(child).HasFlag(FileAttributes.Directory)) CheckRuntime(child, depth + 1);
+            }
+        }
     }
 
     internal static void Prepare(string stage, Action<string> created)
@@ -67,13 +98,13 @@ internal sealed class InstallData
         }
     }
 
-    internal static void WriteRecords(string root, Saved? saved, int? sas, bool known, bool restore)
+    internal static void WriteRecords(string root, Saved? saved, int? sas, bool known, bool restore, InstallRecord? priorInstall = null)
     {
         var dir = Path.Combine(root, "Agent");
         Write("config.json", saved?.Config, (stream, config) => config.Save(stream));
         Write("update-failed.json", saved?.Failure, (stream, record) => JsonSerializer.Serialize(stream, record));
         Write("pending-update-status.json", saved?.Pending, (stream, record) => JsonSerializer.Serialize(stream, record));
-        var install = restore && saved is not null ? saved.Installation :
+        var install = restore && (saved?.Installation ?? priorInstall) is { } previous ? previous :
             new InstallRecord(sas, AgentService.Version, DateTimeOffset.Now, known);
         Write("install.json", install, (stream, record) => JsonSerializer.Serialize(stream, record));
 
@@ -88,19 +119,55 @@ internal sealed class InstallData
         }
     }
 
-    internal static void Publish(string stage, Action<string> progress)
+    internal static string? Swap(string stage, string aside, Action<string> progress)
     {
-        for (var attempt = 0; ; attempt++)
+        var root = ServicePaths.Root;
+        var parked = SafeDirectory.Park(root, destination: aside);
+        try { SafeDirectory.Publish(stage, root); }
+        catch (DirectoryUntrustedException ex) when (ex.InnerException is Win32Exception { NativeErrorCode: 80 or 183 })
         {
-            try { SafeDirectory.Publish(stage, Root); break; }
-            catch (DirectoryUntrustedException ex) when (attempt < 3 && ex.InnerException is Win32Exception { NativeErrorCode: 80 or 183 })
+            Publish(stage, progress);
+        }
+        return parked;
+    }
+
+    internal static void Publish(string stage, Action<string> progress, SafeFileHandle? original = null)
+    {
+        var aside = new List<string>();
+        try
+        {
+            for (var tries = 0; ; tries++)
             {
-                var other = SafeDirectory.Park(Root);
-                if (other is not null) progress($"占用目录的文件已保留在 {other}。");
+                try
+                {
+                    if (original is null) SafeDirectory.Publish(stage, ServicePaths.Root);
+                    else SafeDirectory.PublishOriginal(original, ServicePaths.Root);
+                    return;
+                }
+                catch (DirectoryUntrustedException ex) when (tries < 64 && ex.InnerException is Win32Exception { NativeErrorCode: 80 or 183 })
+                {
+                    try
+                    {
+                        if (SafeDirectory.Park(ServicePaths.Root) is { } occupied) aside.Add(occupied);
+                    }
+                    catch (DirectoryUntrustedException held) when (held.InnerException is Win32Exception { NativeErrorCode: 32 or 33 })
+                    {
+                        Thread.Sleep(25);
+                    }
+                }
             }
         }
-        foreach (var path in new[] { Root, ServicePaths.DataDir, ServicePaths.RuntimeDir, ServicePaths.LogDir, Path.Combine(ServicePaths.DataDir, "update") })
-            SafeDirectory.Verify(path);
+        finally { foreach (var path in aside) progress($"占用目录的文件已保留在 {path}。"); }
+    }
+
+    internal static void Discard(string path, string identity, Action<string> progress)
+    {
+        try { Clear(path, identity); }
+        catch (Exception ex) when (InstallCarry.ReadError(ex))
+        {
+            if (SafeDirectory.Identity(path) != identity) throw;
+            progress($"有些文件无法清理，已保留在 {SafeDirectory.Park(path)}。");
+        }
     }
 
     internal static void Clear(string path, string identity)
@@ -119,12 +186,12 @@ internal sealed class InstallData
         SafeDirectory.Remove(root);
     }
 
-    internal static string? Uninstall(string? identity)
+    internal static string? Uninstall(string rootPath, string? identity)
     {
-        if (identity is null) return SafeDirectory.Park(Root);
+        if (identity is null) return SafeDirectory.Park(rootPath);
         try
         {
-            using var root = SafeDirectory.OpenRoot(Root, deleting: true);
+            using var root = SafeDirectory.OpenRoot(rootPath, deleting: true);
             if (SafeDirectory.Identity(root) != identity || SafeDirectory.Verdict(root) != DirectoryVerdict.Ok) throw new DirectoryUntrustedException();
             using (var agent = SafeDirectory.OpenChild(root, "Agent", deleting: true))
             {
@@ -134,7 +201,7 @@ internal sealed class InstallData
             SafeDirectory.Remove(root);
             return null;
         }
-        catch (Exception ex) when (InstallCarry.ReadError(ex)) { return SafeDirectory.Park(Root); }
+        catch (Exception ex) when (InstallCarry.ReadError(ex)) { return SafeDirectory.Park(rootPath); }
     }
 
     private static void ClearAgent(SafeFileHandle agent)

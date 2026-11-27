@@ -1,0 +1,88 @@
+using PrivateChat.Agent.Service;
+
+namespace PrivateChat.Agent.Ui;
+
+internal enum FirstRunOffer
+{
+    Offer, Disabled, AlreadyConfigured, Reset, NotSingleFile, BadSignature, ServicePresent,
+    NotConsole, NetworkDrive, RemovableDrive, SubstitutedDrive, OtherDrive, Busy, SourceChanged, CheckFailed, NotPaired,
+}
+
+internal enum ElevationKind { Full, Limited, Standard }
+internal enum FirstRunOutcome { Committed, Resume, Stuck }
+
+internal static class FirstRunRules
+{
+    internal const int MaxSetupChars = 32 * 1024;
+
+    internal static FirstRunOffer Availability(bool enabled, bool hasToken, bool isReset, bool singleFile, bool signed,
+        bool servicePresent, bool atConsole, DriveType drive, bool substituted, bool busy) => true switch
+    {
+        _ when !enabled => FirstRunOffer.Disabled,
+        _ when hasToken => FirstRunOffer.AlreadyConfigured,
+        _ when isReset => FirstRunOffer.Reset,
+        _ when busy => FirstRunOffer.Busy,
+        _ when !singleFile => FirstRunOffer.NotSingleFile,
+        _ when !signed => FirstRunOffer.BadSignature,
+        _ when servicePresent => FirstRunOffer.ServicePresent,
+        _ when !atConsole => FirstRunOffer.NotConsole,
+        _ => DriveAvailability(drive, substituted),
+    };
+
+    internal static FirstRunOffer DriveAvailability(DriveType drive, bool substituted) => drive switch
+    {
+        DriveType.Network => FirstRunOffer.NetworkDrive,
+        DriveType.Removable => FirstRunOffer.RemovableDrive,
+        DriveType.Fixed => substituted ? FirstRunOffer.SubstitutedDrive : FirstRunOffer.Offer,
+        _ => FirstRunOffer.OtherDrive,
+    };
+
+    internal const string ServiceButton = "装成系统服务（推荐）";
+    internal const string UserButton = "只在这个账户里运行（不用管理员）";
+    // 这句和 FirstRunInstall.EntryPointsEnabled 一起上线，等远程协助支持管理员确认才显示。
+    internal const string ServiceBenefit = "装好后，弹出「管理员确认」（UAC）的窗口时，家人也能远程帮你点。";
+    internal const string ConfirmInstall = "在安装窗口核对服务器和发起安装的账户，再点「安装」。";
+
+    internal static (string Primary, string Secondary, string Instructions) Choice(ElevationKind elevation) =>
+        (ServiceButton, UserButton, elevation switch
+        {
+            ElevationKind.Full => ConfirmInstall,
+            ElevationKind.Limited => "如果 Windows 弹出确认窗口，请点「是」。" + ConfirmInstall,
+            _ => "需要家里管电脑的人输入管理员密码。" + ConfirmInstall,
+        });
+
+    internal static string SetupAddress(string text)
+    {
+        if (text.Length > MaxSetupChars || !AgentConfig.TryParseSetup(text, out var url, out _, out _)) return "";
+        var path = new Uri(url).AbsolutePath;
+        return AgentConfig.DisplayServer(url) + (path is "" or "/" ? "" : path);
+    }
+
+    internal static FirstRunOutcome Outcome(HandoverResult result, bool noService, bool payloadRequested,
+        int? receipt, int? transactionOutcome, bool noTransaction)
+    {
+        if (result.Committed) return FirstRunOutcome.Committed;
+        if (!noService || result.Code == InstallerExit.RollbackIncomplete) return FirstRunOutcome.Stuck;
+        if (!payloadRequested || receipt == InstallerExit.Cancelled) return FirstRunOutcome.Resume;
+        // 失败记录可能先于恢复写下，安装程序返回结果后才算恢复结束。
+        bool confirmed = receipt is > InstallerExit.Ok and < InstallerExit.RollbackIncomplete
+            && (transactionOutcome is > InstallerExit.Ok and < InstallerExit.RollbackIncomplete
+                || (transactionOutcome is null && noTransaction));
+        return confirmed ? FirstRunOutcome.Resume : FirstRunOutcome.Stuck;
+    }
+
+    internal static string Refusal(FirstRunOffer offer) => offer switch
+    {
+        FirstRunOffer.AlreadyConfigured or FirstRunOffer.Reset => "这台电脑已经设置过了，请按原来的方式继续。",
+        FirstRunOffer.ServicePresent => "这台电脑已经装成系统服务了。",
+        FirstRunOffer.NotPaired => "请先在网页上添加这台电脑。",
+        FirstRunOffer.NotConsole => "装系统服务需要你坐在这台电脑前操作。",
+        FirstRunOffer.NetworkDrive or FirstRunOffer.RemovableDrive or FirstRunOffer.SubstitutedDrive or FirstRunOffer.OtherDrive
+            => "装系统服务要从这台电脑的硬盘打开程序。",
+        FirstRunOffer.NotSingleFile or FirstRunOffer.BadSignature or FirstRunOffer.SourceChanged
+            => "没能核对程序文件，请从家里的网页重新下载。",
+        FirstRunOffer.Busy => "正在安装，请稍等。",
+        FirstRunOffer.Disabled => "现在还不能装成系统服务。",
+        _ => "没能核对安装条件，请稍后再试。",
+    };
+}

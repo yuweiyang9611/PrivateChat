@@ -5,10 +5,6 @@ namespace PrivateChat.Agent.Service;
 
 internal static partial class Installer
 {
-    private sealed class InstallBusyException(bool occupied) : IOException(occupied
-        ? "安装程序使用的系统名称被其他程序占用，请关闭它后重试。"
-        : "另一个安装或卸载程序正在运行，请稍后再试。");
-
     private static InstallTransaction Capture(InstalledService service, Guid id, bool handover, bool uninstall)
     {
         var dir = ServicePaths.ProgramDir;
@@ -16,19 +12,21 @@ internal static partial class Installer
         var unsafeProgram = UnsafeProgramFolder(parent, dir);
         using var apps = Registry.LocalMachine.OpenSubKey(UninstallKey);
         using var policy = Registry.LocalMachine.OpenSubKey(SasPolicy.KeyPath);
+        var root = ServicePaths.Root;
         return new InstallTransaction
         {
-            Id = id, Service = service, Handover = handover, Uninstall = uninstall,
-            Previous = InstallData.ReadPrevious(InstallData.Root, service.Image), Sas = SasPolicy.Read(),
+            Id = id, ImportWindow = false, Service = service, Handover = handover, Uninstall = uninstall,
+            OriginalServiceAccess = !uninstall && service.Registered ? ServiceControl.ReadAccess(Name) : null,
+            Previous = InstallData.ReadPrevious(root, service.Image), Sas = SasPolicy.Read(),
             Apps = apps?.GetValueNames().ToDictionary(n => n, n => InstallTransaction.SavedValue.Read(apps, n)!),
             RawSas = InstallTransaction.SavedValue.Read(policy, SasPolicy.ValueName), Installation = InstallData.ReadInstallation(service.Image),
-            PlannedAside = $"{InstallData.Root}.{Guid.NewGuid():N}.untrusted",
-            Stage = $"{InstallData.Root}.{Guid.NewGuid():N}.new", RecoveryStage = $"{InstallData.Root}.{Guid.NewGuid():N}.restore",
+            PlannedAside = $"{root}.{Guid.NewGuid():N}.untrusted",
+            Stage = $"{root}.{Guid.NewGuid():N}.new", RecoveryStage = $"{root}.{Guid.NewGuid():N}.restore",
             RemovedImage = $"{ServicePaths.ProgramExe}.{Guid.NewGuid():N}.old",
             Backup = $"{ServicePaths.ProgramExe}.{id:N}.old", UnsafeBackup = $"{parent}.{id:N}.bak",
             Marker = ServiceDeviceMarker.Read(), Owner = InstallTransaction.ReadOwner(),
             UnsafeProgram = unsafeProgram, HadParent = Directory.Exists(parent), HadDirectory = Directory.Exists(dir),
-            HadExe = unsafeProgram is null && File.Exists(ServicePaths.ProgramExe), OriginalIdentity = SafeDirectory.Identity(InstallData.Root),
+            HadExe = unsafeProgram is null && File.Exists(ServicePaths.ProgramExe), OriginalIdentity = SafeDirectory.Identity(root),
         };
     }
 
@@ -72,7 +70,7 @@ internal static partial class Installer
 
     private static bool RecoverPrevious(Action<string> progress)
     {
-        if (InstallTransaction.Read() is not { } previous) return false;
+        if (InstallTransaction.Read() is not { } previous) { InstallTransaction.CompleteSetup(); return false; }
         progress("正在处理上次没有结束的操作……");
         if (previous.Uninstall && previous.Deleting)
         {
@@ -83,6 +81,41 @@ internal static partial class Installer
         else if (AbortUnlessCommitted(previous, InstallerExit.HandoverFailed) == InstallerExit.Ok) FinishCommitted(previous, progress);
         else Rollback(previous, progress);
         return false;
+    }
+
+    internal static bool RecoverForBoot()
+    {
+        if (InstallTransaction.Read() is not { } first)
+        {
+            InstallTransaction.CompleteSetup();
+            return true;
+        }
+        Microsoft.Win32.SafeHandles.SafeFileHandle guard;
+        try { guard = SafeDirectory.TransactionLock(Guid.Empty, wait: false); }
+        catch (IOException)
+        {
+            return RecoveryRules.CanBoot(first.Handover && (first.ImportWindow ?? first.ChangingService),
+                first.ReadyToResume, InstallTransaction.Outcome(first.Id));
+        }
+        using (guard)
+        {
+            if (InstallTransaction.Read() is not { } journal) return true;
+            if (InstallTransaction.Outcome(journal.Id) == InstallerExit.Ok)
+            {
+                FinishCommitted(journal, AgentLog.Info);
+                return true;
+            }
+            if (!journal.Handover || journal.ReadyToResume) return true;
+            if (!journal.Service.Registered) return false;
+            // 安装进程已退出。这次不接收配置，只从受保护的记录恢复上一个配对。
+            AbortUnlessCommitted(journal, InstallerExit.HandoverFailed);
+            if (journal.Aside is not null) RestoreData(journal, AgentLog.Info);
+            InstallTransaction.WriteOwner(journal.Owner);
+            ServiceDeviceMarker.Publish(journal.Marker);
+            journal.ReadyToResume = true;
+            journal.Save();
+            return true;
+        }
     }
 
     private static void FinishCommitted(InstallTransaction journal, Action<string> progress)
@@ -124,7 +157,7 @@ internal static partial class Installer
             catch (Exception ex) { ok = false; progress($"恢复时遇到问题：{ex.Message}"); return false; }
         }
         bool quiet = true;
-        if (journal.ChangingService)
+        if (journal.ChangingService || journal.ChangingImage)
         {
             quiet = Try(() => { if (ServiceControl.Registered(Name)) InstalledService.Capture().Stop(); });
             if (!old.Registered) quiet &= Try(() => ServiceControl.Delete(Name));
@@ -158,16 +191,28 @@ internal static partial class Installer
                 imageReady = Try(() =>
                 {
                     if (UnsafeProgramFolder(parent, dir) is not null) throw new DirectoryUntrustedException();
-                    if (File.Exists(journal.Backup))
+                    var exe = ServicePaths.ProgramExe;
+                    var current = SafeDirectory.Identity(exe);
+                    switch (RecoveryRules.Image(current, journal.OriginalImage, journal.NewImage, journal.BackupImage,
+                        File.Exists(journal.Backup), journal.HadExe))
                     {
-                        if (File.Exists(ServicePaths.ProgramExe)) File.Move(ServicePaths.ProgramExe, journal.RemovedImage);
-                        File.Move(journal.Backup, ServicePaths.ProgramExe);
+                        case RestoreImage.VerifyCurrent:
+                            ReleaseSignature.Verify(exe);
+                            if (current == journal.BackupImage && current is not null) SafeDirectory.RestoreProgramAccess(exe, current);
+                            break;
+                        case RestoreImage.RestoreBackup:
+                            if (journal.BackupImage is not null && SafeDirectory.Identity(journal.Backup) != journal.BackupImage)
+                                throw new DirectoryUntrustedException();
+                            ReleaseSignature.Verify(journal.Backup);
+                            SafeDirectory.Replace(journal.Backup, exe);
+                            if (journal.BackupImage is { } restored) SafeDirectory.RestoreProgramAccess(exe, restored);
+                            break;
+                        case RestoreImage.RemoveNew:
+                            File.Move(exe, journal.RemovedImage);
+                            break;
+                        case RestoreImage.Reject:
+                            throw new IOException("无法核对原来的程序副本。");
                     }
-                    else if (!journal.HadExe)
-                    {
-                        if (File.Exists(ServicePaths.ProgramExe)) File.Move(ServicePaths.ProgramExe, journal.RemovedImage);
-                    }
-                    else if (!File.Exists(ServicePaths.ProgramExe)) throw new IOException("找不到原来的程序副本。");
                 });
             if (journal.Aside is not null) dataReady = Try(() => RestoreData(journal, progress));
             if (journal.ChangingService)
@@ -208,10 +253,13 @@ internal static partial class Installer
         if (quiet && !journal.HadParent) Try(() => { if (SafeDirectory.ProgramDirectory(parent) == true) RemoveIfEmpty(parent); });
         Try(() =>
         {
-            if (journal.StageIdentity is { } staged && SafeDirectory.Identity(journal.Stage) == staged) InstallData.Clear(journal.Stage, staged);
+            if (quiet && dataReady && journal.StageIdentity is { } staged && SafeDirectory.Identity(journal.Stage) == staged) InstallData.Discard(journal.Stage, staged, progress);
             else if (Path.Exists(journal.Stage)) progress($"未确认的临时目录保留在 {journal.Stage}。");
         });
+        if (ok && File.Exists(journal.Backup)) Try(() => File.Delete(journal.Backup));
         if (ok && File.Exists(journal.UnsafeBackup)) Try(() => File.Delete(journal.UnsafeBackup));
+        if (ok && journal.OriginalServiceAccess is { } access)
+            Try(() => ServiceControl.SetAccess(Name, access));
         if (!ok)
         {
             InstallTransaction.Finish(journal.Id, InstallerExit.RollbackIncomplete);
@@ -223,19 +271,32 @@ internal static partial class Installer
 
     private static void RestoreData(InstallTransaction j, Action<string> progress)
     {
-        var current = SafeDirectory.Identity(InstallData.Root);
+        var root = ServicePaths.Root;
+        var current = SafeDirectory.Identity(root);
+        if (!j.Parked && (current is null || current != j.StageIdentity))
+        {
+            if (j.OriginalIdentity is not null && current == j.OriginalIdentity) return;
+            if (j.OriginalIdentity is not null && j.Aside is { } original && SafeDirectory.Identity(original) == j.OriginalIdentity)
+            {
+                if (j.Service.WasRunning) InstallData.CheckRollbackRoot(original, j.OriginalIdentity);
+                using var handle = SafeDirectory.OpenRoot(original, deleting: true);
+                if (SafeDirectory.Identity(handle) != j.OriginalIdentity) throw new DirectoryUntrustedException();
+                InstallData.Publish(original, progress, handle);
+                return;
+            }
+        }
         switch (RecoveryRules.Tree(j.Service.Registered, j.Parked || Path.Exists(j.Aside), current, j.OriginalIdentity, j.StageIdentity, j.RecoveryIdentity))
         {
             case RestoreTree.Original:
             case RestoreTree.LeaveAlone:
                 return;
             case RestoreTree.RemovePublished:
-                InstallData.Clear(InstallData.Root, current!);
+                InstallData.Discard(root, current!, progress);
                 return;
             case RestoreTree.RewritePublished:
-                SafeDirectory.Verify(InstallData.Root);
-                SafeDirectory.Verify(ServicePaths.DataDir);
-                InstallData.WriteRecords(InstallData.Root, j.Previous, null, false, true);
+                SafeDirectory.Verify(root);
+                SafeDirectory.Verify(Path.Combine(root, "Agent"));
+                InstallData.WriteRecords(root, j.Previous, null, false, true, j.Installation);
                 return;
         }
         // 正式名字可能已经被抢。只用停止服务时核对过的记录，另外建树，从不从正式名字沿用内容。
@@ -245,7 +306,7 @@ internal static partial class Installer
             InstallData.Prepare(j.RecoveryStage, identity => { j.RecoveryIdentity = identity; j.Save(); });
         }
         InstallData.CompleteStage(j.RecoveryStage);
-        InstallData.WriteRecords(j.RecoveryStage, j.Previous, null, false, true);
+        InstallData.WriteRecords(j.RecoveryStage, j.Previous, null, false, true, j.Installation);
         InstallData.Publish(j.RecoveryStage, progress);
     }
 
@@ -275,7 +336,9 @@ internal static partial class Installer
         Attempt(() =>
         {
             var trusted = j.Installation is not null && string.Equals(j.Service.Image, InstalledService.Command, StringComparison.OrdinalIgnoreCase);
-            var aside = InstallData.Uninstall(trusted ? j.OriginalIdentity : null);
+            var root = ServicePaths.Root;
+            if (!Path.Exists(root)) return;
+            var aside = InstallData.Uninstall(root, trusted ? j.OriginalIdentity : null);
             if (aside is not null) progress($"有些旧文件无法确认来源，已保留在 {aside}。");
         });
         Attempt(ServiceDeviceMarker.ClearRegistration);
@@ -304,7 +367,6 @@ internal static partial class Installer
             }
         });
         if (!complete) throw new HandoverException(InstallerExit.RollbackIncomplete);
-        InstallTransaction.Finish(j.Id, InstallerExit.Ok);
-        InstallTransaction.Clear();
+        InstallTransaction.RemoveState();
     }
 }

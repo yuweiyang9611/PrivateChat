@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
+using System.Text.Json;
 using PrivateChat.Agent.Platform;
 
 namespace PrivateChat.Agent.Service;
@@ -46,6 +47,14 @@ internal sealed class HandoverListener : IAsyncDisposable
 
 internal static class HandoverPipe
 {
+    internal static async Task<HandoverPreview> PreviewAsync(PipeChannel channel, CancellationToken ct)
+    {
+        await channel.SendAsync(new JsonObject { ["cmd"] = "preview" }, ct);
+        var reply = await channel.ReceiveAsync(ct);
+        return reply?["preview"]?.Deserialize<HandoverPreview>(System.Text.Json.JsonSerializerOptions.Web)?.Validate()
+            ?? throw new HandoverException();
+    }
+
     internal static async Task<HandoverPayload> RequestAsync(PipeChannel channel, TimeSpan timeout, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -58,25 +67,33 @@ internal static class HandoverPipe
 
     // 依次处理，先收到 payload 请求才能交设置。即使对方紧接着关管道也能读到最后一条结果。
     internal static async Task<HandoverResult> ServeAsync(PipeChannel channel, Func<Task<HandoverPayload>> provide,
-        IProgress<string>? progress, CancellationToken ct, Func<string, Guid, Task>? identify = null)
+        IProgress<string>? progress, CancellationToken ct, Func<string, Guid, long, Task>? identify = null, Func<HandoverPreview>? preview = null)
     {
-        bool served = false;
+        bool served = false, previewed = false;
         while (await channel.ReceiveAsync(ct) is { } message)
         {
             switch (message["cmd"]?.GetValue<string>())
             {
+                case "account" when identify is not null && !served:
+                    using (var account = WindowsIdentity.GetCurrent())
+                        await channel.SendAsync(new JsonObject { ["sid"] = account.User!.Value }, ct);
+                    break;
                 case "identify" when identify is not null && !served:
-                    await identify(message["pipe"]!.GetValue<string>(), message["transaction"]!.GetValue<Guid>());
+                    await identify(message["pipe"]!.GetValue<string>(), message["transaction"]!.GetValue<Guid>(), message["created"]!.GetValue<long>());
                     identify = null;
                     break;
-                case "payload" when message["id"]?.GetValue<int>() is { } id:
+                case "preview" when identify is null && !served && !previewed && preview is not null:
+                    previewed = true;
+                    await channel.SendAsync(new JsonObject { ["preview"] = PipePeer.With(preview().Validate()) }, ct);
+                    break;
+                case "payload" when (preview is null || previewed) && message["id"]?.GetValue<int>() is { } id:
                     JsonObject reply = new() { ["re"] = id };
                     if (served) reply["error"] = "设置已经取过了";
                     else
                     {
                         served = true;
-                        var payload = await provide().WaitAsync(ct);
-                        reply["payload"] = PipePeer.With(payload.Validate());
+                        try { reply["payload"] = PipePeer.With((await provide().WaitAsync(ct)).Validate()); }
+                        catch (Exception) { reply["error"] = "未交出设置"; }
                     }
                     await channel.SendAsync(reply, ct);
                     break;

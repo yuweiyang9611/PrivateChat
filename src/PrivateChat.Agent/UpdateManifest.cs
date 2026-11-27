@@ -58,18 +58,25 @@ public sealed record UpdateManifest(string Version, string Sha256, long Size)
     /// 升级后重新启动自己用的参数：原来怎么启动的就怎么启动（数据目录、无界面等都带上），
     /// 去掉上一次升级留下的标记和只给测试用的"假装是旧版本"，加上"从哪个版本升上来的"。
     /// </summary>
-    public static List<string> RelaunchArguments(IReadOnlyList<string> original, string fromVersion)
+    public static IEnumerable<string> PerUserArguments(IReadOnlyList<string> original)
     {
-        var args = new List<string>();
         for (var i = 0; i < original.Count; i++)
         {
-            if (original[i] is "--updated-from" or "--pretend-version")
+            var option = original[i];
+            if (option is "--headless" or "--autostart") yield return option;
+            else if (option is "--data-dir" or "--name" or "--source" or "--dry-input" or "--consent" or "--server" or "--switch-dev")
             {
-                i++; // 连同它的值一起去掉
-                continue;
+                if (++i >= original.Count || original[i].StartsWith("--", StringComparison.Ordinal)) continue;
+                yield return option;
+                yield return original[i];
             }
-            args.Add(original[i]);
+            else if (option is "--updated-from" or "--pretend-version" or "--after-switch") i++;
         }
+    }
+
+    public static List<string> RelaunchArguments(IReadOnlyList<string> original, string fromVersion)
+    {
+        var args = PerUserArguments(original).ToList();
         args.Add("--updated-from");
         args.Add(fromVersion);
         return args;

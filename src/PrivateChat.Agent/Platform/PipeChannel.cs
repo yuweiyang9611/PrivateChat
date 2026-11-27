@@ -52,9 +52,11 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
     /// 客户端：连 name（最多等 timeoutMs）；expectedServerPid 不为 null 时服务端必须是这个进程。
     /// level：服务端能拿我们的身份做什么（Identification 只能看；Impersonation 能以我们的身份调系统函数，比如 SendSAS 要的）。
     /// </summary>
-    public static async Task<PipeChannel> ConnectAsync(string name, int? expectedServerPid, TokenImpersonationLevel level, int timeoutMs, CancellationToken ct)
+    public static async Task<PipeChannel> ConnectAsync(string name, int? expectedServerPid, TokenImpersonationLevel level, int timeoutMs, CancellationToken ct, bool exactRights = false)
     {
-        var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous, level);
+        var client = exactRights
+            ? new NamedPipeClientStream(".", name, PipeAccessRights.ReadWrite, PipeOptions.Asynchronous, level, HandleInheritability.None)
+            : new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous, level);
         try
         {
             await client.ConnectAsync(timeoutMs, ct);
@@ -79,7 +81,7 @@ internal sealed class PipeChannel : IAsyncDisposable, IDisposable
         return security;
     }
 
-    public static SecurityIdentifier LocalSystem => new(WellKnownSidType.LocalSystemSid, null);
+    public static SecurityIdentifier LocalSystem { get; } = new(WellKnownSidType.LocalSystemSid, null);
 
     public PipeStream Stream => _stream;
 
@@ -199,7 +201,7 @@ internal sealed class PipeRpc(PipeChannel channel)
         }
     }
 
-    public async Task<JsonObject> CallAsync(JsonObject request, int timeoutMs, CancellationToken ct)
+    public async Task<JsonObject> CallAsync(JsonObject request, int timeoutMs, CancellationToken ct, bool exactRights = false)
     {
         var waiter = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         int id;

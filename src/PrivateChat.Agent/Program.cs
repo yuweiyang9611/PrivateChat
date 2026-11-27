@@ -70,25 +70,23 @@ internal static class Program
             case ["--helper", var helperPipe, var helperService, ..]:
             {
                 SetProcessDpiAwarenessContext(-4);
-                var headlessUi = Option("--headless-ui");
-                return Service.HelperProcess.Run(helperPipe, int.Parse(helperService),
-                    headlessUi is not null && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1" ? headlessUi : null, Option("--consent") ?? "ignore");
-            }
-            case ["--service-dev", ..] when Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST") == "1":
-                SetProcessDpiAwarenessContext(-4);
-                Service.HandoverEndpoint? handover = null;
+                string? headlessUi = null;
 #if DEBUG
-                if (Service.SessionWorker.TestSeamsAllowed())
-                    handover = Service.HandoverEndpoint.Parse(Option("--handover-pipe"), Option("--handover-pid"));
+                if (Service.SessionWorker.TestSeamsAllowed()) headlessUi = Option("--headless-ui");
 #endif
+                return Service.HelperProcess.Run(helperPipe, int.Parse(helperService), headlessUi, Option("--consent") ?? "ignore");
+            }
+#if DEBUG
+            case ["--service-dev", ..] when Service.SessionWorker.TestSeamsAllowed():
+                SetProcessDpiAwarenessContext(-4);
+                var handover = Service.HandoverEndpoint.Parse(Option("--handover-pipe"), Option("--handover-pid"));
                 return Service.AgentServiceHost.RunDev(new Service.AgentServiceHost.DevOptions(
                     Path.GetFullPath(Option("--data-dir") ?? "service-dev"), Option("--server") ?? "", Option("--name") ?? Environment.MachineName,
                     Option("--consent") ?? "ignore", Option("--source") is "pattern" or "busy", Option("--dry-input"), Option("--test-elevated"),
-                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null, handover
-#if DEBUG
-                    , handover is not null && args.Contains("--fixture-auth")
+                    Option("--test-desktop") is { } testDesktop ? Path.GetFullPath(testDesktop) : null, handover,
+                    handover is not null && args.Contains("--fixture-auth")));
 #endif
-                    ));
+            case ["--service-dev", ..]: return Service.InstallerExit.Usage;
             case ["--install" or "--uninstall" or "--configure", ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Service.Installer.Run(args);
@@ -141,24 +139,21 @@ internal static class Program
 
         var headless = args.Contains("--headless");
         if (headless) Console.OutputEncoding = Encoding.UTF8;
-        // 这台电脑装了系统服务（管理员装的）：托盘由服务起，自己这个按用户装的老方式不再跑，开机自启也去掉
-        if (!headless && Service.ServiceSwitch.ServiceInstalled())
-        {
-            try { Autostart.Enabled = false; }
-            catch (Exception) { }
-            return 0;
-        }
         var dataDir = Path.GetFullPath(Value("--data-dir") ?? AgentConfig.DefaultDirectory);
-        AgentLog.Init(dataDir, console: headless);
 
         // 每个数据目录只跑一个实例（正常使用就是每个 Windows 用户一个）
         var mutexName = @"Local\PrivateChat.Agent." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(dataDir.ToLowerInvariant())))[..16];
         using var mutex = new Mutex(true, mutexName, out var first);
         var updatedFrom = Value("--updated-from");
-        if (updatedFrom is not null)
+        var afterSwitch = Value("--after-switch");
+        if (updatedFrom is not null || afterSwitch is not null)
         {
             // 自动升级后由旧版本启动的：先告诉它"我起来了"（它等到了才退出），再等它退出、把单实例的位置让出来
-            Updater.SignalReady(dataDir);
+            if (updatedFrom is not null)
+            {
+                AgentLog.Init(dataDir, console: headless);
+                Updater.SignalReady(dataDir);
+            }
             if (!first)
                 try
                 {
@@ -172,8 +167,26 @@ internal static class Program
         if (!first)
         {
             if (!headless && !args.Contains("--autostart"))
-                MessageBox.Show("远程协助程序已经在运行了，看看屏幕右下角的托盘图标。", "PrivateChat 远程协助");
+                MessageBox.Show("远程协助程序已经在运行了。如果安装窗口开着，请回到那个窗口。也可以看看屏幕右下角的托盘图标。", "PrivateChat 远程协助");
+            if (headless) Console.WriteLine("远程协助程序已经在运行了");
             return 1;
+        }
+        if (updatedFrom is null) AgentLog.Init(dataDir, console: headless);
+        var checkService = !headless || File.Exists(Path.Combine(dataDir, "switch-pending.json"));
+#if DEBUG
+        if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is { } devPath)
+        {
+            checkService = true;
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE"))) Environment.SetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SERVICE_STATE", Path.Combine(Path.GetFullPath(devPath), "service-state"));
+        }
+#endif
+        if (checkService && Task.Run(() => new Service.SwitchCoordinator(dataDir, args).RecoverAsync(args.Contains("--autostart"))).GetAwaiter().GetResult()) return 0;
+        string? switchMessage = null;
+        if (afterSwitch is not null && int.TryParse(afterSwitch, out var failure))
+        {
+            var message = $"没装成系统服务：{Service.InstallerExit.Message(failure)}。先照旧只在这个账户里运行。";
+            AgentLog.Info(message);
+            switchMessage = message;
         }
 
         var consent = Value("--consent") ?? "ignore";
@@ -196,42 +209,85 @@ internal static class Program
                 e.Cancel = true;
                 cts.Cancel();
             };
-            var service = new AgentService(options, new HeadlessUi(dataDir, Value("--server"), consent));
+#if DEBUG
+            if (checkService && afterSwitch is not null) _ = Service.SwitchTest.StopRelaunchedAsync(dataDir, cts);
+#endif
+            var ui = new HeadlessUi(dataDir, Value("--server"), consent);
+#if DEBUG
+            if (Value("--setup-choice") == "service" && Value("--switch-dev") is { } devDir && Service.SessionWorker.TestSeamsAllowed())
+                ui.BindFirstRun(new FirstRunInstall(dataDir, Path.GetFullPath(devDir)), cts.Cancel, args.Contains("--reset-setup"));
+#endif
+            var headlessHooks = new AgentHooks();
+#if DEBUG
+            if (Service.SessionWorker.TestSeamsAllowed() && Value("--switch-dev") is { } reportDir)
+                headlessHooks = headlessHooks with { Features = () => TrayUi.Features(dataDir, Path.GetFullPath(reportDir)) };
+#endif
+            var service = new AgentService(options, ui, headlessHooks);
             service.RestartRequested += cts.Cancel; // 自动升级：新版本已经起来了，这个进程结束
             try
             {
-                service.RunAsync(cts.Token).GetAwaiter().GetResult();
+                using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+#if DEBUG
+                if (checkService && afterSwitch is null && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_TEST_SWITCH") == "setup")
+                {
+                    var setup = Value("--server") ?? "";
+                    var setupSwitch = new Service.SwitchCoordinator(dataDir, args);
+                    var outcome = Task.Run(() => setupSwitch.SwitchAsync(setup)).GetAwaiter().GetResult();
+                    AgentLog.Info($"测试交接结果 {outcome.Code}：{outcome.Message}");
+                    if (outcome.Committed) return 0;
+                }
+#endif
+                var headlessRun = Task.Run(() => service.RunAsync(runCts.Token));
+                var coordinator = new Service.SwitchCoordinator(dataDir, args, service, runCts: runCts, run: headlessRun, exit: cts.Cancel);
+#if DEBUG
+                if (checkService && afterSwitch is null)
+                    Service.SwitchTest.RunAsync(coordinator, service, headlessRun, cts.Token).GetAwaiter().GetResult();
+#endif
+                if (!service.RetiredForHandover) headlessRun.GetAwaiter().GetResult();
             }
             catch (OperationCanceledException) { }
             return 0;
         }
 
         ApplicationConfiguration.Initialize();
+        using var firstRun = new FirstRunInstall(dataDir);
         using var tray = new TrayUi(dataDir);
-        var agent = new AgentService(options, tray);
+        if (switchMessage is not null) tray.SwitchNotice(switchMessage);
+        tray.BindFirstRun(firstRun);
+        tray.ServiceTookOver += () => { cts.Cancel(); tray.Exit(); };
+        var agent = new AgentService(options, tray, new AgentHooks(Features: () => TrayUi.Features(dataDir)));
         tray.BindUpdateCheckWithProgress(agent.CheckForUpdateAsync, cts.Token);
         agent.RestartRequested += cts.Cancel; // 自动升级：新版本已经起来了，下面的 run 结束后托盘跟着退出
         tray.ExitRequested += async () =>
         {
+            if (firstRun.Switching || Service.SwitchCoordinator.InProgress) return;
             await agent.DisconnectLocallyAsync();
             await cts.CancelAsync();
             tray.Exit();
         };
-        var run = Task.Run(() => agent.RunAsync(cts.Token));
+        using var agentCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        var run = Task.Run(() => agent.RunAsync(agentCts.Token));
+        Service.SwitchCoordinator.Active = new(dataDir, args, agent, tray, agentCts, run, tray.Exit);
+        tray.InstallServiceRequested += () => tray.InstallFromTrayAsync(Service.SwitchCoordinator.Active, cts.Token);
         _ = run.ContinueWith(t =>
         {
             if (t.IsFaulted) AgentLog.Error("Agent 异常退出", t.Exception);
-            tray.Exit();
+            if (!agent.RetiredForHandover) tray.Exit();
         }, TaskScheduler.Default);
         // 跑着的时候管理员装上了系统服务：这个按用户运行的退出、去掉开机自启（不然两个同时在线，托盘也有两个）
         using var serviceWatch = new System.Threading.Timer(_ =>
         {
-            if (!Service.ServiceSwitch.ServiceInstalled() || cts.IsCancellationRequested) return;
-            AgentLog.Info("这台电脑装了远程协助的系统服务，按用户运行的这个退出");
-            try { Autostart.Enabled = false; }
-            catch (Exception) { }
-            cts.Cancel();
-        }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            if (cts.IsCancellationRequested || !Service.SwitchCoordinator.TryTakeServiceWatch()) return;
+            try
+            {
+                if (!Service.ServiceSwitch.ServiceInstalled() || Service.SwitchCoordinator.Active.KeepRunning()) return;
+                AgentLog.Info("这台电脑装了远程协助的系统服务，按用户运行的这个退出");
+                try { Autostart.Enabled = false; }
+                catch (Exception) { }
+                cts.Cancel();
+            }
+            finally { Service.SwitchCoordinator.ReleaseServiceWatch(); }
+        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
         Application.Run(tray.Context);
         cts.Cancel();
         try { run.Wait(TimeSpan.FromSeconds(5)); }

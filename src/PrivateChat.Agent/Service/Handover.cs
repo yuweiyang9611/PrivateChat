@@ -12,7 +12,7 @@ internal sealed class HandoverException(int code = InstallerExit.HandoverFailed,
 }
 
 internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, string AccessClientId, string AccessClientSecret,
-    Guid? DeviceId, string? DeviceToken, string? OwnerSid)
+    Guid? DeviceId, string? DeviceToken, string? OwnerSid, string? DeviceName = null, Guid? RetiringSession = null)
 {
     internal static HandoverPayload Parse(JsonNode? node)
     {
@@ -25,7 +25,7 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
 
     internal HandoverPayload Validate()
     {
-        if (V != 1 || !Field(ServerUrl, 2048) || !Uri.TryCreate(ServerUrl, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")
+        if (!Field(DeviceName ?? "", 256) || V != 1 || !Field(ServerUrl, 2048) || !Uri.TryCreate(ServerUrl, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https")
             || string.IsNullOrEmpty(url.Host) || url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0
             || !Field(AccessClientId, 512) || !Field(AccessClientSecret, 1024) || !ValidOwner(OwnerSid))
             throw new HandoverException();
@@ -50,7 +50,7 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
         return parts.Length == 4 && parts.All(p => uint.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out _));
     }
 
-    private static bool MatchesDevice(string? token, Guid device)
+    internal static bool MatchesDevice(string? token, Guid device)
     {
         if (string.IsNullOrEmpty(token) || token.Length > 4096) return false;
         var parts = token.Split('.');
@@ -71,6 +71,9 @@ internal sealed record HandoverPayload(int V, string Kind, string ServerUrl, str
 
 internal sealed record HandoverResult(int Code, bool Committed, bool ServiceRemoved, Guid? DeviceId, string Message)
 {
+    internal int? ReceiptCode { get; init; }
+    internal int? TransactionOutcome { get; init; }
+    internal bool PayloadRequested { get; init; }
     internal static HandoverResult FromCode(int code, Guid? id = null, bool removed = false) =>
         new(code, code == InstallerExit.Ok, removed, id, code == 0 ? "设置已保存" : InstallerExit.Message(code));
 }
@@ -83,20 +86,47 @@ internal static class SwitchRules
         if (receipt == InstallerExit.RollbackIncomplete || exit == InstallerExit.RollbackIncomplete) return InstallerExit.RollbackIncomplete;
         if (receipt is > 0) return receipt.Value;
         if (outcome is > 0) return outcome.Value;
+        if (exit is > 0 and <= InstallerExit.RollbackIncomplete) return exit.Value;
         if (receipt == 0 || outcome == 0) return 0;
         return exit is >= 0 and <= InstallerExit.RollbackIncomplete ? exit.Value : InstallerExit.HandoverFailed;
     }
 
-    internal static bool Retire(bool registered, bool hasTransaction, int? outcome) =>
-        registered && (!hasTransaction || outcome == InstallerExit.Ok);
+    internal static bool Retire(bool registered, bool pending) =>
+        registered && !pending;
+}
+
+internal sealed record HandoverPreview(string Kind, string ServerUrl, Guid? DeviceId, string DeviceName)
+{
+    internal static HandoverPreview From(HandoverPayload p) => new(p.Kind, p.ServerUrl.TrimEnd('/'), p.DeviceId, p.DeviceName ?? "");
+
+    internal HandoverPreview Validate()
+    {
+        if (DeviceName is null || DeviceName.Length > 256 || DeviceName.Any(char.IsControl)
+            || Kind is not ("setup" or "adopt") || (Kind == "adopt") != DeviceId.HasValue || DeviceId == Guid.Empty)
+            throw new HandoverException();
+        var valid = new HandoverPayload(1, "setup", ServerUrl, "", "", null, null, null, DeviceName).Validate();
+        return this with { ServerUrl = valid.ServerUrl };
+    }
+}
+
+internal sealed record TransferProof(Guid Transaction, Guid? DeviceId, string Kind, string ServerUrl, string Requester, bool AlreadyPresent = false)
+{
+    internal bool Covers(Guid id, Guid? device, string kind, string? server, string sid) =>
+        Transaction == id && DeviceId == device && Kind == kind && Requester == sid
+        && server is not null && ImportRules.SameServer(ServerUrl, server);
 }
 
 internal sealed record HandoverApproval(string Address, bool Replace)
 {
-    internal static HandoverApproval Describe(AgentConfig? previous, HandoverPayload request, bool registered)
+    internal static HandoverApproval Describe(AgentConfig? previous, HandoverPayload request, bool registered) =>
+        Describe(previous, HandoverPreview.From(request), registered);
+
+    internal static HandoverApproval Describe(AgentConfig? previous, HandoverPreview preview, bool registered)
     {
+        var request = new HandoverPayload(1, preview.Kind, preview.ServerUrl, "", "", preview.DeviceId, null, null);
         var address = ImportRules.AlreadySaved(previous, request) ? previous!.ServerUrl : request.ServerUrl;
-        return new(AgentConfig.DisplayServer(address), ImportRules.Replaces(previous, request) || (registered && previous is null));
+        var path = Uri.TryCreate(address, UriKind.Absolute, out var uri) ? uri.AbsolutePath.TrimEnd('/') : "";
+        return new(AgentConfig.DisplayServer(address) + path, ImportRules.Replaces(previous, request) || (registered && previous is null));
     }
 
     internal bool Covers(HandoverApproval current) => Address == current.Address && (Replace || !current.Replace);
@@ -108,10 +138,9 @@ internal static class ImportRules
         config is { DeviceTokenProtected.Length: > 0 } && payload.Kind == "adopt" && config.DeviceId == payload.DeviceId;
 
     internal static bool Replaces(AgentConfig? config, HandoverPayload payload) =>
-        config is { DeviceTokenProtected.Length: > 0 } && !AlreadySaved(config, payload)
-        && (payload.Kind == "adopt" || !SameServer(config.ServerUrl, payload.ServerUrl));
+        config is { DeviceTokenProtected.Length: > 0 } && !AlreadySaved(config, payload);
 
-    private static bool SameServer(string first, string second) =>
+    internal static bool SameServer(string first, string second) =>
         Uri.TryCreate(first, UriKind.Absolute, out var a) && Uri.TryCreate(second, UriKind.Absolute, out var b)
         && a.AbsoluteUri.TrimEnd('/') == b.AbsoluteUri.TrimEnd('/');
 
@@ -128,7 +157,8 @@ internal static class ImportRules
             AccessClientSecretProtected = protect(payload.AccessClientSecret),
             DeviceId = keep ? existing.DeviceId : payload.DeviceId,
             DeviceTokenProtected = keep ? existing.DeviceTokenProtected : protect(payload.DeviceToken ?? ""),
-            OwnerSid = payload.Kind == "setup" ? existing.OwnerSid ?? payload.OwnerSid : payload.OwnerSid,
+            RetiredSession = keep ? existing.RetiredSession : null,
+            OwnerSid = keep ? existing.OwnerSid ?? payload.OwnerSid : payload.OwnerSid,
         };
         using var serialized = new MemoryStream();
         merged.Save(serialized);

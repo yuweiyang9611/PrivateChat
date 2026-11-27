@@ -11,6 +11,7 @@ public interface IAgentUi
 {
     /// <summary>首次运行（或用户点"重新设置"）：要配置串 / 服务器地址。null = 用户关掉了窗口。</summary>
     Task<string?> AskSetupAsync(string? error, CancellationToken ct);
+    Task<string?> AskSetupAsync(string? error, bool isReset, CancellationToken ct) => AskSetupAsync(error, ct);
 
     /// <summary>显示设备码（null 收起）。</summary>
     void ShowDeviceCode(string? code, string? serverUrl);
@@ -55,12 +56,35 @@ public sealed class HeadlessUi(string dataDir, string? serverUrl, string consent
     private string _clipboard = "";
 
     public event Action? DisconnectRequested { add { } remove { } }
-    public event Action? SetupRequested { add { } remove { } }
+    public event Action? SetupRequested;
+
+    private FirstRunInstall? _firstRun;
+    private Action? _serviceTookOver;
+    private bool _resetOnOnline;
+
+    internal void BindFirstRun(FirstRunInstall firstRun, Action serviceTookOver, bool resetOnOnline)
+    {
+        _firstRun = firstRun;
+        _serviceTookOver = serviceTookOver;
+        _resetOnOnline = resetOnOnline;
+    }
 
     public Task<string?> AskSetupAsync(string? error, CancellationToken ct)
     {
         if (error is not null) AgentLog.Warn($"配置无效：{error}");
         return Task.FromResult(error is null ? serverUrl : null);
+    }
+
+    public async Task<string?> AskSetupAsync(string? error, bool isReset, CancellationToken ct)
+    {
+        if (_firstRun is not { } firstRun || serverUrl is null || (error is not null && !(isReset && error.Length == 0)))
+            return await AskSetupAsync(error, ct);
+        if (isReset) File.WriteAllText(Path.Combine(dataDir, "reset-setup.txt"), "");
+        if (await firstRun.CheckAsync(isReset, ct) != FirstRunOffer.Offer) return serverUrl;
+        var (outcome, refusal) = await firstRun.RunAsync(serverUrl, 0, ct);
+        if (outcome == FirstRunOutcome.Resume || refusal is not null) return serverUrl;
+        _serviceTookOver?.Invoke();
+        return null;
     }
 
     public void ShowDeviceCode(string? code, string? server)
@@ -74,6 +98,11 @@ public sealed class HeadlessUi(string dataDir, string? serverUrl, string consent
     {
         AgentLog.Info($"状态：{state} {detail}");
         File.WriteAllText(Path.Combine(dataDir, "state.txt"), state.ToString());
+        if (state == AgentState.Online && _resetOnOnline)
+        {
+            _resetOnOnline = false;
+            SetupRequested?.Invoke();
+        }
     }
 
     public void ShowConnectionProblem(ConnectionProblem? problem, string? server)

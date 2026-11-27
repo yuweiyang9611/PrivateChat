@@ -8,6 +8,51 @@ namespace PrivateChat.Api.Tests;
 
 public sealed class InstallRulesTests
 {
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData("active", null, true)]
+    [InlineData("active", 0, false)]
+    [InlineData("active", 5, true)]
+    public void Pending_waits_for_rollback_but_yields_to_durable_commit(string? id, int? result, bool pending) =>
+        Assert.Equal(pending, RecoveryRules.Pending(id, result));
+
+    [Theory]
+    [InlineData("old", "old", "new", "backup", true, true, "VerifyCurrent")]
+    [InlineData("backup", "old", "new", "backup", false, true, "VerifyCurrent")]
+    [InlineData("new", "old", "new", "backup", true, true, "RestoreBackup")]
+    [InlineData(null, "old", "new", "backup", true, true, "RestoreBackup")]
+    [InlineData("foreign", "old", "new", "backup", true, true, "Reject")]
+    [InlineData("new", null, "new", null, false, false, "RemoveNew")]
+    [InlineData(null, null, "new", null, false, false, "Missing")]
+    [InlineData("new", "old", "new", "backup", false, true, "Reject")]
+    public void Rollback_identifies_the_installed_image(string? current, string? original, string? staged, string? copy,
+        bool backup, bool hadExe, string action) =>
+        Assert.Equal(action, RecoveryRules.Image(current, original, staged, copy, backup, hadExe).ToString());
+
+    [Fact]
+    public void Runtime_environment_replaces_only_the_target_variable()
+    {
+        var merged = RecoveryRules.Environment(["PRIVATECHAT_AGENT_AUTOUPDATE=off", "dotnet_bundle_extract_base_dir=old", "OTHER=a=b"],
+            new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = "new" });
+        Assert.Equal(["PRIVATECHAT_AGENT_AUTOUPDATE=off", "OTHER=a=b", "DOTNET_BUNDLE_EXTRACT_BASE_DIR=new"], merged);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void Updater_can_swap_only_with_its_own_readiness_handle(bool created, bool denied)
+    {
+        using var handle = new MemoryStream();
+        int restarts = 0, errors = 0;
+        var ready = UpdateReadiness.Open(() => denied ? throw new UnauthorizedAccessException() : (handle, created),
+            () => restarts++, _ => errors++);
+        Assert.Equal(created, ready == handle);
+        Assert.Equal(created ? 0 : 1, restarts);
+        Assert.Equal(restarts, errors);
+        Assert.Equal(created || denied, handle.CanRead);
+    }
+
     private const string User = "S-1-5-21-1-2-3-1001";
     private const string CreatorOwner = "S-1-3-0";
     private static readonly DirectoryAce Admin = Allow(Admins);
@@ -185,6 +230,9 @@ public sealed class InstallRulesTests
     [Fact]
     public void Missing_or_damaged_optional_record_does_not_refuse_other_records()
     {
+        Assert.Throws<IOException>(() => InstallCarry.Optional(() => throw new IOException(), FailedUpdate.Parse));
+        Assert.False(InstallCarry.RejectedRecord(new System.ComponentModel.Win32Exception(32)));
+        Assert.True(InstallCarry.RejectedRecord(new System.ComponentModel.Win32Exception(2)));
         Assert.Equal((null, true), InstallCarry.Optional(() => null, FailedUpdate.Parse));
         Assert.Equal((null, false), InstallCarry.Optional(() => "{}", FailedUpdate.Parse));
         Assert.Equal((null, false), InstallCarry.Optional(() => throw new InvalidDataException(), PendingUpdateStatus.Parse));
@@ -255,7 +303,7 @@ public sealed class InstallRulesTests
     [InlineData(InstallerExit.ServiceStartFailed, 6, "系统服务没能启动")]
     [InlineData(InstallerExit.NotElevated, 7, "要管理员同意才能继续")]
     [InlineData(InstallerExit.OtherDevice, 8, "系统服务已经添加为另一台设备")]
-    [InlineData(InstallerExit.DirectoryUntrusted, 9, "ProgramData 里的 PrivateChat 文件夹被别的程序占着，没装成")]
+    [InlineData(InstallerExit.DirectoryUntrusted, 9, "数据文件夹被占用或无法安全打开，请稍后再试")]
     public void Exit_codes_and_messages_are_stable(int code, int expected, string message)
     {
         Assert.Equal(expected, code);
