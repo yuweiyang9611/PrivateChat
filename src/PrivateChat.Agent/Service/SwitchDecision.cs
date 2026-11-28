@@ -2,8 +2,37 @@ namespace PrivateChat.Agent.Service;
 
 internal enum SwitchAction { Retry, Clean, Resume, Stuck }
 
+/// <summary>双击程序时，这个账户认领不了记录里那笔安装（见 <see cref="SwitchDecision.Unclaimed"/>）以后做哪件事。</summary>
+internal enum UnclaimedStart { PerUser, Recover, InProgress, Installed, InstalledStopped }
+
 internal static class SwitchDecision
 {
+    /// <summary>
+    /// 双击程序（不是开机自启）、这个账户认领不了记录里那笔安装的时候：不是这个账户发起的，或者这个账户里已经设置过服务器
+    /// （托盘「装成系统服务…」交出去以后留下的那一份只剩服务器地址；首次运行的那笔只认还没设置过的账户）。
+    /// 以前这种一律说"已经装成系统服务了"：2026-11-28 虚拟机第八轮，先在托盘里换成系统服务、再把安装程序结束在停服务以后，
+    /// 服务停着、记录还在，双击三次都这么说，不问恢复（第七轮这个账户里没有 config.json，认领得了，问了）。
+    /// 没有服务：照旧按用户运行。还有没做完的那笔：安装程序（或者接手它的服务）还在，说正在安装；都不在了，问要不要恢复
+    /// （提权的 --recover-install 自己按记录核对退不退，<see cref="RecoveryRules.RecoverOnRequest"/>）。
+    /// 没有没做完的：服务停着就照实说停着，在跑才叫人看托盘图标。查不到有没有登记服务（null）的，和以前一样说装成了系统服务。
+    /// </summary>
+    internal static UnclaimedStart Unclaimed(bool? registered, bool pending, bool installerActive, bool stopped) =>
+        registered == false ? UnclaimedStart.PerUser
+        : pending && installerActive ? UnclaimedStart.InProgress
+        : pending && registered == true ? UnclaimedStart.Recover
+        : registered == true && stopped ? UnclaimedStart.InstalledStopped
+        : UnclaimedStart.Installed;
+
+    /// <summary>双击时说"装成了系统服务"的那句：服务停着时没有托盘图标，不能叫人去看（第八轮）。</summary>
+    internal static string InstalledText(bool stopped) => stopped
+        ? "这台电脑的远程协助装成了系统服务，但现在没有在运行，屏幕右下角也没有它的托盘图标。请重启一次电脑；还不行的话，重新运行一次安装程序。"
+        : "这台电脑的远程协助已经装成系统服务了，看看屏幕右下角的托盘图标。";
+
+    internal const string InstallInProgress = "现在正在安装远程协助。如果开着安装窗口，请先在那个窗口里做完或者把它关掉；过一会儿再双击一次这个程序。";
+
+    /// <summary>该问恢复、却弹不了问话的时候（无界面运行、开发测试目录）记的那句。</summary>
+    internal const string UnfinishedInstall = "上次安装没有完成。请双击这个程序恢复，或者重新运行一次安装程序。";
+
     internal static bool CanOffer(bool elevated, bool session) => !elevated || !session;
 
     internal static bool AskBeforeActive(string? owner, string? consoleUser) =>

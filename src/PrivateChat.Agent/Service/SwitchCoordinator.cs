@@ -335,15 +335,15 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         using var child = Process.Start(start) ?? throw new IOException("没能重新打开远程协助程序。");
     }
 
-    private bool InstallerAlive(PendingSwitch pending)
+    private bool InstallerAlive(ServiceSwitch.Attempt attempt)
     {
 #if DEBUG
-        if (DevDirectory is not null && ServiceSwitch.Outcome(pending.Attempt.Id).HasValue) return false;
+        if (DevDirectory is not null && ServiceSwitch.Outcome(attempt.Id).HasValue) return false;
 #endif
         try
         {
-            using var child = new ObservedProcess(pending.Attempt.Pid);
-            return !child.HasExited && child.Created == pending.Attempt.Created;
+            using var child = new ObservedProcess(attempt.Pid);
+            return !child.HasExited && child.Created == attempt.Created;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 87) { return false; }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 5) { return true; }
@@ -370,7 +370,24 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         ServiceSwitch.Proof(marker.Attempt.Id)?.PermitsResume(ServiceSwitch.Stopped(), ServiceSwitch.RollbackCompleted(marker.Attempt.Id)) == true;
 
     private bool ActiveReservation(PendingSwitch marker) => ServiceSwitch.Pending() && !Expired(marker) &&
-        (InstallerAlive(marker) || DevDirectory is null && InstallTransaction.Importing(marker.Attempt.Id));
+        (InstallerAlive(marker.Attempt) || DevDirectory is null && InstallTransaction.Importing(marker.Attempt.Id));
+
+    /// <summary>
+    /// 记录里没做完的那笔（不管是谁发起的）还有人在做：登记的安装程序还在，或者服务接手了它（Importing）。
+    /// 过没过期不管：安装程序还在就说正在安装，不去问恢复。别的账户的提权进程打不开（拒绝访问）也按还在算。
+    /// </summary>
+    private bool InstallActive()
+    {
+        if (DevDirectory is not null || InstallTransaction.Current() is not { } id) return false;
+        return InstallTransaction.Reservation() is { } attempt && attempt.Id == id && InstallerAlive(attempt) || InstallTransaction.Importing(id);
+    }
+
+    /// <summary>服务登记着、现在是停止状态。查不出来的不算停着（照旧叫人看托盘）。</summary>
+    private static bool ServiceStopped()
+    {
+        try { return ServiceSwitch.Stopped(); }
+        catch (Win32Exception) { return false; }
+    }
 
     private PendingSwitch? CurrentSender(PendingSwitch? local)
     {
@@ -389,7 +406,6 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
     // 取得单实例以后、打开设备码或连接服务器之前调用。
     internal async Task<bool> RecoverAsync(bool autostart, CancellationToken ct = default)
     {
-        const string installedText = "这台电脑的远程协助已经装成系统服务了，看看屏幕右下角的托盘图标。";
         bool waiting = false;
         while (!ct.IsCancellationRequested)
         {
@@ -405,7 +421,18 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                         if (marker is not null && !ServiceSwitch.Pending()) File.Delete(Marker);
                         return false;
                     }
-                    if (!autostart) Tell(installedText);
+                    if (autostart) return true;
+                    var unfinished = ServiceSwitch.Pending();
+                    switch (SwitchDecision.Unclaimed(registered, unfinished, unfinished && InstallActive(), ServiceStopped()))
+                    {
+                        case UnclaimedStart.Recover when !Headless && DevDirectory is null && InstallTransaction.Current() is { } abandoned:
+                            if (await RecoverFirstRun(abandoned)) continue; // 退回成了没有服务：下一圈按没有服务、按用户运行
+                            return true; // 提权的那一方已经说了结果（或者没答应恢复）
+                        case UnclaimedStart.Recover: Tell(SwitchDecision.UnfinishedInstall); break;
+                        case UnclaimedStart.InProgress: Tell(SwitchDecision.InstallInProgress); break;
+                        case UnclaimedStart.InstalledStopped: Tell(SwitchDecision.InstalledText(stopped: true)); break;
+                        default: Tell(SwitchDecision.InstalledText(stopped: false)); break;
+                    }
                     return true;
                 }
                 var id = marker.Attempt.Id;
@@ -414,7 +441,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                 if (outcome == InstallerExit.Ok && CanClean(marker))
                 {
                     Cleanup(marker);
-                    if (!autostart) Tell(installedText);
+                    if (!autostart) Tell(SwitchDecision.InstalledText(ServiceStopped()));
                     return true;
                 }
                 if (!ActiveReservation(marker))
@@ -439,7 +466,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                         if (DevDirectory is null && registered == true && !ServiceSwitch.Pending() && outcome is > 0)
                         {
                             File.Delete(Marker);
-                            if (!autostart) Tell(installedText);
+                            if (!autostart) Tell(SwitchDecision.InstalledText(ServiceStopped()));
                         }
                         return true;
                     }

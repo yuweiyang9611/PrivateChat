@@ -263,6 +263,32 @@ public sealed class SwitchDecisionTests
         Assert.Equal(action, next.ToString());
     }
 
+    // 双击、这个账户认领不了记录里那笔安装时（虚拟机第八轮：托盘换成系统服务后留下的 config.json 只剩服务器地址，
+    // 安装程序被结束在停服务以后，双击三次都说"已经装成系统服务了"，不问恢复）
+    [Theory]
+    [InlineData(true, true, false, true, "Recover")]       // 记录还在、安装程序没了、服务停着：问恢复（第八轮的情形）
+    [InlineData(true, true, false, false, "Recover")]      // 服务还在跑也一样（被结束在停服务之前）
+    [InlineData(true, true, true, true, "InProgress")]     // 安装程序还在：说正在安装，不问恢复
+    [InlineData(true, true, true, false, "InProgress")]
+    [InlineData(true, false, false, false, "Installed")]   // 没有没做完的、服务在跑："已经装成系统服务了"
+    [InlineData(true, false, false, true, "InstalledStopped")] // 没有没做完的、服务停着：照实说停着
+    [InlineData(false, true, false, true, "PerUser")]      // 没有服务：照旧按用户运行
+    [InlineData(false, false, false, false, "PerUser")]
+    [InlineData(null, true, false, false, "Installed")]    // 查不到登记：和以前一样
+    [InlineData(null, true, true, false, "InProgress")]
+    public void Double_click_without_a_claim_on_the_pending_install(bool? registered, bool pending, bool installerActive, bool stopped, string expected) =>
+        Assert.Equal(expected, SwitchDecision.Unclaimed(registered, pending, installerActive, stopped).ToString());
+
+    [Fact]
+    public void Installed_text_only_points_at_the_tray_while_the_service_runs()
+    {
+        Assert.Contains("看看屏幕右下角的托盘图标", SwitchDecision.InstalledText(stopped: false));
+        var stopped = SwitchDecision.InstalledText(stopped: true);
+        Assert.DoesNotContain("看看屏幕右下角的托盘图标", stopped);
+        Assert.Contains("没有在运行", stopped);
+        Assert.Contains("重新运行一次安装程序", stopped);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

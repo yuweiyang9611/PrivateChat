@@ -125,7 +125,8 @@ internal static partial class Installer
                 }
             case "--uninstall":
                 // 问话和结果都用看得见的框（虚拟机第七轮："已卸载。"每次都压在别的窗口后面，没人看见的出错框让卸载进程一直挂着）
-                if (Ui.FrontMessage.Show("卸载后要再用，请双击原来下载的远程协助程序，在网页上重新输一次设备码。网页上会多一台新电脑，旧的那台可以移除。继续卸载吗？", Title, MessageBoxButtons.OKCancel) != DialogResult.OK) return InstallerExit.Cancelled;
+                if (Ui.FrontMessage.Show("卸载后要再用，请双击原来下载的远程协助程序，在网页上重新输一次设备码。网页上会多一台新电脑，旧的那台可以移除。继续卸载吗？", Title, MessageBoxButtons.OKCancel,
+                    defaultButton: MessageBoxDefaultButton.Button2) != DialogResult.OK) return InstallerExit.Cancelled; // 默认、Esc、× 都是"取消"（第八轮）
                 try
                 {
                     var result = Uninstall();
