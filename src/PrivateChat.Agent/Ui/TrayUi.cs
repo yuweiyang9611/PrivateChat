@@ -120,8 +120,16 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         form.BeginInvoke(() => { if (!form.IsDisposed) form.TopMost = false; });
     }
 
-    internal void SwitchNotice(string message) => Ui(() =>
-        _tray.ShowBalloonTip(5000, "PrivateChat 远程协助", message, ToolTipIcon.Info));
+    /// <summary>
+    /// 装成系统服务这件事（人点过托盘菜单、或者没装成后重新起的这一份）的结果：弹一个看得见的框，不阻塞调用的一方（排到界面线程上，
+    /// 消息循环还没开始时也行）。以前是托盘气泡，会被"专注助手"藏起来（虚拟机第三轮、第七轮）。
+    /// </summary>
+    internal void SwitchNotice(string message)
+    {
+        if (_invoker.IsDisposed) return;
+        try { _invoker.BeginInvoke(() => FrontMessage.Show(message, icon: MessageBoxIcon.Information)); }
+        catch (InvalidOperationException) { } // 正在关
+    }
 
     private static bool SafeAutostart()
     {

@@ -37,6 +37,36 @@ public class AgentFirstRunTests
         Assert.DoesNotContain("已取消", FirstRunRules.FellBackToUser(FirstRunRules.FailureReason(InstallerExit.Cancelled, null, null)));
     }
 
+    /// <summary>
+    /// 2026-11-28 虚拟机第七轮：首次运行没装成时叫人去点托盘里的「装成系统服务…」，可没配对的托盘里没有这一项（配好对才有）。
+    /// </summary>
+    [Fact]
+    public void Fallback_message_says_to_add_the_pc_with_the_device_code_before_the_tray_item_exists()
+    {
+        var text = FirstRunRules.FellBackToUser(FirstRunRules.FailureReason(InstallerExit.Cancelled, null, null));
+        var code = text.IndexOf("先用设备码在网页上把这台电脑添加好", StringComparison.Ordinal);
+        var item = text.IndexOf("「装成系统服务…」", StringComparison.Ordinal);
+        Assert.True(code >= 0 && item > code, text);
+        Assert.Contains("现在先只在这个账户里运行，远程协助照样能用。", text);
+    }
+
+    /// <summary>2026-11-28 虚拟机第七轮：托盘里装成系统服务，UAC 点"否"以后什么都不说；安装窗口取消、放着没点也一样。</summary>
+    [Fact]
+    public void Tray_switch_that_was_not_confirmed_says_nothing_changed_and_it_can_be_tried_again()
+    {
+        var declined = FirstRunRules.TraySwitchFailed(InstallerExit.Cancelled, null, InstallerExit.Message(InstallerExit.Cancelled));
+        Assert.StartsWith("没有装成系统服务：Windows 弹出的管理员确认没有点「是」。", declined);
+        Assert.Contains("什么都没改", declined);
+        Assert.Contains("照旧只在这个账户里运行", declined);
+        Assert.Contains("再在托盘菜单里选「装成系统服务…」", declined);
+        var cancelled = FirstRunRules.TraySwitchFailed(InstallerExit.Cancelled, InstallerExit.Cancelled, InstallerExit.Message(InstallerExit.Cancelled));
+        Assert.StartsWith("没有装成系统服务：安装窗口点了「取消」，或者放着没点、过两分钟自己关了。", cancelled);
+        Assert.Contains("什么都没改", cancelled);
+        // 真出错的照旧说原因，不说"什么都没改"
+        var failed = FirstRunRules.TraySwitchFailed(InstallerExit.ServiceStartFailed, InstallerExit.ServiceStartFailed, "没能把设置交给系统服务：系统服务没能启动。");
+        Assert.Equal("没能装成系统服务（系统服务没能启动）。这台电脑照旧只在这个账户里运行。", failed);
+    }
+
     [Theory]
     [InlineData(FirstRunOffer.Offer)]
     [InlineData(FirstRunOffer.Disabled)]

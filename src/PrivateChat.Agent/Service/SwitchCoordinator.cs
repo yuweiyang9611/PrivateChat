@@ -135,7 +135,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
             }
             else
             {
-                Notice(awaitingConnection ? result.Message : "没装好，配对还留着。请重新运行安装程序。");
+                Tell(awaitingConnection ? result.Message : "没装好，配对还留着。请重新运行安装程序。");
                 exit?.Invoke();
             }
             return result with { RolledBack = outcome is > 0 and not InstallerExit.RollbackIncomplete && ServiceSwitch.RollbackCompleted(pending.Attempt.Id) && Bound(pending) };
@@ -207,8 +207,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
     /// </summary>
     private async Task<bool> RecoverFirstRun(Guid transaction)
     {
-        if (MessageBox.Show("上次安装没有完成。要恢复后继续设置这台电脑吗？", "PrivateChat 远程协助",
-            MessageBoxButtons.YesNo) != DialogResult.Yes) return false;
+        if (FrontMessage.Show("上次安装没有完成。要恢复后继续设置这台电脑吗？", buttons: MessageBoxButtons.YesNo) != DialogResult.Yes) return false;
         var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
         start.ArgumentList.Add("--recover-install");
         start.ArgumentList.Add(transaction.ToString("N"));
@@ -317,16 +316,14 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
 
     private bool Expired(PendingSwitch pending) => DevDirectory is null && InstallTransaction.Expired(pending.Attempt.Id);
 
-    private void Notice(string text)
-    {
-        AgentLog.Info(text);
-        tray?.SwitchNotice(text);
-    }
-
+    /// <summary>
+    /// 弹窗说一句，等人点了"确定"才往下走（接着多半就退出了）。以前有一处用托盘气泡，气泡会被"专注助手"藏起来，
+    /// 而且发完马上退出、气泡跟着没了（虚拟机第七轮后核对托盘切换的各种结果时改的）。
+    /// </summary>
     private void Tell(string text)
     {
         AgentLog.Info(text);
-        if (!Headless) MessageBox.Show(text, "PrivateChat 远程协助");
+        if (!Headless) FrontMessage.Show(text);
     }
 
     private void Relaunch(int code)

@@ -183,14 +183,10 @@ internal static partial class Installer
     }
 
     /// <summary>
-    /// 弹窗说一句：命令行、双击起的提权进程没有自己的窗口，用一个置顶的空窗口当主人，不然这个框会压在资源管理器后面（虚拟机第四轮）。
+    /// 弹窗说一句：命令行、双击起的提权进程没有自己的窗口，框会压在资源管理器后面（虚拟机第四轮）。
+    /// 以前让一个看不见的置顶窗口当主人，从后台起的时候框照样在后面、任务栏上也没有按钮（第七轮），改用 <see cref="Ui.FrontMessage"/>。
     /// </summary>
-    private static void ShowOnTop(string text)
-    {
-        using var owner = new Form { TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen, Size = new Size(1, 1), Opacity = 0 };
-        owner.Show();
-        MessageBox.Show(owner, text, Title);
-    }
+    private static void ShowOnTop(string text) => Ui.FrontMessage.Show(text, Title);
 
     internal static void RecoverExpiredPreflight()
     {

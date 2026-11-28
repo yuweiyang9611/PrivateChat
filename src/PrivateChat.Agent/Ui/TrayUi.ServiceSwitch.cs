@@ -85,12 +85,14 @@ public sealed partial class TrayUi
             if (!SwitchDecision.CanOffer(elevation == ElevationKind.Full, agent.InSession)) return null;
             return offer.Launch(start, ct, out refusal);
         }, ct), ct);
-        // 没装成要让人看见（托盘气泡可能被"专注助手"藏起来，2026-11-27 虚拟机上什么都没看到）：弹窗说原因；Windows 那边点了"否"不算失败
-        if (!result.Committed && !_invoker.IsDisposed && result.Code != InstallerExit.Cancelled)
+        // 没装成要让人看见（托盘气泡可能被"专注助手"藏起来，2026-11-27 虚拟机上什么都没看到）：弹窗说原因。
+        // Windows 的确认点了"否"、安装窗口点了「取消」或放着没点也要说一句（虚拟机第七轮：以前不算失败，什么都不说）。
+        // 已经交出去的（这一份要退出）不在这里说：SwitchCoordinator 自己说，或者重新起的那一份说（--after-switch），这里再说"照旧运行"就不对了
+        if (!result.Committed && !_invoker.IsDisposed && !agent.RetiredForHandover)
         {
-            var text = refusal is { } reason ? FirstRunRules.Refusal(reason) : $"没能装成系统服务（{FirstRunRules.ShortReason(result.Message, result.Code)}）。这台电脑照旧只在这个账户里运行。";
+            var text = refusal is { } reason ? FirstRunRules.Refusal(reason) : FirstRunRules.TraySwitchFailed(result.Code, result.ReceiptCode, result.Message);
             AgentLog.Warn($"托盘里装成系统服务没成：{result.Message}");
-            MessageBox.Show(text, "PrivateChat 远程协助", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            FrontMessage.Show(text, icon: MessageBoxIcon.Information);
         }
     }
 

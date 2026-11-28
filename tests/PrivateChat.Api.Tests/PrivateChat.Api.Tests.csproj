@@ -34,6 +34,8 @@
     <Compile Include="..\..\src\PrivateChat.Agent\AgentConfig.cs" Link="Agent\AgentConfig.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\PendingUpdateStatus.cs" Link="Agent\PendingUpdateStatus.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\CommandLines.cs" Link="Agent\CommandLines.cs" />
+    <!-- 看进程详情（刚退出的进程算没了）：只在 Windows 上真测 -->
+    <Compile Include="..\..\src\PrivateChat.Agent\Platform\ProcessList.cs" Link="Agent\ProcessList.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\ForegroundGrantRules.cs" Link="Agent\ForegroundGrantRules.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopPolicy.cs" Link="Agent\DesktopPolicy.cs" />
     <!-- 服务模式挡管理员权限窗口的规矩（Windows 那部分在 WindowsTargetProbe.cs、SendInputSink.cs，不编进来）、控制台换了会话就结束 -->

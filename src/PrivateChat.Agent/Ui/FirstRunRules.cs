@@ -75,9 +75,22 @@ internal static class FirstRunRules
         _ => ShortReason(message, code),
     };
 
-    /// <summary>首次运行时装成系统服务没成、接着只在这个账户里运行：说清楚为什么、现在怎样、以后怎么再装。</summary>
+    /// <summary>
+    /// 首次运行时装成系统服务没成、接着只在这个账户里运行：说清楚为什么、现在怎样、以后怎么再装。
+    /// 这时还没配对，托盘菜单里要等配好对才有「装成系统服务…」（FirstRunInstall 的 existing 那条：要按用户的配对交给服务），
+    /// 所以先说用设备码添加（虚拟机第七轮：以前直接叫人去点托盘里还没有的那一项）。
+    /// </summary>
     internal static string FellBackToUser(string reason) =>
-        $"没能装成系统服务：{reason}。\n\n现在先只在这个账户里运行，远程协助照样能用。以后想再装，可以在屏幕右下角的托盘图标上点右键，选「装成系统服务…」。";
+        $"没能装成系统服务：{reason}。\n\n现在先只在这个账户里运行，远程协助照样能用。" +
+        "以后想再装：先用设备码在网页上把这台电脑添加好，之后在屏幕右下角的托盘图标上点右键，菜单里就有「装成系统服务…」。";
+
+    /// <summary>
+    /// 托盘里「装成系统服务…」点了"是"却没装成时弹的那句（这一份照旧运行；交出去了的另有新起的那一份或协调那边说）。
+    /// 没点「是」、点了「取消」或放着没点：什么都没改，可以再试（虚拟机第七轮：UAC 点"否"以后什么都不说）；别的用安装窗口说的原因。
+    /// </summary>
+    internal static string TraySwitchFailed(int code, int? receipt, string? message) => code == InstallerExit.Cancelled
+        ? $"没有装成系统服务：{FailureReason(code, receipt, message)}。\n\n什么都没改，这台电脑照旧只在这个账户里运行，远程协助照样能用。想装的时候，可以再在托盘菜单里选「装成系统服务…」。"
+        : $"没能装成系统服务（{ShortReason(message, code)}）。这台电脑照旧只在这个账户里运行。";
 
     internal static string SetupAddress(string text)
     {

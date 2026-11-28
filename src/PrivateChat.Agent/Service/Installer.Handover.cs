@@ -20,7 +20,7 @@ internal static partial class Installer
             0, CancellationToken.None, devDirectory, preview: () => HandoverPreview.From(payload))).GetAwaiter().GetResult();
         // 装好了：前台可能回到发起安装的这一方，退出前把换前台的权利让给服务开的界面进程（设备码窗口，见 ForegroundGrant）
         if (result.Committed && devDirectory is null) ForegroundGrant.GrantToInstalled(ServicePaths.ProgramExe);
-        if (result.Code == InstallerExit.Cancelled) MessageBox.Show("要管理员同意才能继续。", Title);
+        if (result.Code == InstallerExit.Cancelled) Ui.FrontMessage.Show("要管理员同意才能继续。", Title);
         // 没装成都要说一声（以前只有"操作失败"才弹窗，交接失败时提权后的窗口一关就什么都没有了）
         else if (result.Code != InstallerExit.Ok && devDirectory is null)
         {
@@ -212,6 +212,9 @@ internal static partial class Installer
                 var approval = HandoverApproval.Describe(previous, preview, old.Registered);
                 var sourceAddress = AgentConfig.DisplayServer(preview.ServerUrl) + new Uri(preview.ServerUrl).AbsolutePath.TrimEnd('/');
                 var pairing = approval.PairingText(previous);
+                // 托盘切换过来的：说清楚配对留着、这个账户里的那一份会关掉（虚拟机第七轮：只写了设备编号）
+                var handedOver = approval.HandoverText(preview);
+                if (handedOver.Length > 0) pairing = pairing.Length == 0 ? handedOver : pairing + "\r\n" + handedOver;
                 BeginInvoke(() =>
                 {
                     _log.Text = (unfinished?.RestoreBlocked == true ? BlockedMessage + "\r\n" : "") + $"这台电脑将连接到：{approval.Address}\r\n发起安装的 Windows 账户：{account}（{sid}）\r\n"

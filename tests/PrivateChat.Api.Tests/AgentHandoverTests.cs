@@ -257,6 +257,54 @@ public sealed class AgentHandoverTests
         Assert.Equal("", HandoverApproval.UpgradeText(null, registered: true));
     }
 
+    /// <summary>2026-11-28 虚拟机第七轮：升级完、配对留着，安装窗口最后还说"如果托盘显示设备码，请到网页上输入"。</summary>
+    [Fact]
+    public void Install_window_last_line_only_mentions_a_device_code_when_a_new_pairing_is_expected()
+    {
+        var paired = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        // 不填配置串：装着服务、带过去的设置里有配对才算留着
+        Assert.True(HandoverApproval.KeptAfterInstall(paired, registered: true, setup: null));
+        Assert.False(HandoverApproval.KeptAfterInstall(paired, registered: false, setup: null));
+        Assert.False(HandoverApproval.KeptAfterInstall(null, registered: true, setup: null)); // 旧设置的来源无法确认
+        Assert.False(HandoverApproval.KeptAfterInstall(new AgentConfig { ServerUrl = paired.ServerUrl }, registered: true, setup: null));
+        // 填了配置串：和窗口里"配对保留"是同一个条件，也和 Merge 真做的一致
+        Assert.True(HandoverApproval.KeptAfterInstall(paired, registered: true, Setup));
+        Assert.Equal(Device, ImportRules.Merge(paired, Setup, Protect, HandoverApproval.Describe(paired, Setup, true).Replace).DeviceId);
+        var moved = new AgentConfig { ServerUrl = "http://other.invalid", DeviceId = Device, DeviceTokenProtected = "sealed" };
+        Assert.False(HandoverApproval.KeptAfterInstall(moved, registered: true, Setup));
+        Assert.Null(ImportRules.Merge(moved, Setup, Protect, replace: true).DeviceId);
+        Assert.Equal(HandoverApproval.KeptAfterInstall(paired, true, Setup), HandoverApproval.Describe(paired, Setup, true).Effect == PairingEffect.Keeps);
+        // 说的话
+        Assert.DoesNotContain("设备码，请到网页上输入", HandoverApproval.DoneText(true));
+        Assert.Contains("不用重新输设备码", HandoverApproval.DoneText(true));
+        Assert.Contains("如果托盘显示设备码，请到网页上输入", HandoverApproval.DoneText(false));
+        Assert.All(new[] { HandoverApproval.DoneText(true), HandoverApproval.DoneText(false) }, text => Assert.EndsWith("这个窗口可以关了。", text));
+    }
+
+    /// <summary>2026-11-28 虚拟机第七轮：托盘切换的确认窗口只写了设备编号，没说配对留着、这个账户里那一份会关掉。</summary>
+    [Fact]
+    public void Switch_from_the_tray_says_the_pairing_is_kept_and_the_account_copy_is_replaced()
+    {
+        var preview = HandoverPreview.From(Adopt);
+        // 没有服务（托盘里只有这时才有这一项）：装完就是交过来的这一台
+        var fresh = HandoverApproval.Describe(null, preview, registered: false);
+        Assert.Equal(PairingEffect.None, fresh.Effect);
+        Assert.Equal(Device.ToString(), fresh.DeviceText(null, preview));
+        var text = fresh.HandoverText(preview);
+        Assert.Contains("配对保留", text);
+        Assert.Contains("不用重新输设备码", text);
+        Assert.Contains("会被关掉，换成系统服务接着运行", text);
+        Assert.Equal(Device, ImportRules.Merge(new AgentConfig(), Adopt, Protect).DeviceId); // 真的是这一台
+        // 服务原来有别的配对：前面已经说会替换，不再说"保留"，只说那一份会关掉
+        var other = new AgentConfig { ServerUrl = "https://example.invalid/path", DeviceId = Guid.NewGuid(), DeviceTokenProtected = "sealed" };
+        var replacing = HandoverApproval.Describe(other, preview, registered: true);
+        Assert.DoesNotContain("保留", replacing.HandoverText(preview));
+        Assert.Contains("会被关掉", replacing.HandoverText(preview));
+        Assert.DoesNotContain("保留", HandoverApproval.Describe(null, preview, registered: true).HandoverText(preview));
+        // 配置串装的（命令行、首次运行）：没有这句
+        Assert.Equal("", HandoverApproval.Describe(null, HandoverPreview.From(Setup), registered: false).HandoverText(HandoverPreview.From(Setup)));
+    }
+
     [Fact]
     public void New_server_uses_requesting_owner()
     {

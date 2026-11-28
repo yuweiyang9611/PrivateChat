@@ -196,9 +196,30 @@ internal sealed record HandoverApproval(string Address, bool Replace, PairingEff
 
     /// <summary>已经提权、不填配置串升级（只换程序）时的那句：原来配好了对的，配对留着。</summary>
     internal static string UpgradeText(AgentConfig? previous, bool registered) =>
-        registered && previous is { DeviceTokenProtected.Length: > 0 }
-            ? $"这台电脑已经设置过（服务器：{ServerText(previous.ServerUrl)}）。这次只更新程序，原来的配对保留，网页上还是这台电脑，不用重新输设备码。"
+        KeptAfterInstall(previous, registered, null)
+            ? $"这台电脑已经设置过（服务器：{ServerText(previous!.ServerUrl)}）。这次只更新程序，原来的配对保留，网页上还是这台电脑，不用重新输设备码。"
             : "";
+
+    /// <summary>
+    /// 装完原来的配对还在不在：不填配置串（setup 为 null）的升级是装着服务、带过去的设置里有配对；
+    /// 填了配置串的和窗口里说"配对保留"的是同一个条件（<see cref="ImportRules.KeepsPairing"/>）。
+    /// </summary>
+    internal static bool KeptAfterInstall(AgentConfig? carried, bool registered, HandoverPayload? setup) =>
+        setup is null ? registered && carried is { DeviceTokenProtected.Length: > 0 } : ImportRules.KeepsPairing(carried, setup);
+
+    /// <summary>安装窗口装好后的最后一句：配对留着的不会有设备码，别叫人去等（虚拟机第七轮：升级完也说"如果托盘显示设备码"）。</summary>
+    internal static string DoneText(bool keptPairing) => keptPairing
+        ? "这台电脑还是原来配好的那台，网页上不用重新输设备码。这个窗口可以关了。"
+        : "如果托盘显示设备码，请到网页上输入。这个窗口可以关了。";
+
+    /// <summary>
+    /// 从按用户运行的那一份交过来的（托盘的「装成系统服务…」，Kind 是 adopt）：确认窗口里说它的配对会怎样、它自己会怎样。
+    /// 服务这边原来没有配对（None）时，装完就是交过来的这一台（<see cref="ImportRules.Merge"/>），和装在原来的服务上一样说"配对保留"；
+    /// 服务原来有别的配对、读不出来的，前面那句已经说了会替换，这里不再说保留。装好了交过来的那一份都会退出（SwitchCoordinator 的 Clean）。
+    /// </summary>
+    internal string HandoverText(HandoverPreview preview) => preview.Kind != "adopt" ? ""
+        : (Effect == PairingEffect.None ? "这个账户里原来的配对会带过去：装好后配对保留，网页上还是这台电脑，不用重新输设备码。" : "")
+          + "发起安装的账户里正在运行的远程协助会被关掉，换成系统服务接着运行。";
 }
 
 internal static class ImportRules

@@ -73,7 +73,7 @@ internal static class InstallerFailure
     internal static void Show(string what, Exception ex)
     {
         var text = Report(what, ex);
-        try { MessageBox.Show($"{what}没有完成：{text}", "PrivateChat 远程协助"); }
+        try { Ui.FrontMessage.Show($"{what}没有完成：{text}", "PrivateChat 远程协助"); }
         catch (Exception) { }
     }
 }

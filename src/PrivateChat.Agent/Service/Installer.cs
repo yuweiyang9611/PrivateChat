@@ -41,7 +41,7 @@ internal static partial class Installer
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"{what}没有完成：{InstallerFailure.Report(what, ex)}", Title);
+            Ui.FrontMessage.Show($"{what}没有完成：{InstallerFailure.Report(what, ex)}", Title);
             return ex is HandoverException error ? error.Code : InstallerExit.Failed;
         }
     }
@@ -105,12 +105,12 @@ internal static partial class Installer
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
-                MessageBox.Show("要管理员同意才能继续。", Title);
+                Ui.FrontMessage.Show("要管理员同意才能继续。", Title);
                 return InstallerExit.Cancelled;
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"没能以管理员身份启动：{ex.Message}", Title);
+                Ui.FrontMessage.Show($"没能以管理员身份启动：{ex.Message}", Title);
                 return InstallerExit.Failed;
             }
         }
@@ -124,16 +124,17 @@ internal static partial class Installer
                     return form.ExitCode;
                 }
             case "--uninstall":
-                if (MessageBox.Show("卸载后要再用，请双击原来下载的远程协助程序，在网页上重新输一次设备码。网页上会多一台新电脑，旧的那台可以移除。继续卸载吗？", Title, MessageBoxButtons.OKCancel) != DialogResult.OK) return InstallerExit.Cancelled;
+                // 问话和结果都用看得见的框（虚拟机第七轮："已卸载。"每次都压在别的窗口后面，没人看见的出错框让卸载进程一直挂着）
+                if (Ui.FrontMessage.Show("卸载后要再用，请双击原来下载的远程协助程序，在网页上重新输一次设备码。网页上会多一台新电脑，旧的那台可以移除。继续卸载吗？", Title, MessageBoxButtons.OKCancel) != DialogResult.OK) return InstallerExit.Cancelled;
                 try
                 {
                     var result = Uninstall();
-                    MessageBox.Show(result, Title);
+                    Ui.FrontMessage.Show(result, Title);
                     return InstallerExit.Ok;
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show($"卸载没有完成：{InstallerFailure.Report("卸载", ex)}", Title);
+                    Ui.FrontMessage.Show($"卸载没有完成：{InstallerFailure.Report("卸载", ex)}", Title);
                     return ex is HandoverException error ? error.Code : InstallerExit.Failed;
                 }
             case "--secure-desktop":
@@ -154,8 +155,11 @@ internal static partial class Installer
         }
     }
 
-    /// <summary>安装的全过程（在后台线程上跑），每一步 progress 一句。setup：配置串（null = 服务已经设置过的话不改）。</summary>
-    private static async Task InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct, InstallerHandover? handover = null, HandoverApproval? directApproval = null, InstallTransaction? reservation = null)
+    /// <summary>
+    /// 安装的全过程（在后台线程上跑），每一步 progress 一句。setup：配置串（null = 服务已经设置过的话不改）。
+    /// 返回装完原来的配对是不是还在（<see cref="HandoverApproval.KeptAfterInstall"/>，安装窗口最后那句按它说）。
+    /// </summary>
+    private static async Task<bool> InstallAsync(FileStream source, string? setup, Action<string> progress, CancellationToken ct, InstallerHandover? handover = null, HandoverApproval? directApproval = null, InstallTransaction? reservation = null)
     {
         if (setup is not null && !AgentConfig.TryParseSetup(setup, out _, out _, out _))
             throw new InvalidOperationException("配置串或服务器地址不对，请从网页「添加电脑」里复制");
@@ -309,6 +313,7 @@ internal static partial class Installer
         FinishCommitted(journal, progress);
         if (journal.Previous is null && (previous.Registered || journal.Parked)) progress("旧设置的来源无法确认，请在网页上重新添加这台电脑。");
         progress("装好了。");
+        return HandoverApproval.KeptAfterInstall(journal.Previous?.Config, previous.Registered, handover?.Payload);
 
         static void SetInstallRuntime() => ServiceControl.SetEnvironment(Name,
             new Dictionary<string, string> { ["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] =
@@ -590,8 +595,10 @@ internal static partial class Installer
                 catch (Exception) { endpoint.Text = "无法核对配置串或现有配对。"; _install.Enabled = false; }
             }
             if (InstallTransaction.Read()?.RestoreBlocked == true) _log.AppendText(BlockedMessage + "\r\n");
-            _setup.TextChanged += (_, _) => Preview();
             _setup.Text = setup ?? "";
+            // 先填好再挂、再显式看一次：空着的框再设成空不会触发 TextChanged，已经提权、不带配置串打开时以前一句都不说（虚拟机第七轮）
+            _setup.TextChanged += (_, _) => Preview();
+            Preview();
             column.Controls.Add(_setup);
             column.Controls.Add(endpoint);
             column.Controls.Add(cancel);
@@ -611,9 +618,9 @@ internal static partial class Installer
                 var text = _setup.Text.Trim();
                 try
                 {
-                    await Task.Run(() => InstallAsync(source, text.Length == 0 ? null : text, line => BeginInvoke(() => _log.AppendText(line + "\r\n")), CancellationToken.None, directApproval: approved));
+                    var kept = await Task.Run(() => InstallAsync(source, text.Length == 0 ? null : text, line => BeginInvoke(() => _log.AppendText(line + "\r\n")), CancellationToken.None, directApproval: approved));
                     ExitCode = InstallerExit.Ok;
-                    _log.AppendText("\r\n如果托盘显示设备码，请到网页上输入。这个窗口可以关了。\r\n");
+                    _log.AppendText($"\r\n{HandoverApproval.DoneText(kept)}\r\n");
                 }
                 catch (Exception ex)
                 {

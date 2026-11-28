@@ -10,6 +10,7 @@ namespace PrivateChat.Agent.Platform;
 /// 列这台电脑上的进程（Toolhelp 快照），看每个进程的程序路径、启动参数和账户。只用普通的 Win32：
 /// 以前用 WMI（经 dynamic 调 COM），在发布出去的单文件程序里枚举结果时报"未指定的错误"（E_FAIL，2026-11-27 虚拟机上安装、卸载都因此失败）。
 /// </summary>
+[System.Runtime.Versioning.SupportedOSPlatform("windows")] // 测试项目也编进来（net11.0，跑在 Linux 上的那部分不调它）
 internal static class ProcessList
 {
     internal sealed record Entry(int Pid, string Name);
@@ -85,7 +86,12 @@ internal static class ProcessList
         }
     }
 
-    /// <summary>一个进程的详情。进程已经退出：null。打不开（权限不够）：抛 Win32Exception。</summary>
+    /// <summary>
+    /// 一个进程的详情。进程已经退出：null。打不开（权限不够）：抛 Win32Exception。
+    /// 刚退出、还有别人拿着它句柄的（停服务时服务进程和它开的进程就是这样）也打得开、账户也读得出，程序路径却读不出来（错误 31），
+    /// 以前就成了"有远程协助进程的状态查不到"，卸载在停完服务等它们退出的那一下失败（2026-11-28 虚拟机第七轮）。
+    /// 读完再看一次退出了没有：退出了就是 null（先看后读的话，中间退出的还会漏掉）。
+    /// </summary>
     internal static (string? Image, string? CommandLine, string? OwnerSid)? Inspect(int pid)
     {
         using var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -95,8 +101,12 @@ internal static class ProcessList
             if (error == ERROR_INVALID_PARAMETER) return null; // 已经没了
             throw new Win32Exception(error);
         }
-        return (ImagePath(process), CommandLine(process), Owner(process));
+        var details = (ImagePath(process), CommandLine(process), Owner(process));
+        return Exited(process) ? null : details;
     }
+
+    /// <summary>已经退出（退出码不是 STILL_ACTIVE）。只要 PROCESS_QUERY_LIMITED_INFORMATION。查不出来的按还在跑算。</summary>
+    private static bool Exited(SafeProcessHandle process) => GetExitCodeProcess(process, out var code) && code != STILL_ACTIVE;
 
     private static string? ImagePath(SafeProcessHandle process)
     {
@@ -160,7 +170,7 @@ internal static class ProcessList
 
     private const uint TH32CS_SNAPPROCESS = 0x2, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, TOKEN_QUERY = 0x8, TOKEN_ADJUST_PRIVILEGES = 0x20,
         SE_PRIVILEGE_ENABLED = 0x2;
-    private const int ERROR_INVALID_PARAMETER = 87, ProcessCommandLineInformation = 60, TokenUser = 1;
+    private const int ERROR_INVALID_PARAMETER = 87, ProcessCommandLineInformation = 60, TokenUser = 1, STILL_ACTIVE = 259;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct PROCESSENTRY32W
@@ -205,4 +215,5 @@ internal static class ProcessList
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool AdjustTokenPrivileges(nint token, bool disableAll, ref TOKEN_PRIVILEGES state, int length, IntPtr previous, IntPtr returned);
     [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetExitCodeProcess(SafeProcessHandle process, out int code);
 }
