@@ -8,9 +8,11 @@ namespace PrivateChat.Agent.Ui;
 // 只管还没配对的进程。交设置时让出托盘和快捷键，服务没接手就恢复。
 internal sealed class FirstRunInstall : IDisposable
 {
-    internal const bool EntryPointsEnabled = false; // 远程协助第 ③ 步发布时打开。
-    internal static bool Enabled => EntryPointsEnabled ||
-        (Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_SERVICE_SWITCH") == "1" && SessionWorker.TestSeamsAllowed());
+    internal const bool EntryPointsEnabled = true;
+    internal static bool Enabled =>
+        SessionWorker.TestSeamsAllowed() && Environment.GetEnvironmentVariable("PRIVATECHAT_AGENT_SERVICE_SWITCH") is { Length: > 0 } toggle
+            ? toggle == "1"
+            : EntryPointsEnabled;
 
     private static readonly TimeSpan CheckLimit = TimeSpan.FromSeconds(2);
     private readonly bool _existing;
