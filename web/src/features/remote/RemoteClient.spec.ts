@@ -4,11 +4,17 @@ import { ViewerTelemetry } from './viewerTelemetry'
 import { DesktopKind, DesktopReason, Features, FrameType, Transport, TransportState, ViewerFeatures } from './protocol'
 
 let paintFast: (video: HTMLVideoElement, mediaMs: number | null, received?: number, rtt?: number) => void
+let lastRealtimeEvents: { first?: () => void; connected?: () => void } | undefined
+let realtimeStarts = 0
 vi.mock('./RemoteRealtime', async (load) => ({
   ...await load<typeof import('./RemoteRealtime')>(),
   RemoteRealtime: class {
-    constructor(_id: string, paint: typeof paintFast) { paintFast = paint }
-    async start() {}
+    active = false
+    constructor(_id: string, paint: typeof paintFast, on?: { first?: () => void; connected?: () => void }) {
+      paintFast = paint
+      lastRealtimeEvents = on
+    }
+    async start() { realtimeStarts++ }
     close() {}
   },
 }))
@@ -67,6 +73,8 @@ afterEach(() => {
   line.mockClear()
   desktop.mockClear()
   desktopSeen.mockClear()
+  realtimeStarts = 0
+  lastRealtimeEvents = undefined
 })
 
 it('收到视频配置或排队解码都不算出图，手动切回中继后实际绘制才记录首帧', () => {
@@ -242,4 +250,25 @@ it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），�
   // 认出了是 UAC 提示（标志位 4）：页面拿到的也要带着
   agent.onmessage?.({ data: Uint8Array.of(FrameType.Desktop, 8, 0, DesktopKind.SecurePrompt, 1 | 2 | 16, 0, 0, 0, 0, 0).buffer })
   expect(desktop).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 8, kind: DesktopKind.SecurePrompt, see: true, operate: true, uac: true }))
+})
+
+it('不等 VideoConfig 就提前发快速线路请求，收到 config 不重复发；被控端抢先就绪时立刻拉流并在连上后要首帧关键帧', () => {
+  const canvas = document.createElement('canvas')
+  Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
+  const fresh = new RemoteClient('early', canvas, { line })
+  fresh.setTransport(true)
+  fresh.connect()
+  const sock = AgentSocket.current
+  sock.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+  expect(sock.transports).toEqual([Transport.Realtime])
+  // 被控端在 VideoConfig 之前就把快速线路发布好了：立刻拉流，不再重复发 SetTransport
+  sock.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+  expect(sock.transports).toEqual([Transport.Realtime])
+  expect(realtimeStarts).toBe(1)
+  sock.frames.length = 0
+  lastRealtimeEvents?.connected?.()
+  expect(sock.frames).toEqual([[FrameType.RequestKeyFrame]])
+  sock.config()
+  expect(sock.transports).toEqual([Transport.Realtime])
+  fresh.close()
 })

@@ -1,8 +1,39 @@
 import { api } from '@/api/client'
 import { unwrap } from '@/stores/remote'
-import { gathered } from '@/features/calls/rtc/RealtimeSession'
 import type { ReceiverReport } from './protocol'
 import { FastPlaybackCounters, type FastPlaybackDelta } from './playbackCounters'
+
+export interface RealtimeInfo {
+  available: boolean
+  iceServers: { urls: string[]; username?: string | null; credential?: string | null }[]
+}
+
+/**
+ * 等浏览器为 Cloudflare offer 收集 answer 候选：
+ * 全部收完或收到结束标记（candidate === null）立刻返回；
+ * 拿到第一个候选后再宽限 graceMs（200 ms）让更优候选到达，不再死等慢 TURN 拖满 1 秒。
+ */
+export function gatherAnswer(pc: RTCPeerConnection, graceMs = 200, timeoutMs = 1000): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  return new Promise((resolve) => {
+    let grace: ReturnType<typeof setTimeout> | undefined
+    const done = (): void => {
+      clearTimeout(timer)
+      if (grace !== undefined) clearTimeout(grace)
+      pc.removeEventListener('icegatheringstatechange', onState)
+      pc.removeEventListener('icecandidate', onCandidate)
+      resolve()
+    }
+    const onState = (): void => { if (pc.iceGatheringState === 'complete') done() }
+    const onCandidate = (e: RTCPeerConnectionIceEvent): void => {
+      if (!e.candidate) done()
+      else if (grace === undefined) grace = setTimeout(done, graceMs)
+    }
+    const timer = setTimeout(done, timeoutMs)
+    pc.addEventListener('icegatheringstatechange', onState)
+    pc.addEventListener('icecandidate', onCandidate)
+  })
+}
 
 /** 浏览器有没有 WebRTC（快速线路要用） */
 export function realtimeSupported(): boolean {
@@ -18,6 +49,8 @@ export interface RemoteRealtimeEvents {
   audio: (state: 'off' | 'playing' | 'blocked') => void
   /** 画面卡在一个怎么要都补不回来的包上：该让对方发一个关键帧了（见 StuckWatch） */
   stuck: () => void
+  /** WebRTC 刚连上但首帧还没出来：可经控制通道立刻要一帧关键帧，不必等浏览器 PLI 或保活周期 */
+  connected?: () => void
 }
 
 /** 接上之后这么久还没出第一帧：算接不上 */
@@ -190,6 +223,7 @@ export class RemoteRealtime {
   private wantAudio = false
   private closed = false
   private started = false
+  private notifiedConnected = false
   private readonly stall = new StallWatch()
   private readonly stuck = new StuckWatch()
   private readonly silence = new SilenceWatch()
@@ -211,11 +245,23 @@ export class RemoteRealtime {
   private fastRttMs = 0
   private readonly paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void
   private readonly on: RemoteRealtimeEvents
+  private readonly prefetchedInfo?: Promise<RealtimeInfo | null>
 
-  constructor(sessionId: string, paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void, on: RemoteRealtimeEvents) {
+  /** 提前预取快速线路的 ICE 服务器，避免等被控端就绪后再串行发一次请求。 */
+  static prefetch(sessionId: string): Promise<RealtimeInfo | null> {
+    return unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path: { id: sessionId } } })).catch(() => null)
+  }
+
+  constructor(
+    sessionId: string,
+    paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void,
+    on: RemoteRealtimeEvents,
+    prefetchedInfo?: Promise<RealtimeInfo | null>,
+  ) {
     this.sessionId = sessionId
     this.paint = paint
     this.on = on
+    this.prefetchedInfo = prefetchedInfo
     this.video.muted = true
     this.video.playsInline = true
     this.video.autoplay = true
@@ -229,7 +275,11 @@ export class RemoteRealtime {
   async start(): Promise<void> {
     const path = { id: this.sessionId }
     try {
-      const info = await unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path } }))
+      const infoPromise = this.prefetchedInfo
+        ? this.prefetchedInfo.then((cached) => cached ?? unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path } })))
+        : unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path } }))
+      const pullPromise = unwrap(api.POST('/api/remote/sessions/{id}/realtime/pull', { params: { path } }))
+      const [info, pulled] = await Promise.all([infoPromise, pullPromise])
       if (this.closed) return
       if (!info.available) throw new Error('服务器没有开快速线路')
       const pc = new RTCPeerConnection({
@@ -240,8 +290,6 @@ export class RemoteRealtime {
       pc.ontrack = (e) => this.onTrack(e)
       pc.onconnectionstatechange = () => this.onConnectionState(pc)
 
-      const pulled = await unwrap(api.POST('/api/remote/sessions/{id}/realtime/pull', { params: { path } }))
-      if (this.closed) return
       await pc.setRemoteDescription({ type: 'offer', sdp: pulled.offer })
       const answer = await pc.createAnswer()
       try {
@@ -250,7 +298,7 @@ export class RemoteRealtime {
       } catch {
         await pc.setLocalDescription(answer)
       }
-      await gathered(pc)
+      await gatherAnswer(pc)
       if (this.closed) return
       await unwrap(api.POST('/api/remote/sessions/{id}/realtime/renegotiate', { params: { path }, body: { answer: pc.localDescription?.sdp ?? '' } }))
       if (this.closed) return
@@ -327,6 +375,10 @@ export class RemoteRealtime {
   private onConnectionState(pc: RTCPeerConnection): void {
     if (this.closed || this.pc !== pc) return
     window.clearTimeout(this.disconnectTimer)
+    if (pc.connectionState === 'connected' && !this.started && !this.notifiedConnected) {
+      this.notifiedConnected = true
+      this.on.connected?.()
+    }
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.fail('连接断开')
     else if (pc.connectionState === 'disconnected') {
       // 网络抖一下可能自己恢复

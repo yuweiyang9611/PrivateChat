@@ -77,10 +77,10 @@ internal sealed class InstalledService
         {
             if (entry.Pid == Environment.ProcessId) continue;
             (string? Image, string? CommandLine, string? OwnerSid)? details;
-            try { details = ProcessList.Inspect(entry.Pid); }
+            try { details = ProcessList.InspectWithPrivilege(entry.Pid); }
             catch (System.ComponentModel.Win32Exception ex)
             {
-                // 管理员（已经打开 SeDebugPrivilege）还打不开：多半是被保护的进程，不是我们的；记一笔，不挡安装
+                // 按需打开 SeDebugPrivilege 后还打不开：多半是被保护的进程，不是我们的；记一笔，不挡安装
                 AgentLog.Warn($"看不了进程 {entry.Pid}（{entry.Name}）：{ex.Message}");
                 continue;
             }

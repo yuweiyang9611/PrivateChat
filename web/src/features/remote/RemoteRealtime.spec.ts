@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { SilenceWatch, StallWatch, StuckWatch, withStereo } from './RemoteRealtime'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SilenceWatch, StallWatch, StuckWatch, gatherAnswer, withStereo } from './RemoteRealtime'
 
 describe('快速线路：很久没有新画面才算断', () => {
   /** 从 from 到 to 每秒查一次，返回第一次判定"断了"的时刻（没有就是 null） */
@@ -180,5 +180,62 @@ describe('快速线路：什么都收不到了就算断，不等 7 秒', () => {
     expect(watch.sample(25_200, 250)).toBe(false) // 刚回来：不拿后台那 20 秒说事
     expect(firstSilent(() => 250, 29_600, watch, 25_400)).toBeNull() // 回来后还没满 4.5 秒
     expect(firstSilent(() => 250, 31_000, watch, 29_800)).toBe(29_800) // 回来后一直没包：满 4.5 秒判定断了
+  })
+})
+
+describe('快速线路：answer ICE 收集不再死等满 1 秒', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  function fakePc(initial: RTCIceGatheringState = 'gathering') {
+    const target = new EventTarget()
+    const pc = Object.assign(target, { iceGatheringState: initial }) as unknown as RTCPeerConnection & { iceGatheringState: RTCIceGatheringState }
+    return pc
+  }
+
+  it('已经收集完时立刻返回', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc('complete')
+    let resolved = false
+    await gatherAnswer(pc).then(() => { resolved = true })
+    expect(resolved).toBe(true)
+  })
+
+  it('拿到第一个候选后再宽限 200 ms 即返回，不等满 1 秒', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc('gathering')
+    let resolved = false
+    const p = gatherAnswer(pc, 200, 1000).then(() => { resolved = true })
+    vi.advanceTimersByTime(50)
+    expect(resolved).toBe(false)
+    pc.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate: { candidate: 'candidate:1' } }))
+    vi.advanceTimersByTime(199)
+    await Promise.resolve()
+    expect(resolved).toBe(false)
+    vi.advanceTimersByTime(1)
+    await p
+    expect(resolved).toBe(true)
+  })
+
+  it('收到结束标记（candidate 为 null）立刻返回', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc('gathering')
+    let resolved = false
+    const p = gatherAnswer(pc, 200, 1000).then(() => { resolved = true })
+    pc.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate: null }))
+    await p
+    expect(resolved).toBe(true)
+  })
+
+  it('一直没有候选时按总超时兜底返回', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc('gathering')
+    let resolved = false
+    const p = gatherAnswer(pc, 200, 1000).then(() => { resolved = true })
+    vi.advanceTimersByTime(999)
+    await Promise.resolve()
+    expect(resolved).toBe(false)
+    vi.advanceTimersByTime(1)
+    await p
+    expect(resolved).toBe(true)
   })
 })

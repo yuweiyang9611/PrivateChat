@@ -23,6 +23,22 @@ internal sealed class PublisherIceRetry
         if (_state == RetryState.Normal && HasTurn(servers)) _state = RetryState.RelayNext;
     }
 
+    /// <summary>直连尝试时不必等慢的 TURN 收集满 1.5 秒；ICE 超时改走仅 TURN 重试时再给足收集时间。</summary>
+    internal const int DirectGatherTimeoutMs = 400;
+    internal const int RelayGatherTimeoutMs = 1500;
+    internal const int DirectGatherWaitMs = 500;
+    internal const int RelayGatherWaitMs = 5000;
+    /// <summary>有 TURN 兜底时，首次纯直连尝试 4 秒连不上就尽快切 TURN 重试；没有 TURN 兜底或已在 TURN 重试时给足 8 秒。</summary>
+    internal static readonly TimeSpan DirectConnectTimeout = TimeSpan.FromSeconds(4);
+    internal static readonly TimeSpan FullConnectTimeout = TimeSpan.FromSeconds(8);
+
+    internal static int GatherTimeoutMs(bool relayOnly) => relayOnly ? RelayGatherTimeoutMs : DirectGatherTimeoutMs;
+    internal static int GatherWaitMs(bool relayOnly) => relayOnly ? RelayGatherWaitMs : DirectGatherWaitMs;
+    internal static TimeSpan ConnectTimeout(bool relayOnly, IReadOnlyList<RemoteIceServer> servers) =>
+        !relayOnly && HasTurn(servers) ? DirectConnectTimeout : FullConnectTimeout;
+    /// <summary>首次尝试只带非 TURN（STUN），避免慢 TURN 候选对竞争和抢提名；ICE 超时重试时只带 TURN。</summary>
+    internal static bool UseIceUrl(string url, bool relayOnly) => relayOnly ? IsTurn(url) : !IsTurn(url);
+
     internal static bool HasTurn(IReadOnlyList<RemoteIceServer> servers) => servers.Any(server => server.Urls.Any(IsTurn));
 
     internal static bool IsTurn(string url) =>

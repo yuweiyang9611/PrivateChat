@@ -104,6 +104,7 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 builder.Services.AddSignalR().AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 builder.Services.AddOpenApi("v1");
 builder.Services.AddHealthChecks().AddNpgSql(connectionString, name: "postgres");
+builder.Services.AddSingleton<TurnIceCache>();
 builder.Services.AddHttpClient<CloudflareRealtimeClient>();
 builder.Services.AddSingleton<CallCleanupQueue>();
 builder.Services.AddHostedService<CallCleanupWorker>();

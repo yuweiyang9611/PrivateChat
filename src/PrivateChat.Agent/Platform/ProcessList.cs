@@ -149,23 +149,57 @@ internal static class ProcessList
         finally { CloseHandle(token); }
     }
 
+    private static int _debugPrivilegeTried;
+
     /// <summary>
-    /// 提权后的管理员进程把 SeDebugPrivilege 打开（管理员本来就有，只是没打开），好看 SYSTEM 进程的令牌。没有这项特权就算了。
+    /// 按需读取进程详情：仅在遇到拒绝访问（错误 5）或打得开句柄却读不出令牌时，才启用 SeDebugPrivilege 并重试一次。
+    /// 首次安装等没有 SYSTEM 进程需要检查的场景下不会触碰 SeDebugPrivilege。
     /// </summary>
-    internal static void EnableDebugPrivilege()
+    internal static (string? Image, string? CommandLine, string? OwnerSid)? InspectWithPrivilege(int pid) =>
+        InspectWithPrivilege(pid, Inspect, EnableDebugPrivilege);
+
+    internal static (string? Image, string? CommandLine, string? OwnerSid)? InspectWithPrivilege(
+        int pid,
+        Func<int, (string? Image, string? CommandLine, string? OwnerSid)?> inspect,
+        Func<bool> enablePrivilege)
     {
         try
         {
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var token)) return;
+            var details = inspect(pid);
+            if (details is { OwnerSid: null } && enablePrivilege())
+                return inspect(pid);
+            return details;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5 && enablePrivilege())
+        {
+            return inspect(pid);
+        }
+    }
+
+    /// <summary>
+    /// 提权后的管理员进程按需把 SeDebugPrivilege 打开（管理员本来就有，只是没打开），好看 SYSTEM 进程的令牌。
+    /// 整个进程生命周期最多尝试一次；本次确实新打开成功才返回 true。
+    /// </summary>
+    internal static bool EnableDebugPrivilege()
+    {
+        if (Interlocked.Exchange(ref _debugPrivilegeTried, 1) != 0) return false;
+        try
+        {
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var token)) return false;
             try
             {
-                if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out var luid)) return;
+                if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out var luid)) return false;
                 var privileges = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = SE_PRIVILEGE_ENABLED };
-                AdjustTokenPrivileges(token, false, ref privileges, 0, IntPtr.Zero, IntPtr.Zero);
+                if (!AdjustTokenPrivileges(token, false, ref privileges, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+                return Marshal.GetLastWin32Error() == 0;
             }
             finally { CloseHandle(token); }
         }
-        catch (Exception ex) { AgentLog.Warn($"没能打开 SeDebugPrivilege：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"没能打开 SeDebugPrivilege：{ex.Message}");
+            return false;
+        }
     }
 
     private const uint TH32CS_SNAPPROCESS = 0x2, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, TOKEN_QUERY = 0x8, TOKEN_ADJUST_PRIVILEGES = 0x20,

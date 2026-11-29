@@ -96,8 +96,6 @@ public sealed partial class SessionRunner : ISessionHost
     /// 不管截多大。像 GDI 截屏：按原始尺寸截、缩小还要另外缩放，降分辨率省不了它（桌面复制在显卡上缩放，不会这样）。
     /// </summary>
     public const string TestCaptureDelayVariable = "PRIVATECHAT_AGENT_TEST_CAPTURE_DELAY_MS";
-    /// <summary>快速线路：发布之后这么久还没连上 Cloudflare 就算了。</summary>
-    private static readonly TimeSpan LineConnectTimeout = TimeSpan.FromSeconds(8);
     /// <summary>接通之后控制端这么久还没说收到画面：它那边没接上，回中继。</summary>
     private const int LineConfirmMs = 12_000;
     /// <summary>控制端这么久没有汇报接收情况：它那边多半收不到了，回中继。</summary>
@@ -130,6 +128,7 @@ public sealed partial class SessionRunner : ISessionHost
     private volatile AgentSessionRequest _request;
     private readonly NormalDesktopGuard _desktop;
     private readonly ServerInfo _server;
+    private readonly ServerApi _api;
     private readonly HttpMessageInvoker? _invoker;
     private readonly Func<IFrameSource> _sourceFactory;
     /// <summary>最近一次探测里试编成功的硬件编码器：每次重建编码器时现问（探测可能刚做完）。</summary>
@@ -218,7 +217,12 @@ public sealed partial class SessionRunner : ISessionHost
     private volatile Line? _line;
     private readonly Lock _lineGate = new();
     private PublisherOpening? _openingLine;
+    /// <summary>控制端不等 VideoConfig 就发来了快速线路请求，但这边 ProbeRealtimeAsync 还没回来：等探测结果出来立刻接手。</summary>
+    private bool _realtimePending;
     private readonly PublisherIceRetry _iceRetry = new();
+    /// <summary>探测确认服务器开了快速线路后在后台预取的 ICE 配置（有效 5 分钟，避免收到切线请求后再走一次往返）。</summary>
+    private const long RealtimeIceCacheMs = 5 * 60_000;
+    private (long At, Task<RemoteRealtimeInfo?> Task)? _realtimeIcePrefetch;
     // 服务端每个远程会话只保留一份发布登记。换 peer 时让已提交的请求结束后再提交新的。
     private readonly SemaphoreSlim _publishGate = new(1, 1);
     /// <summary>第几次接通（发给控制端，它据此知道要重新拉流）。</summary>
@@ -272,6 +276,7 @@ public sealed partial class SessionRunner : ISessionHost
         _request = request;
         _desktop = new NormalDesktopGuard(request.Mode);
         _server = server;
+        _api = new ServerApi(server);
         _invoker = AgentTransport.CreateInvoker(new Uri(server.Url));
         _sourceFactory = sourceFactory;
         _validatedEncoders = validatedEncoders;
@@ -1008,22 +1013,37 @@ public sealed partial class SessionRunner : ISessionHost
         if (Environment.GetEnvironmentVariable(RealtimeSwitchVariable)?.Trim().ToLowerInvariant() is "off" or "0" or "false")
         {
             AgentLog.Info($"快速线路已用环境变量 {RealtimeSwitchVariable} 关闭，画面只走中继");
-            _realtimeProbed = true;
+            bool rejectPending;
+            lock (_lineGate)
+            {
+                _realtimeProbed = true;
+                rejectPending = _realtimePending;
+                _realtimePending = false;
+            }
+            if (rejectPending && _peer && !_cts.IsCancellationRequested)
+                Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
             return;
         }
+        var shouldStart = false;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            using var api = new ServerApi(_server);
-            // 只问有没有（采集线程在等这个结果）；真要接的时候再要 ICE 服务器
+            // 只问有没有（采集线程在等这个结果）；确认开了之后立刻在后台复用同一连接预取 ICE 凭据
             var asked = _clock.ElapsedMilliseconds;
-            var offered = await api.GetRealtimeAsync(Id, timeout.Token, withIce: false) is { Available: true };
+            var offered = await _api.GetRealtimeAsync(Id, timeout.Token, withIce: false) is { Available: true };
             AgentLog.Info($"服务器{(offered ? "开了" : "没开")}快速线路（问了 {_clock.ElapsedMilliseconds - asked} ms）");
             if (!offered) return;
             _realtimeOffered = true;
             // 采集线程等到了这个结果的话，第一份配置里就带着；没等到（超过 2 秒）才需要补发
             _resendConfig = true;
+            lock (_lineGate)
+            {
+                _realtimeProbed = true;
+                _realtimeIcePrefetch = (_clock.ElapsedMilliseconds, PrefetchRealtimeIceAsync(ct));
+                shouldStart = _realtimePending;
+                _realtimePending = false;
+            }
         }
         catch (Exception ex)
         {
@@ -1031,8 +1051,48 @@ public sealed partial class SessionRunner : ISessionHost
         }
         finally
         {
-            _realtimeProbed = true;
+            bool rejectPending;
+            lock (_lineGate)
+            {
+                _realtimeProbed = true;
+                rejectPending = !_realtimeOffered && _realtimePending;
+                _realtimePending = false;
+            }
+            if (rejectPending && _peer && !_cts.IsCancellationRequested)
+                Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
         }
+        if (shouldStart) StartRealtime();
+    }
+
+    private async Task<RemoteRealtimeInfo?> PrefetchRealtimeIceAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            return await _api.GetRealtimeAsync(Id, timeout.Token, withIce: true);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private async Task<RemoteRealtimeInfo?> GetRealtimeInfoAsync(CancellationToken ct)
+    {
+        (long At, Task<RemoteRealtimeInfo?> Task)? prefetched;
+        lock (_lineGate) prefetched = _realtimeIcePrefetch;
+        if (prefetched is { } cached && _clock.ElapsedMilliseconds - cached.At < RealtimeIceCacheMs)
+        {
+            var info = await cached.Task.WaitAsync(ct);
+            if (info is { Available: true }) return info;
+        }
+        var fresh = await _api.GetRealtimeAsync(Id, ct);
+        if (fresh is { Available: true })
+        {
+            lock (_lineGate) _realtimeIcePrefetch = (_clock.ElapsedMilliseconds, Task.FromResult<RemoteRealtimeInfo?>(fresh));
+        }
+        return fresh;
     }
 
     private void StartRealtime()
@@ -1048,12 +1108,18 @@ public sealed partial class SessionRunner : ISessionHost
                 return;
             }
             if (_openingLine is not null) return;
+            if (!_realtimeProbed)
+            {
+                _realtimePending = true;
+                return;
+            }
             if (!_realtimeOffered)
             {
                 Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
                 _telemetry?.OnLineFailed("服务器没有开快速线路");
                 return;
             }
+            _realtimePending = false;
             _openingLine = attempt = new PublisherOpening(_telemetry?.BeginPublisherAttempt());
         }
         AgentLog.Info("控制端要走快速线路，开始接通");
@@ -1073,8 +1139,7 @@ public sealed partial class SessionRunner : ISessionHost
         {
             timeout.Token.ThrowIfCancellationRequested();
             attempt.Telemetry?.Enter(SessionTelemetry.PublisherStage.IceConfig);
-            using var api = new ServerApi(_server);
-            var info = await api.GetRealtimeAsync(Id, timeout.Token);
+            var info = await GetRealtimeInfoAsync(timeout.Token);
             if (info is not { Available: true }) throw new PublisherStartupException("服务器没有开快速线路");
             servers = info.IceServers;
             bool relayOnly;
@@ -1120,7 +1185,7 @@ public sealed partial class SessionRunner : ISessionHost
                     if (_openingLine != attempt) return;
                     timeout.Token.ThrowIfCancellationRequested();
                     // 请求已经交给服务器以后，即便换了 peer 也等这次登记返回；本次总时限和会话关闭仍会终止等待。
-                    publish = api.PublishRealtimeAsync(Id, new RemoteRealtimePublishRequest(offer, publisher.Tracks), deadline.Token);
+                    publish = _api.PublishRealtimeAsync(Id, new RemoteRealtimePublishRequest(offer, publisher.Tracks), deadline.Token);
                 }
                 answer = await publish;
             }
@@ -1130,7 +1195,7 @@ public sealed partial class SessionRunner : ISessionHost
             attempt.Telemetry?.Enter(SessionTelemetry.PublisherStage.Handshake);
             publisher.SetAnswer(answer.Answer);
             stage = connecting;
-            await publisher.WaitConnectedAsync(LineConnectTimeout, timeout.Token);
+            await publisher.WaitConnectedAsync(PublisherIceRetry.ConnectTimeout(relayOnly, servers), timeout.Token);
 
             // 码率从中继那边估到的起步（至少是起步码率），之后按这条线路自己的情况调
             var line = new Line(publisher, new RealtimeRateController(MinKbps, _net.MaxKbps, Math.Max(StartKbps, _net.TargetKbps)), _clock.ElapsedMilliseconds);
@@ -1164,6 +1229,7 @@ public sealed partial class SessionRunner : ISessionHost
                 if (_openingLine != attempt || _cts.IsCancellationRequested) return;
                 attempt.Finish(SessionTelemetry.PublisherOutcome.Failed);
                 _openingLine = null;
+                _realtimeIcePrefetch = null;
                 var timedOut = ex is TimeoutException || ex is OperationCanceledException && deadline.IsCancellationRequested;
                 if (stage == connecting && timedOut && publisher?.IceChecksPending == true) _iceRetry.IceTimedOut(servers);
                 var detail = ex switch
@@ -1229,6 +1295,7 @@ public sealed partial class SessionRunner : ISessionHost
             _openingLine?.Finish(SessionTelemetry.PublisherOutcome.Cancelled);
             _openingLine?.Cancellation.Cancel();
             _openingLine = null;
+            _realtimePending = false;
             _iceRetry.Reset();
             line = _line;
             _line = null;
@@ -2467,8 +2534,7 @@ public sealed partial class SessionRunner : ISessionHost
     /// <summary>报一份。服务器不收（老版本服务器、这次会话已经不收了）时这次远程里不再报；网络、服务器出错照常抛。</summary>
     private async Task SendTelemetryAsync(AgentSessionTelemetry report, CancellationToken ct)
     {
-        using var api = new ServerApi(_server);
-        if (await api.PutSessionTelemetryAsync(Id, report, ct)) return;
+        if (await _api.PutSessionTelemetryAsync(Id, report, ct)) return;
         _telemetryStopped = true;
         AgentLog.Info("服务器不收这次远程的遥测（服务器是老版本，或者这次会话已经不收了），这次远程里不再报");
     }
@@ -2518,6 +2584,7 @@ public sealed partial class SessionRunner : ISessionHost
         if (_mediaTask is { } media) await Task.WhenAny(media, Task.Delay(3000));
         // 它自己有 3 秒的期限、不抛异常；多半在上面等线程的时候就报完了
         await telemetry;
+        _api.Dispose();
         Finish("stopped");
     }
 

@@ -68,10 +68,10 @@ public sealed class RealtimePublisher : IDisposable
         var config = new RTCConfiguration
         {
             iceTransportPolicy = relayOnly ? RTCIceTransportPolicy.relay : RTCIceTransportPolicy.all,
-            iceServers = [.. iceServers.SelectMany(s => s.Urls.Where(url => !relayOnly || PublisherIceRetry.IsTurn(url))
+            iceServers = [.. iceServers.SelectMany(s => s.Urls.Where(url => PublisherIceRetry.UseIceUrl(url, relayOnly))
                 .Select(url => new RTCIceServer { urls = url, username = s.Username, credential = s.Credential }))],
             // createOffer 即使不等外部 ICE 服务器，也会同步等本机网卡枚举。
-            X_GatherTimeoutMs = 1500,
+            X_GatherTimeoutMs = PublisherIceRetry.GatherTimeoutMs(relayOnly),
             bundlePolicy = RTCBundlePolicy.max_bundle,
             // 要用 SAVPF 这个 profile，对面才会发 NACK、PLI 这类反馈
             X_UseRtpFeedbackProfile = true,
@@ -158,7 +158,7 @@ public sealed class RealtimePublisher : IDisposable
         try
         {
             OnGathering(_pc.iceGatheringState);
-            try { await gathered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct); }
+            try { await gathered.Task.WaitAsync(TimeSpan.FromMilliseconds(PublisherIceRetry.GatherWaitMs(_relayOnly)), ct); }
             catch (TimeoutException) { /* 发已经收集到的候选 */ }
         }
         finally

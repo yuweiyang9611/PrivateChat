@@ -66,6 +66,11 @@ internal static partial class Installer
             }
             ObservedProcess first;
             try { first = new ObservedProcess(pid.Value); }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 5 && ProcessList.EnableDebugPrivilege())
+            {
+                try { first = new ObservedProcess(pid.Value); }
+                catch (Win32Exception) when (ServiceControl.ProcessId(Name) != pid) { throw new HandoverException(InstallerExit.ServiceStartFailed); }
+            }
             catch (Win32Exception) when (ServiceControl.ProcessId(Name) != pid) { throw new HandoverException(InstallerExit.ServiceStartFailed); }
             using var service = first;
             while (!listener.Connection.IsCompleted && !first.HasExited)

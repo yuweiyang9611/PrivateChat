@@ -4,7 +4,7 @@ import {
 } from './protocol'
 import { DesktopSeenTracker } from './desktopSeen'
 import { RemoteAudio } from './RemoteAudio'
-import { RemoteRealtime, pageVisible, realtimeSupported } from './RemoteRealtime'
+import { RemoteRealtime, pageVisible, realtimeSupported, type RealtimeInfo } from './RemoteRealtime'
 import { FrameRateGovernor } from './FrameRateGovernor'
 import type { ViewerState, ViewerTelemetry } from './viewerTelemetry'
 
@@ -105,8 +105,13 @@ export class RemoteClient {
   private realtimeGeneration = -1
   /** 已经让被控端去接快速线路，还在等它回话 */
   private realtimeAsked = false
+  /** 收到 peer: connected 时不等 VideoConfig 提前发出的快速线路请求，避免与编码器初始化串行 */
+  private realtimePreRequested = false
+  /** 若被控端抢在 VideoConfig 前就发布了快速线路，暂存代数等 applyTransport 立刻接手 */
+  private pendingRealtimeGeneration: number | null = null
   private realtimeFailures = 0
   private realtimeTimer: number | undefined
+  private realtimeInfoPrefetch: { at: number; promise: Promise<RealtimeInfo | null> } | null = null
   private reportTimer: number | undefined
   private line: LineState = 'relay'
   private fps = 0
@@ -229,6 +234,7 @@ export class RemoteClient {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close()
     this.decoder = null
     this.dropRealtime()
+    this.realtimeInfoPrefetch = null
     this.audio?.close()
     this.audio = null
   }
@@ -377,7 +383,14 @@ export class RemoteClient {
       this.requestRealtime()
       return
     }
-    if (this.line === 'relay') return
+    if (this.line === 'relay') {
+      if (this.realtimePreRequested) {
+        this.realtimePreRequested = false
+        this.pendingRealtimeGeneration = null
+        this.send(encode.setTransport(Transport.Relay))
+      }
+      return
+    }
     // 换到标准线路：收掉快速线路，中继这边从关键帧重新开始，声音也接回来
     this.dropRealtime()
     this.send(encode.setTransport(Transport.Relay))
@@ -399,8 +412,23 @@ export class RemoteClient {
     this.realtimeAsked = true
     this.telemetry?.startup.fastRequested(performance.now())
     if (this.realtimeFailures > 0) this.on.line?.('connecting')
-    this.send(encode.setTransport(Transport.Realtime))
+    const preRequested = this.realtimePreRequested
+    this.realtimePreRequested = false
+    if (!preRequested) this.send(encode.setTransport(Transport.Realtime))
+    this.prefetchRealtimeInfo()
     this.realtimeTimer = window.setTimeout(() => this.failRealtime('对方电脑没有回应'), REALTIME_REQUEST_TIMEOUT_MS)
+    if (this.pendingRealtimeGeneration !== null) {
+      const generation = this.pendingRealtimeGeneration
+      this.pendingRealtimeGeneration = null
+      this.pullRealtime(generation)
+    }
+  }
+
+  private prefetchRealtimeInfo(): void {
+    const now = performance.now()
+    if (this.realtimeInfoPrefetch && now - this.realtimeInfoPrefetch.at < 5 * 60_000) return
+    const prefetch = (RemoteRealtime as { prefetch?: (id: string) => Promise<RealtimeInfo | null> }).prefetch
+    if (prefetch) this.realtimeInfoPrefetch = { at: now, promise: prefetch(this.sessionId) }
   }
 
   /** 被控端说它发布好了（或者重新发布了）：去拉流 */
@@ -413,6 +441,9 @@ export class RemoteClient {
     this.dropRealtime(null)
     this.telemetry?.startup.pulling(performance.now())
     this.realtimeGeneration = generation
+    const cached = this.realtimeInfoPrefetch && performance.now() - this.realtimeInfoPrefetch.at < 5 * 60_000
+      ? this.realtimeInfoPrefetch.promise
+      : undefined
     const realtime = new RemoteRealtime(this.sessionId, (video, mediaMs, received, rtt) => {
       if (this.realtime === realtime) this.paint(video, mediaMs, received, rtt)
     }, {
@@ -435,7 +466,11 @@ export class RemoteClient {
         // 有个包怎么要都补不回来：浏览器自己要等满 3 秒才向对方要关键帧，这里经控制通道直接要
         if (this.realtime === realtime) this.requestKey()
       },
-    })
+      connected: () => {
+        // WebRTC 刚连上还没出首帧：直接经 WS 要一帧 IDR，不等浏览器 PLI 或 2 秒保活帧
+        if (this.realtime === realtime && !realtime.active) this.send(encode.requestKeyFrame())
+      },
+    }, cached)
     this.realtime = realtime
     void realtime.start()
   }
@@ -458,6 +493,7 @@ export class RemoteClient {
     // 用户已经切走了；或者这次失败已经算过了（两边各报一次）
     if (!this.onFastLine || (!this.realtime && !this.realtimeAsked)) return
     this.dropRealtime('failed')
+    this.realtimeInfoPrefetch = null
     if (tellAgent) this.send(encode.setTransport(Transport.Relay))
     this.realtimeFailures++
     const delay = REALTIME_RETRY_DELAYS_MS[this.realtimeFailures - 1]
@@ -478,6 +514,8 @@ export class RemoteClient {
     this.realtimeTimer = undefined
     window.clearInterval(this.reportTimer)
     this.realtimeAsked = false
+    this.realtimePreRequested = false
+    this.pendingRealtimeGeneration = null
     const realtime = this.realtime
     this.realtime = null
     this.realtimeGeneration = -1
@@ -537,7 +575,12 @@ export class RemoteClient {
         this.send(encode.maxFps(0))
         // 告诉它这边认得 Desktop 帧：对方电脑锁屏、弹出管理员确认时，它会说在哪种界面上、为什么停了（没说过的老页面只收到"已暂停"）。
         this.reportViewerFeatures()
-        // 要不要走快速线路等它的 VideoConfig 来了再说（里面有它支不支持）
+        // 不等被控端初始化编码器发出 VideoConfig，先提前发快速线路请求并预取 ICE，让建连与编码器初始化并行
+        if (this.wantRealtime && realtimeSupported() && pageVisible()) {
+          this.realtimePreRequested = true
+          this.send(encode.setTransport(Transport.Realtime))
+          this.prefetchRealtimeInfo()
+        }
       }
     } catch {
       // 不认识的文本消息
@@ -567,7 +610,15 @@ export class RemoteClient {
         this.applyTransport()
         return
       case 'transport':
-        if (f.state === TransportState.Realtime) this.pullRealtime(f.generation)
+        if (f.state === TransportState.Realtime) {
+          if (!this.onFastLine && this.wantRealtime && realtimeSupported() && this.realtimePreRequested) {
+            this.features |= Features.Realtime
+            this.pendingRealtimeGeneration = f.generation
+            this.applyTransport()
+          } else {
+            this.pullRealtime(f.generation)
+          }
+        }
         else if (f.state === TransportState.RealtimeFailed) this.failRealtime(f.detail || '对方电脑接不上快速线路', false)
         // Relay：被控端回应"改回中继"（这边切到了标准线路，或者刚告诉它这条线路断了），不用再做什么
         return

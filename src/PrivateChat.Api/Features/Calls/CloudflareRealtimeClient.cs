@@ -88,11 +88,47 @@ public sealed class CloudflareRealtimeException(int status, string? errorCode, s
 }
 
 /// <summary>
+/// Cloudflare TURN 短期凭据的内存缓存（默认凭据有效期 24 小时，服务端最多缓存 5 分钟；失败回退到 STUN 时不缓存）。
+/// 每个服务实例一份，避免跨测试污染；并发请求经单飞锁共享一次签发。
+/// </summary>
+public sealed class TurnIceCache
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private string? _key;
+    private DateTimeOffset _expiresAt;
+    private List<IceServer>? _servers;
+
+    public async Task<List<IceServer>> GetOrFetchAsync(string key, TimeSpan ttl, Func<CancellationToken, Task<List<IceServer>?>> fetch, Func<List<IceServer>> fallback, CancellationToken ct)
+    {
+        if (ttl <= TimeSpan.Zero) return await fetch(ct) ?? fallback();
+        if (TryRead(key) is { } hit) return hit;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (TryRead(key) is { } again) return again;
+            var fetched = await fetch(ct);
+            if (fetched is null) return fallback();
+            _key = key;
+            _servers = fetched;
+            _expiresAt = DateTimeOffset.UtcNow.Add(ttl);
+            return [.. fetched];
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private List<IceServer>? TryRead(string key) =>
+        _servers is { } cached && _key == key && DateTimeOffset.UtcNow < _expiresAt ? [.. cached] : null;
+}
+
+/// <summary>
 /// 封装 Cloudflare Realtime 的 REST 调用（App Secret 只在服务端）。
 /// 基址 https://rtc.live.cloudflare.com/v1；SFU：/apps/{appId}/...；TURN：/turn/keys/{keyId}/credentials/generate-ice-servers。
 /// HTTP 200 里仍可能带单条轨道的错误，调用方要逐条检查 Tracks[].ErrorCode。
 /// </summary>
-public sealed class CloudflareRealtimeClient(HttpClient http, IOptions<CloudflareRealtimeOptions> options, ILogger<CloudflareRealtimeClient> logger)
+public sealed class CloudflareRealtimeClient(HttpClient http, IOptions<CloudflareRealtimeOptions> options, ILogger<CloudflareRealtimeClient> logger, TurnIceCache? iceCache = null)
 {
     public const string PublicStun = "stun:stun.cloudflare.com:3478";
 
@@ -132,24 +168,37 @@ public sealed class CloudflareRealtimeClient(HttpClient http, IOptions<Cloudflar
 
     /// <summary>
     /// 为一次通话签发短期 TURN 凭据。没配 TURN 密钥或签发失败时只返回公共 STUN：多数网络下仍能通话。
-    /// 53 端口的地址浏览器会拦，去掉以免白等超时。
+    /// 53 端口的地址浏览器会拦，去掉以免白等超时。成功结果在服务端短缓存（最多 5 分钟），避免同一会话多次打外部接口。
     /// </summary>
-    public async Task<List<IceServer>> GenerateIceServersAsync(CancellationToken ct)
+    public Task<List<IceServer>> GenerateIceServersAsync(CancellationToken ct)
     {
-        if (!TurnConfigured) return [new IceServer([PublicStun])];
-        try
+        if (!TurnConfigured) return Task.FromResult<List<IceServer>>([new IceServer([PublicStun])]);
+        var cacheKey = $"{O.BaseUrl}|{O.TurnKeyId}|{O.TurnCredentialTtlSeconds}";
+        var ttl = TimeSpan.FromSeconds(Math.Clamp(O.TurnCredentialTtlSeconds / 2, 0, 300));
+        return iceCache is not null
+            ? iceCache.GetOrFetchAsync(cacheKey, ttl, FetchAsync, Fallback, ct)
+            : FetchOrFallbackAsync(ct);
+
+        static List<IceServer> Fallback() => [new IceServer([PublicStun])];
+
+        async Task<List<IceServer>> FetchOrFallbackAsync(CancellationToken token) => await FetchAsync(token) ?? Fallback();
+
+        async Task<List<IceServer>?> FetchAsync(CancellationToken token)
         {
-            var body = await SendAsync<IceServersResponse>(HttpMethod.Post,
-                $"{O.BaseUrl.TrimEnd('/')}/turn/keys/{O.TurnKeyId}/credentials/generate-ice-servers", O.TurnApiToken, new { ttl = O.TurnCredentialTtlSeconds }, ct);
-            return (body.IceServers ?? [])
-                .Select(s => s with { Urls = s.Urls.Where(u => !u.Contains(":53?") && !u.EndsWith(":53")).ToList() })
-                .Where(s => s.Urls.Count > 0)
-                .ToList();
-        }
-        catch (Exception ex) when (ex is CloudflareRealtimeException or HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
-        {
-            logger.LogWarning("签发 TURN 凭据失败，退回只用 STUN：{Message}", ex.Message);
-            return [new IceServer([PublicStun])];
+            try
+            {
+                var body = await SendAsync<IceServersResponse>(HttpMethod.Post,
+                    $"{O.BaseUrl.TrimEnd('/')}/turn/keys/{O.TurnKeyId}/credentials/generate-ice-servers", O.TurnApiToken, new { ttl = O.TurnCredentialTtlSeconds }, token);
+                return (body.IceServers ?? [])
+                    .Select(s => s with { Urls = s.Urls.Where(u => !u.Contains(":53?") && !u.EndsWith(":53")).ToList() })
+                    .Where(s => s.Urls.Count > 0)
+                    .ToList();
+            }
+            catch (Exception ex) when (ex is CloudflareRealtimeException or HttpRequestException or TaskCanceledException && !token.IsCancellationRequested)
+            {
+                logger.LogWarning("签发 TURN 凭据失败，退回只用 STUN：{Message}", ex.Message);
+                return null;
+            }
         }
     }
 

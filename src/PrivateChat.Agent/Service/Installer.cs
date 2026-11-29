@@ -60,8 +60,6 @@ internal static partial class Installer
     {
         var command = args[0];
         var elevated = ServiceControl.IsElevatedAdministrator();
-        // 提权后：打开 SeDebugPrivilege，好看清 SYSTEM 启动的远程协助进程（停服务后等它们退出）
-        if (elevated) ProcessList.EnableDebugPrivilege();
         if (args is ["--recover-install", var attempt] && Guid.TryParseExact(attempt, "N", out var id))
         {
             if (!elevated) return InstallerExit.NotElevated;
@@ -239,7 +237,6 @@ internal static partial class Installer
             journal.ChangingImage = true;
             journal.Save();
             SafeDirectory.Replace(journal.Copy, exe);
-            RemoveDownloadMark(exe);
             VerifyVersion(exe);
             if (previous.Registered)
             {
@@ -484,21 +481,6 @@ internal static partial class Installer
         }
     }
 
-    private static void RemoveDownloadMark(string path)
-    {
-        try
-        {
-            if (Native.DeleteFileW(path + ":Zone.Identifier")) AgentLog.Info("已去掉程序副本的下载标记");
-            else
-            {
-                var error = Marshal.GetLastPInvokeError();
-                if (error == 2) AgentLog.Info("程序副本没有下载标记");
-                else AgentLog.Warn($"没能去掉程序副本的下载标记：{new Win32Exception(error).Message}");
-            }
-        }
-        catch (Exception ex) { AgentLog.Warn($"没能去掉程序副本的下载标记：{ex.Message}"); }
-    }
-
     internal const string PerUserNotice = "这台电脑上按用户运行的远程协助会被关掉，装好后在网页上是一台新设备，要重新输设备码（原来那台可以移除）。"
         + "想沿用原来的设备，请点「取消」，改从那份程序的托盘菜单里选「装成系统服务…」。";
 
@@ -512,7 +494,10 @@ internal static partial class Installer
             foreach (var entry in ProcessList.Named("PrivateChat.Agent"))
             {
                 if (entry.Pid == Environment.ProcessId) continue;
-                if (ProcessList.Inspect(entry.Pid) is not { } process || process.OwnerSid is null || process.OwnerSid == SafeDirectoryRules.System) continue;
+                (string? Image, string? CommandLine, string? OwnerSid)? details;
+                try { details = ProcessList.Inspect(entry.Pid); }
+                catch (Win32Exception) { continue; }
+                if (details is not { } process || process.OwnerSid is null || process.OwnerSid == SafeDirectoryRules.System) continue;
                 var mode = System.Text.RegularExpressions.Regex.Match(process.CommandLine ?? "", @"^\s*(?:""[^""]*""|\S+)\s+(--[\w-]+)").Groups[1].Value;
                 if (mode is "" or "--autostart") return true;
             }
@@ -698,7 +683,6 @@ internal static partial class Installer
     {
         public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)] public static extern bool DeleteFileW(string path);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern bool MoveFileExW(string existing, string? newName, int flags);
     }
 }
