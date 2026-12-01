@@ -1,7 +1,9 @@
 using System.Net;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Auth;
+using PrivateChat.Api.Features.Chat;
 using PrivateChat.Api.Features.Family;
 
 namespace PrivateChat.Api.Tests.Integration;
@@ -162,26 +164,28 @@ public class FamilyTests
     {
         await using var x = await SetupAsync();
 
-        async Task<TaskCompletionSource> ConnectedAsync()
+        static Task WhenClosed(HubListener listener)
         {
-            var listener = await x.App.ConnectHubAsync("bob");
             var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             listener.Connection.Closed += _ => { closed.TrySetResult(); return Task.CompletedTask; };
-            return closed;
+            return closed.Task;
         }
 
         // 改名字不用断
-        var closed = await ConnectedAsync();
+        await using var first = await x.App.ConnectHubAsync("bob");
+        var closed = WhenClosed(first);
         (await x.Admin.PatchJsonAsync($"/api/family/members/{x.Bob.Id}", new { displayName = "爸爸" })).EnsureSuccessStatusCode();
-        Assert.False(await Task.WhenAny(closed.Task, Task.Delay(500)) == closed.Task);
+        await first.Connection.InvokeAsync<SyncResultDto>("Sync", new Dictionary<Guid, long>()).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(closed.IsCompleted);
 
         // 改角色：连接上记的还是旧角色，掐断让它重连
         (await x.Admin.PatchJsonAsync($"/api/family/members/{x.Bob.Id}", new { role = "Child" })).EnsureSuccessStatusCode();
-        await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await closed.WaitAsync(TimeSpan.FromSeconds(10));
 
-        closed = await ConnectedAsync();
+        await using var second = await x.App.ConnectHubAsync("bob");
+        closed = WhenClosed(second);
         (await x.Admin.PatchJsonAsync($"/api/family/members/{x.Bob.Id}", new { disabled = true })).EnsureSuccessStatusCode();
-        await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await closed.WaitAsync(TimeSpan.FromSeconds(10));
         // 重连也连不上了
         await Assert.ThrowsAnyAsync<Exception>(() => x.App.ConnectHubAsync("bob"));
     }

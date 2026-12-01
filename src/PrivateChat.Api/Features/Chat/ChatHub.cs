@@ -41,17 +41,25 @@ public static class ChatEvents
 public sealed class PresenceTracker
 {
     private readonly Dictionary<Guid, HashSet<string>> _connections = new();
-    /// <summary>每条连接怎么掐断（HubCallerContext.Abort）。</summary>
-    private readonly Dictionary<string, Action> _aborts = new();
+    // 包括正在初始化、尚未宣布在线的连接。
+    private readonly Dictionary<Guid, Dictionary<string, Action>> _aborts = new();
     private readonly Lock _lock = new();
 
-    public bool Connected(Guid userId, string connectionId, Action? abort = null)
+    public void Register(Guid userId, string connectionId, Action abort)
+    {
+        lock (_lock)
+        {
+            if (!_aborts.TryGetValue(userId, out var callbacks)) _aborts[userId] = callbacks = [];
+            callbacks.Add(connectionId, abort);
+        }
+    }
+
+    public bool Connected(Guid userId, string connectionId)
     {
         lock (_lock)
         {
             if (!_connections.TryGetValue(userId, out var set)) _connections[userId] = set = [];
             set.Add(connectionId);
-            if (abort is not null) _aborts[connectionId] = abort;
             return set.Count == 1;
         }
     }
@@ -65,9 +73,7 @@ public sealed class PresenceTracker
         List<Action> aborts;
         lock (_lock)
         {
-            aborts = _connections.TryGetValue(userId, out var set)
-                ? set.Select(id => _aborts.GetValueOrDefault(id)).OfType<Action>().ToList()
-                : [];
+            aborts = _aborts.TryGetValue(userId, out var callbacks) ? [.. callbacks.Values] : [];
         }
         foreach (var abort in aborts) abort();
     }
@@ -76,7 +82,11 @@ public sealed class PresenceTracker
     {
         lock (_lock)
         {
-            _aborts.Remove(connectionId);
+            if (_aborts.TryGetValue(userId, out var callbacks))
+            {
+                callbacks.Remove(connectionId);
+                if (callbacks.Count == 0) _aborts.Remove(userId);
+            }
             if (!_connections.TryGetValue(userId, out var set)) return false;
             set.Remove(connectionId);
             if (set.Count > 0) return false;
@@ -99,14 +109,34 @@ public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTr
 {
     public override async Task OnConnectedAsync()
     {
-        var userId = Context.User!.UserId();
-        await Groups.AddToGroupAsync(Context.ConnectionId, ChatEvents.UserGroup(userId));
-        var convs = await db.ConversationMembers.Where(m => m.UserId == userId).Select(m => m.ConversationId).ToListAsync();
-        foreach (var c in convs) await Groups.AddToGroupAsync(Context.ConnectionId, ChatEvents.ConversationGroup(c));
+        var user = Context.User!;
+        var userId = user.UserId();
+        var role = user.Role();
+        var id = Context.ConnectionId;
+        var ct = Context.ConnectionAborted;
+        // 先登记回调，再核对握手时的身份。更早提交的成员变更由查询发现，更晚的由 Kick 通知。
+        presence.Register(userId, id, Context.Abort);
+        try
+        {
+            if (!await db.Users.AnyAsync(u => u.Id == userId && u.DisabledAt == null && u.Role == role, ct))
+            {
+                Context.Abort();
+                presence.Disconnected(userId, id);
+                return;
+            }
+            await Groups.AddToGroupAsync(id, ChatEvents.UserGroup(userId), ct);
+            var convs = await db.ConversationMembers.Where(m => m.UserId == userId).Select(m => m.ConversationId).ToListAsync(ct);
+            foreach (var c in convs) await Groups.AddToGroupAsync(id, ChatEvents.ConversationGroup(c), ct);
 
-        if (presence.Connected(userId, Context.ConnectionId, Context.Abort))
-            await Clients.Others.SendAsync(ChatEvents.Presence, new { userId, online = true, lastSeenAt = (DateTimeOffset?)null });
-        await base.OnConnectedAsync();
+            if (presence.Connected(userId, id))
+                await Clients.Others.SendAsync(ChatEvents.Presence, new { userId, online = true, lastSeenAt = (DateTimeOffset?)null }, ct);
+            await base.OnConnectedAsync();
+        }
+        catch
+        {
+            presence.Disconnected(userId, id);
+            throw;
+        }
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)
