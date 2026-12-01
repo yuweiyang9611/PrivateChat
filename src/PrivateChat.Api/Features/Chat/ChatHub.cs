@@ -165,4 +165,7 @@ public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTr
             return new SyncResultDto([], []);
         }
     }
+
+    public Task<RecallPageDto> SyncRecalls(Guid afterId) =>
+        messages.RecallsAsync(Context.User!.UserId(), afterId, Context.ConnectionAborted);
 }

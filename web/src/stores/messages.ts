@@ -157,6 +157,16 @@ export const useMessagesStore = defineStore('messages', () => {
   const outboxCount = ref(0)
   /** 离线时读过的会话：连上后补发已读；存 localStorage，App 被系统杀掉也不丢 */
   const pendingReads = loadPendingReads()
+  // 分页补拉中再次断线时要回到缺口；期间收到的实时消息可能已经把列表最大 seq 推过缺口。
+  const interruptedCatchUp = new Map<string, number>()
+  const recalledIds = new Set<string>()
+  const recalledFields = { deleted: true, body: null, payload: null, attachments: [] }
+
+  // 撤回不可逆。分页响应或缩略图更新可能在撤回通知之后才到。
+  function respectRecall<T extends MessageDto>(m: T): T {
+    if (m.deleted) recalledIds.add(m.id)
+    return !m.deleted && recalledIds.has(m.id) ? { ...m, ...recalledFields } : m
+  }
   /** 上传因网络问题中断后，过一会儿再试一次（连着的话） */
   let retryTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -173,7 +183,7 @@ export const useMessagesStore = defineStore('messages', () => {
     const result: Record<string, number> = {}
     for (const [cid, msgs] of Object.entries(byConversation.value)) {
       const confirmed = msgs.filter((m) => m.status !== 'pending' && m.status !== 'failed')
-      if (confirmed.length) result[cid] = confirmed[confirmed.length - 1]!.seq
+      if (confirmed.length) result[cid] = interruptedCatchUp.get(cid) ?? confirmed[confirmed.length - 1]!.seq
     }
     return result
   }
@@ -188,7 +198,7 @@ export const useMessagesStore = defineStore('messages', () => {
   /** 先读 IndexedDB 秒开（含发件箱里未发出的），再拉最新一页；离线时只用本地 */
   async function load(conversationId: string, limit = PAGE): Promise<void> {
     const cached = await db.messages.where('[conversationId+seq]').between([conversationId, 0], [conversationId, Infinity]).toArray()
-    if (cached.length) upsertMany(list(conversationId), cached)
+    if (cached.length) upsertMany(list(conversationId), cached.map(respectRecall))
     restoreEntries(await db.outbox.where('conversationId').equals(conversationId).toArray())
     try {
       const { data } = await api.GET('/api/conversations/{conversationId}/messages', {
@@ -201,6 +211,38 @@ export const useMessagesStore = defineStore('messages', () => {
       }
     } catch {
       // 离线 / 服务器不可达：沿用本地缓存，连上后 Sync 会补齐
+    }
+  }
+
+  /** Sync 放不下时，沿原来读到的 seq 往后补到末页。首次打开只需要最新一页。 */
+  async function catchUp(conversationId: string, afterSeq: number): Promise<void> {
+    if (!afterSeq) {
+      await load(conversationId)
+      return
+    }
+    interruptedCatchUp.set(conversationId, afterSeq)
+    for (;;) {
+      const { data } = await api.GET('/api/conversations/{conversationId}/messages', {
+        params: { path: { conversationId }, query: { afterSeq, limit: 200 } },
+      })
+      // afterSeq 的下一页按 seq 倒序返回，第一条就是下次接着取的位置。
+      const latest = data?.[0]?.seq
+      if (!data) return
+      if (!data.length) break
+      if (latest === undefined || latest <= afterSeq) return
+      await applyIncoming(data)
+      afterSeq = latest
+      interruptedCatchUp.set(conversationId, latest)
+      if (data.length < 200) break
+    }
+    interruptedCatchUp.delete(conversationId)
+  }
+
+  /** 上次分页时断线，剩余部分已能装进这次 Sync；收到整段后才放开本地补拉位置。 */
+  async function applySynced(messages: MessageDto[], requested: Record<string, number>, needFullReload: string[]): Promise<void> {
+    await applyIncoming(messages)
+    for (const [cid, seq] of interruptedCatchUp) {
+      if (requested[cid] === seq && !needFullReload.includes(cid)) interruptedCatchUp.delete(cid)
     }
   }
 
@@ -279,6 +321,7 @@ export const useMessagesStore = defineStore('messages', () => {
   /** 服务端来的消息（实时、Sync、分页、发送回执）统一走这里：替换 pending、写缓存、清发件箱、更新会话摘要 */
   async function applyIncoming(messages: MessageDto[], opts: { bumpBlobs?: boolean } = {}): Promise<void> {
     if (!messages.length) return
+    messages = messages.map(respectRecall)
     const conversations = useConversationsStore()
     const me = useSessionStore().user?.id
     const byConv = new Map<string, LocalMessage[]>()
@@ -314,6 +357,7 @@ export const useMessagesStore = defineStore('messages', () => {
    * 附件 blob 版本照样 +1，让还开着的 img 重新取图。
    */
   async function applyUpdated(m: MessageDto): Promise<void> {
+    m = respectRecall(m)
     for (const a of m.attachments) blobVersion.value[a.blobId] = (blobVersion.value[a.blobId] ?? 0) + 1
     const msgs = byConversation.value[m.conversationId]
     const idx = msgs ? msgs.findIndex((x) => x.id === m.id) : -1
@@ -676,20 +720,24 @@ export const useMessagesStore = defineStore('messages', () => {
     await db.messages.update(m.id, { reactions: e.reactions })
   }
 
-  async function markDeleted(e: MessageDeletedEvent): Promise<void> {
-    const m = find(e.conversationId, e.messageId)
-    if (!m) return
-    m.deleted = true
-    m.body = null
-    m.payload = null
-    m.attachments = []
-    await db.messages.update(m.id, { deleted: true, body: null, payload: null, attachments: [] })
+  async function applyRecalls(events: MessageDeletedEvent[]): Promise<void> {
     const conversations = useConversationsStore()
-    const c = conversations.byId(e.conversationId)
-    if (c && c.lastSeq === e.seq) {
-      c.lastMessagePreview = previewOf(m)
-      conversations.touch(c.id)
+    for (const e of events) {
+      recalledIds.add(e.messageId)
+      const m = byConversation.value[e.conversationId]?.find(x => x.id === e.messageId)
+      if (m) Object.assign(m, recalledFields)
+      const c = conversations.byId(e.conversationId)
+      if (c && c.lastSeq === e.seq) {
+        c.lastMessagePreview = '[已撤回]'
+        conversations.touch(c.id)
+      }
     }
+    // 未打开的会话也可能有离线缓存；bulkUpdate 不会为本机没有的消息建记录。
+    if (events.length) await db.messages.bulkUpdate(events.map(e => ({ key: e.messageId, changes: recalledFields }))).catch(() => undefined)
+  }
+
+  function markDeleted(e: MessageDeletedEvent): Promise<void> {
+    return applyRecalls([e])
   }
 
   /** 撤回：服务端会向会话广播 MessageDeleted（含自己）。离线 / 超时 / 无权限返回 false */
@@ -705,7 +753,7 @@ export const useMessagesStore = defineStore('messages', () => {
 
   return {
     byConversation, blobVersion, hasMore, loadingOlder, outboxCount,
-    list, lastSeqs, load, loadOlder, ensureSeq, fillGap, applyIncoming, applyUpdated,
+    list, lastSeqs, load, loadOlder, catchUp, ensureSeq, fillGap, applyIncoming, applySynced, applyUpdated, applyRecalls,
     sendText, sendFiles, sendVoice, retry, cancel, restoreOutbox, flushOutbox,
     read, flushPendingReads, toggleReaction, applyReactions, markDeleted, recall,
   }

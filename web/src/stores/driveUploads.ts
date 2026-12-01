@@ -18,6 +18,7 @@ export interface UploadItem {
   progress: number
   error?: string
   handle?: UploadHandle
+  blobId?: string
 }
 
 /** 同时传两个：手机上行带宽有限，多开反而更慢 */
@@ -57,7 +58,12 @@ export const useDriveUploadsStore = defineStore('driveUploads', () => {
     while (active.value < MAX_PARALLEL) {
       const next = items.value.find((i) => i.status === 'queued')
       if (!next) return
-      void start(next.id)
+      if (next.handle) {
+        next.status = 'uploading'
+        next.handle.resume()
+      } else {
+        void start(next.id)
+      }
     }
   }
 
@@ -83,24 +89,27 @@ export const useDriveUploadsStore = defineStore('driveUploads', () => {
   async function start(id: string): Promise<void> {
     const item = find(id)
     if (!item) return
-    item.status = 'uploading'
     item.error = undefined
-    const handle = uploadFile(item.file, { onProgress: progressWriter(item) })
-    item.handle = markRaw(handle)
     try {
-      const blobId = await handle.done
-      const it = find(id)
-      if (!it) return // 已取消
-      it.status = 'registering'
+      if (!item.blobId) {
+        item.status = 'uploading'
+        const handle = uploadFile(item.file, { onProgress: progressWriter(item) })
+        item.handle = markRaw(handle)
+        item.blobId = await handle.done
+        // 暂停时秒传或最后一片仍可能成功；等用户恢复且队列有空位再登记。
+        if (find(id)?.status !== 'uploading') return
+      }
+      item.status = 'registering'
       const drive = useDriveStore()
       // 登记完就让出名额：不等整页刷新（几千个文件时每个都刷一遍是 N²），目录交给合并刷新
-      await drive.addFile(it.spaceId, it.parentId, blobId, it.name, { refresh: false })
-      it.status = 'done'
-      it.progress = 1
-      drive.onChanged({ spaceId: it.spaceId, parentId: it.parentId })
+      await drive.addFile(item.spaceId, item.parentId, item.blobId, item.name, { refresh: false, clientRequestId: id })
+      item.status = 'done'
+      item.progress = 1
+      drive.onChanged({ spaceId: item.spaceId, parentId: item.parentId })
     } catch (e) {
       const it = find(id)
       if (!it) return
+      if (e instanceof DriveError && e.status === 404) it.blobId = undefined
       if (!isOnline()) {
         // 断网：回到队列，联网后从断点继续
         it.status = 'queued'
@@ -130,13 +139,8 @@ export const useDriveUploadsStore = defineStore('driveUploads', () => {
   function resume(id: string): void {
     const it = find(id)
     if (!it || it.status !== 'paused') return
-    if (it.handle) {
-      it.status = 'uploading'
-      it.handle.resume()
-    } else {
-      it.status = 'queued'
-      pump()
-    }
+    it.status = 'queued'
+    pump()
   }
 
   function retry(id: string): void {

@@ -34,8 +34,8 @@ class AgentSocket {
     this.frames.push(Array.from(frame))
     if (frame[0] === FrameType.SetTransport) this.transports.push(frame[1]!)
   }
-  config() {
-    this.onmessage?.({ data: Uint8Array.of(FrameType.VideoConfig, 1, 128, 2, 224, 1, 30, 0, Features.Realtime).buffer })
+  config(features: number = Features.Realtime) {
+    this.onmessage?.({ data: Uint8Array.of(FrameType.VideoConfig, 1, 128, 2, 224, 1, 30, 0, features).buffer })
   }
   fail() {
     this.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.RealtimeFailed, 0).buffer })
@@ -48,11 +48,7 @@ let agent: AgentSocket
 const line = vi.fn()
 const desktop = vi.fn()
 const desktopSeen = vi.fn()
-beforeEach(() => {
-  vi.useFakeTimers()
-  Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', { configurable: true, value: vi.fn() })
-  vi.stubGlobal('WebSocket', AgentSocket)
-  vi.stubGlobal('RTCPeerConnection', class {})
+function connectBeforeVideoConfig(): void {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
@@ -61,6 +57,14 @@ beforeEach(() => {
   client.connect()
   agent = AgentSocket.current
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', { configurable: true, value: vi.fn() })
+  vi.stubGlobal('WebSocket', AgentSocket)
+  vi.stubGlobal('RTCPeerConnection', class {})
+  connectBeforeVideoConfig()
   agent.config()
 })
 
@@ -253,22 +257,58 @@ it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），�
 })
 
 it('不等 VideoConfig 就提前发快速线路请求，收到 config 不重复发；被控端抢先就绪时立刻拉流并在连上后要首帧关键帧', () => {
-  const canvas = document.createElement('canvas')
-  Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
-  const fresh = new RemoteClient('early', canvas, { line })
-  fresh.setTransport(true)
-  fresh.connect()
-  const sock = AgentSocket.current
-  sock.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
-  expect(sock.transports).toEqual([Transport.Realtime])
+  client.close()
+  connectBeforeVideoConfig()
+  expect(agent.transports).toEqual([Transport.Realtime])
   // 被控端在 VideoConfig 之前就把快速线路发布好了：立刻拉流，不再重复发 SetTransport
-  sock.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
-  expect(sock.transports).toEqual([Transport.Realtime])
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+  expect(agent.transports).toEqual([Transport.Realtime])
   expect(realtimeStarts).toBe(1)
-  sock.frames.length = 0
+  agent.frames.length = 0
   lastRealtimeEvents?.connected?.()
-  expect(sock.frames).toEqual([[FrameType.RequestKeyFrame]])
-  sock.config()
-  expect(sock.transports).toEqual([Transport.Realtime])
-  fresh.close()
+  expect(agent.frames).toEqual([[FrameType.RequestKeyFrame]])
+  agent.config()
+  expect(agent.transports).toEqual([Transport.Realtime])
+})
+
+it('提前请求的等待时间从实际发送算起，收到视频配置继续计时', () => {
+  client.close()
+  connectBeforeVideoConfig()
+  vi.advanceTimersByTime(1500)
+  agent.config()
+  vi.advanceTimersByTime(500)
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+  expect(telemetry.startup.snapshot(performance.now())?.attempts).toEqual([
+    expect.objectContaining({ attempt: 1, publisherWaitMs: 2000, totalMs: 2000 }),
+  ])
+})
+
+it.each([100, 500])('配置延迟 %d ms，提前收到的失败按退避重试', (configDelay) => {
+  client.close()
+  connectBeforeVideoConfig()
+  vi.advanceTimersByTime(50)
+  agent.fail()
+  vi.advanceTimersByTime(configDelay)
+  agent.config()
+  if (configDelay < 300) {
+    expect(agent.transports).toEqual([Transport.Realtime])
+    vi.advanceTimersByTime(300 - configDelay)
+  }
+  expect(agent.transports).toEqual([Transport.Realtime, Transport.Realtime])
+  expect(telemetry.startup.snapshot(performance.now())?.attempts).toEqual([
+    expect.objectContaining({ attempt: 1, outcome: 'failed', totalMs: 50 }),
+    expect.objectContaining({ attempt: 2, outcome: 'pending' }),
+  ])
+})
+
+it('旧被控端的配置不支持快速线路，取消提前请求和超时', () => {
+  client.close()
+  connectBeforeVideoConfig()
+  vi.advanceTimersByTime(100)
+  agent.config(0)
+  vi.advanceTimersByTime(31_000)
+  expect(agent.transports).toEqual([Transport.Realtime, Transport.Relay])
+  expect(telemetry.startup.snapshot(performance.now())?.attempts).toEqual([
+    expect.objectContaining({ attempt: 1, outcome: 'cancelled', totalMs: 100 }),
+  ])
 })

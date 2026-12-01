@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { api } from '@/api/client'
 import { callsApi, isReplaced, type CallConfigDto, type CallDto, type CallType, type ParticipantDto } from '@/features/calls/api'
 import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type RemoteTrackRef, type TrackKind } from '@/features/calls/rtc/RealtimeSession'
@@ -77,6 +77,7 @@ export const useCallsStore = defineStore('calls', () => {
   let mic: MediaStreamTrack | null = null
   let cam: MediaStreamTrack | null = null
   let screen: MediaStreamTrack | null = null
+  let pickingScreenFor: CurrentCall | null = null
   let placeholder: PlaceholderVideo | null = null
   let facing: Facing = 'user'
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -106,6 +107,19 @@ export const useCallsStore = defineStore('calls', () => {
   }
 
   const me = (): string | undefined => useSessionStore().user?.id
+  let identityRevision = 0
+  watch(me, (_, previous) => {
+    identityRevision++
+    if (!previous) return
+    // 身份失效或切换时，通话界面会卸载，独立于登录连接的媒体也必须马上释放。
+    calls.value = {}
+    clearIncoming()
+    dismissed.clear()
+    finish()
+    entering.value = starting.value = false
+    config.value = null
+    notice.value = null
+  }, { flush: 'sync' })
   const enabled = computed(() => !!config.value?.enabled)
   const incoming = computed(() => (incomingId.value ? calls.value[incomingId.value] ?? null : null))
   const currentCall = computed(() => (current.value ? calls.value[current.value.callId] ?? null : null))
@@ -135,19 +149,27 @@ export const useCallsStore = defineStore('calls', () => {
 
   /** 登录后调用一次 */
   async function init(): Promise<void> {
+    const identity = identityRevision
     try {
-      config.value = await callsApi.config()
+      const result = await callsApi.config()
+      if (identity !== identityRevision) return
+      config.value = result
     } catch {
       // 离线启动：连上后 refresh 里再取
     }
-    await refresh()
+    if (identity === identityRevision) await refresh()
   }
 
   /** 每次连上（含重连）、手机切回前台：和服务器对一遍进行中的通话、会议室和我自己的通话 */
   async function refresh(): Promise<void> {
+    if (!me()) return
+    const identity = identityRevision
     try {
-      config.value ??= await callsApi.config()
+      const settings = config.value ?? await callsApi.config()
+      if (identity !== identityRevision) return
+      config.value = settings
       const [active, roomList] = await Promise.all([callsApi.active(), callsApi.rooms()])
+      if (identity !== identityRevision) return
       const next: Record<string, CallDto> = {}
       for (const c of [...active, ...roomList]) next[c.id] = c
       // 我正在其中的通话可能不在列表里（刚结束）：留给下面的对账处理
@@ -155,7 +177,7 @@ export const useCallsStore = defineStore('calls', () => {
       if (cur && !next[cur.callId] && calls.value[cur.callId]) next[cur.callId] = calls.value[cur.callId]!
       calls.value = next
 
-      if (incomingId.value && !isRinging(next[incomingId.value])) clearIncoming()
+      if (incomingId.value && (!next[incomingId.value] || !shouldRing(next[incomingId.value]!))) clearIncoming()
       const ringing = active.find((c) => shouldRing(c))
       if (ringing && !incomingId.value) ring(ringing)
       if (cur) await reconcileCurrent()
@@ -174,7 +196,7 @@ export const useCallsStore = defineStore('calls', () => {
 
   function shouldRing(c: CallDto): boolean {
     const uid = me()
-    if (!isRinging(c) || c.startedBy === uid || dismissed.has(c.id) || current.value?.callId === c.id) return false
+    if (!uid || !isRinging(c) || c.startedBy === uid || dismissed.has(c.id) || c.declinedUserIds?.includes(uid) || current.value?.callId === c.id) return false
     if (c.participants.some((p) => p.userId === uid)) return false
     // 静音的会话不响铃（聊天页里仍然能看到"加入通话"）
     const muted = c.conversationId ? useConversationsStore().byId(c.conversationId)?.mutedUntil : null
@@ -198,6 +220,8 @@ export const useCallsStore = defineStore('calls', () => {
     clearTimeout(ringTimer)
     closeCallNotifications(id)
     if (current.value?.phase !== 'outgoing') stopRingtone()
+    const next = Object.values(calls.value).find((c) => c.id !== id && shouldRing(c))
+    if (next) ring(next)
   }
 
   /** 这台设备上还挂着的这通通话的系统通知（带接听 / 拒绝按钮的那条）一并收掉 */
@@ -212,11 +236,13 @@ export const useCallsStore = defineStore('calls', () => {
   // ---------------------------------------------------------------- SignalR 事件
 
   function onIncomingCall(c: CallDto): void {
+    if (!me()) return
     calls.value[c.id] = c
     if (shouldRing(c) && !incomingId.value) ring(c)
   }
 
   function onCallUpdated(c: CallDto): void {
+    if (!me()) return
     const cur = current.value
     if (c.endedAt) {
       if (incomingId.value === c.id) clearIncoming()
@@ -309,27 +335,30 @@ export const useCallsStore = defineStore('calls', () => {
   /** 在会话里发起通话（已有进行中的就加入它） */
   async function startCall(conversationId: string, type: CallType): Promise<boolean> {
     if (!ensureUsable() || busy.value) return false
+    const identity = identityRevision
     starting.value = true
     try {
       return await startIn(conversationId, type)
     } finally {
-      starting.value = false
+      if (identity === identityRevision) starting.value = false
     }
   }
 
   async function startIn(conversationId: string, type: CallType): Promise<boolean> {
+    const identity = identityRevision
     let started: { call: CallDto; created: boolean }
     try {
       started = await callsApi.start(conversationId, type)
     } catch (e) {
-      notify(failureKey(e), 'error')
+      if (identity === identityRevision) notify(failureKey(e), 'error')
       return false
     }
+    if (identity !== identityRevision) return false
     const { call, created } = started
     calls.value[call.id] = call
     const ok = await enter(call.id, call.type !== 'Audio')
     // 这次新建的通话自己却没能进去（没有麦克风、加入失败）：取消掉，别让对方空响、接起来是一通没人的电话
-    if (!ok && created && current.value?.callId !== call.id) {
+    if (!ok && identity === identityRevision && created && current.value?.callId !== call.id) {
       log('发起后自己没能进入，取消这通通话')
       void callsApi.end(call.id, true).catch(() => undefined)
     }
@@ -339,18 +368,21 @@ export const useCallsStore = defineStore('calls', () => {
   /** 给某个家人打电话：单聊不存在就先建 */
   async function callMember(userId: string, type: CallType): Promise<boolean> {
     if (!ensureUsable() || busy.value) return false
+    const identity = identityRevision
     starting.value = true
     try {
       const { data } = await api.POST('/api/conversations', { body: { type: 'Direct', title: null, memberIds: [userId] } })
+      if (identity !== identityRevision) return false
       if (!data) throw new Error('no conversation')
       const conversations = useConversationsStore()
       if (!conversations.byId(data.id)) await conversations.load()
+      if (identity !== identityRevision) return false
       return await startIn(data.id, type)
     } catch {
-      notify('calls.startFailed', 'error')
+      if (identity === identityRevision) notify('calls.startFailed', 'error')
       return false
     } finally {
-      starting.value = false
+      if (identity === identityRevision) starting.value = false
     }
   }
 
@@ -377,13 +409,15 @@ export const useCallsStore = defineStore('calls', () => {
 
   /** 从通知点进来（?call=…）：还在响就弹来电，点的是"接听"就直接接 */
   async function openFromLink(callId: string, action?: string): Promise<void> {
-    if (current.value?.callId === callId) return
+    if (!me() || current.value?.callId === callId) return
+    const identity = identityRevision
     let c: CallDto
     try {
       c = await callsApi.get(callId)
     } catch {
       return
     }
+    if (identity !== identityRevision) return
     if (c.endedAt) {
       notify('calls.alreadyEnded')
       return
@@ -398,6 +432,7 @@ export const useCallsStore = defineStore('calls', () => {
   }
 
   function ensureUsable(): boolean {
+    if (!me()) return false
     if (!callsSupported()) {
       notify('calls.unsupported', 'warning')
       return false
@@ -427,32 +462,46 @@ export const useCallsStore = defineStore('calls', () => {
       current.value.minimized = false
       return true
     }
+    const identity = identityRevision
     entering.value = true
     // 明确点了接听 / 加入：之前的拒接不算数；之后再点拒接（dismissed 里又有了它）就中止这次进入
     dismissed.delete(callId)
     try {
       if (current.value) await hangup()
+      if (identity !== identityRevision) return false
       const gen = ++generation
       // 点了接听：铃先停；弹窗留到真正进入为止（麦克风没给权限时还能再点一次或拒接）
       if (incomingId.value === callId) stopRingtone()
 
       try {
-        mic = await getMicrophone()
+        const acquired = await getMicrophone()
+        if (gen !== generation || dismissed.has(callId)) {
+          stopTrack(acquired)
+          return false
+        }
+        mic = acquired
         watchCapture(mic, 'Audio')
       } catch (e) {
+        if (gen !== generation) return false
         const why = mediaFailure(e)
         notify(why === 'denied' ? 'calls.micDenied' : why === 'not-found' ? 'calls.micMissing' : 'calls.micFailed', 'error')
         return false
       }
       if (video) {
         try {
-          cam = await getCamera(facing)
+          const acquired = await getCamera(facing)
+          if (gen !== generation) {
+            stopTrack(acquired)
+            return false
+          }
+          cam = acquired
           watchCapture(cam, 'Video')
         } catch {
-          notify('calls.camFailed', 'warning')
+          if (gen === generation) notify('calls.camFailed', 'warning')
         }
       }
-      if (gen !== generation || dismissed.has(callId)) {
+      if (gen !== generation) return false
+      if (dismissed.has(callId)) {
         releaseMedia()
         return false
       }
@@ -461,6 +510,7 @@ export const useCallsStore = defineStore('calls', () => {
       try {
         joined = await callsApi.join(callId)
       } catch (e) {
+        if (gen !== generation) return false
         releaseMedia()
         if (!dismissed.has(callId)) notify(failureKey(e), 'error')
         if (e instanceof SignalingError && (e.status === 410 || e.status === 404)) {
@@ -472,20 +522,20 @@ export const useCallsStore = defineStore('calls', () => {
       if (gen !== generation || dismissed.has(callId)) {
         // 等加入的这段时间里已经收场（挂断 / 通话结束 / 换了别的通话 / 又点了拒接）
         log(`加入期间通话已收场，退出（gen ${gen} → ${generation}）`)
-        releaseMedia()
+        if (gen === generation) releaseMedia()
         void callsApi.leave(callId, joined.participantId)
         return false
       }
 
       calls.value[callId] = joined.call
       dismissed.delete(callId)
-      if (incomingId.value === callId) clearIncoming()
       const ringing = !joined.call.roomSlug && !joined.call.answeredAt
       log(`已加入通话 ${callId.slice(0, 8)}，参与者 ${joined.participantId.slice(0, 8)}${ringing ? '，等待接听' : ''}`)
       current.value = {
         callId, participantId: joined.participantId, phase: ringing ? 'outgoing' : 'active',
         micOn: true, camOn: !!cam, screenOn: false, minimized: false, mediaState: 'connecting',
       }
+      if (incomingId.value === callId) clearIncoming()
       localVideo.value = cam
       restartRounds = 0
       if (ringing) startRingtone('outgoing')
@@ -497,9 +547,9 @@ export const useCallsStore = defineStore('calls', () => {
       if (!ok && gen === generation && !restarting) void restart()
       // 加入的快照可能比这期间经 SignalR 收到的事件旧（别人几乎同时进来）：再对一次账，补上漏掉的人和轨道
       if (ok && gen === generation && !restarting) void reconcileCurrent()
-      return true
+      return identity === identityRevision && current.value?.callId === callId
     } finally {
-      entering.value = false
+      if (identity === identityRevision) entering.value = false
     }
   }
 
@@ -521,12 +571,14 @@ export const useCallsStore = defineStore('calls', () => {
     if (cur) log(`通话收场${noticeKey ? `：${noticeKey}` : ''}`)
     generation++
     restarting = false
+    camBusy.value = false
     stopRingtone()
     clearInterval(heartbeatTimer)
     heartbeatTimer = undefined
     closeSession()
     releaseMedia()
     remote.value = {}
+    pickingScreenFor = null
     sharerRejoining.value = {}
     void wakeLock?.release().catch(() => undefined)
     wakeLock = null
@@ -621,7 +673,7 @@ export const useCallsStore = defineStore('calls', () => {
 
   function pushState(callId: string): Promise<void> {
     const cur = current.value
-    if (!cur) return Promise.resolve()
+    if (!cur || cur.callId !== callId) return Promise.resolve()
     return callsApi.setState(callId, cur.participantId, cur.micOn, cur.camOn).then(() => undefined, () => undefined)
   }
 
@@ -810,9 +862,14 @@ export const useCallsStore = defineStore('calls', () => {
 
   /** 通话中不让屏幕熄灭（手机上熄屏会掐掉采集） */
   async function acquireWakeLock(): Promise<void> {
+    const cur = current.value
     try {
       const nav = navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } }
-      if (nav.wakeLock && document.visibilityState === 'visible') wakeLock = await nav.wakeLock.request('screen')
+      if (nav.wakeLock && cur && document.visibilityState === 'visible') {
+        const lock = await nav.wakeLock.request('screen')
+        if (current.value !== cur) await lock.release()
+        else wakeLock = lock
+      }
     } catch {
       // 不支持或被拒绝：无妨
     }
@@ -845,7 +902,7 @@ export const useCallsStore = defineStore('calls', () => {
     try {
       await toggleCamCore(cur, session)
     } finally {
-      camBusy.value = false
+      if (current.value === cur) camBusy.value = false
     }
   }
 
@@ -853,21 +910,20 @@ export const useCallsStore = defineStore('calls', () => {
     if (cur.camOn) {
       // 真的关掉摄像头（指示灯熄灭），发布的那条视频轨道换成黑画面占位。
       // 先把摄像头从状态里拿掉再等换源：这期间开始的重连会发布占位画面，而不是一个马上要停掉的摄像头
-      const old = cam
+      stopTrack(cam)
       cam = null
       localVideo.value = null
       cur.camOn = false
       placeholder ??= placeholderVideo()
       await s.replaceTrack('Video', placeholder.track).catch(() => undefined)
-      stopTrack(old)
-      void pushState(cur.callId)
+      if (current.value === cur) void pushState(cur.callId)
       return
     }
     let track: MediaStreamTrack
     try {
       track = await getCamera(facing)
     } catch (e) {
-      notify(mediaFailure(e) === 'denied' ? 'calls.camDenied' : 'calls.camFailed', 'warning')
+      if (current.value === cur) notify(mediaFailure(e) === 'denied' ? 'calls.camDenied' : 'calls.camFailed', 'warning')
       return
     }
     if (current.value !== cur || session !== s) {
@@ -886,6 +942,7 @@ export const useCallsStore = defineStore('calls', () => {
     } catch {
       // 协商失败会触发重连，重连后带着摄像头重新发布
     }
+    if (current.value !== cur) return
     placeholder?.stop()
     placeholder = null
     void pushState(cur.callId)
@@ -904,8 +961,9 @@ export const useCallsStore = defineStore('calls', () => {
       let track: MediaStreamTrack | null = null
       try {
         track = await getCamera(next)
-        facing = next
+        if (current.value === cur) facing = next
       } catch {
+        if (current.value !== cur) return
         try { track = await getCamera(facing) } catch { track = null }
       }
       if (current.value !== cur) {
@@ -929,24 +987,27 @@ export const useCallsStore = defineStore('calls', () => {
         void pushState(cur.callId)
       }
     } finally {
-      camBusy.value = false
+      if (current.value === cur) camBusy.value = false
     }
   }
 
   async function toggleScreen(): Promise<void> {
     const cur = current.value
-    if (!cur || !session || cur.phase === 'reconnecting') return
+    if (!cur || !session || cur.phase === 'reconnecting' || pickingScreenFor === cur) return
     if (cur.screenOn) {
       await stopScreen()
       return
     }
     let track: MediaStreamTrack
+    pickingScreenFor = cur
     try {
       track = await getScreen()
     } catch (e) {
       // 用户在选择窗口里点了取消也是 NotAllowedError：不提示
-      if (mediaFailure(e) !== 'denied') notify('calls.screenFailed', 'warning')
+      if (current.value === cur && mediaFailure(e) !== 'denied') notify('calls.screenFailed', 'warning')
       return
+    } finally {
+      if (pickingScreenFor === cur) pickingScreenFor = null
     }
     if (current.value !== cur || !session) {
       stopTrack(track)

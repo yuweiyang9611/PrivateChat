@@ -166,16 +166,29 @@ if (typeof window !== 'undefined') {
   })
 }
 
-interface SyncResult { messages: Record<string, MessageDto[]>; needFullReload: string[] }
+interface RecallPage { items: MessageDeletedEvent[]; nextId: string | null }
+interface SyncResult { messages: Record<string, MessageDto[]>; needFullReload: string[]; recalls?: RecallPage }
 
 /** 把每个会话本地最大 seq 发给服务端，拿回缺失的消息（服务端按会话分组返回） */
 async function sync(): Promise<void> {
   const messages = useMessagesStore()
   const lastSeqs = messages.lastSeqs()
   const result = await getConnection().invoke<SyncResult>('Sync', lastSeqs)
+  let recalls = result?.recalls
+  while (recalls) {
+    await messages.applyRecalls(recalls.items)
+    recalls = recalls.nextId ? await getConnection().invoke<RecallPage>('SyncRecalls', recalls.nextId) : undefined
+  }
   const missed = Object.values(result?.messages ?? {}).flat()
-  if (missed.length) await messages.applyIncoming(missed)
-  if (result?.needFullReload?.length) await useConversationsStore().load()
+  await messages.applySynced(missed, lastSeqs, result?.needFullReload ?? [])
+  if (result?.needFullReload?.length) {
+    const conversations = useConversationsStore()
+    await conversations.load()
+    for (const cid of result.needFullReload) {
+      // 没打开过的会话按需加载，避免第一次登录就把全家的历史拉到内存。
+      if (messages.byConversation[cid]) await messages.catchUp(cid, lastSeqs[cid] ?? 0)
+    }
+  }
 }
 
 function registerHandlers(conn: HubConnection): void {

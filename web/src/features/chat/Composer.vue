@@ -79,6 +79,7 @@ async function sendFiles(files: File[]): Promise<void> {
 // shallowRef：不要把 MediaRecorder / MediaStream 包进响应式代理
 const recorder = shallowRef<VoiceRecorder | null>(null)
 const recording = computed(() => recorder.value !== null)
+const readyToSend = ref(false)
 const seconds = computed(() => recorder.value?.seconds.value ?? 0)
 const level = computed(() => recorder.value?.level.value ?? 0)
 const bars = 14
@@ -92,11 +93,18 @@ async function toggleRecord(): Promise<void> {
     await finishRecord()
     return
   }
-  const r = new VoiceRecorder(MAX_SECONDS, () => void finishRecord())
+  const r = new VoiceRecorder(MAX_SECONDS, () => {
+    if (recorder.value === r) void finishRecord()
+  })
+  recorder.value = r
   try {
     await r.start()
-    recorder.value = r
+    // 等麦克风许可时可能已取消或切换聊天。刚拿到的麦克风也要释放。
+    if (recorder.value !== r) { r.cancel(); return }
+    readyToSend.value = true
   } catch (e) {
+    if (recorder.value !== r) return
+    cancelRecord()
     const reason = e instanceof RecorderUnavailableError ? e.reason : 'unsupported'
     ElMessage.warning(t(reason === 'insecure' ? 'chat.micInsecure' : reason === 'denied' ? 'chat.micDenied' : 'chat.micUnsupported'))
   }
@@ -104,17 +112,21 @@ async function toggleRecord(): Promise<void> {
 
 async function finishRecord(): Promise<void> {
   const r = recorder.value
-  if (!r) return
-  recorder.value = null
+  if (!r || !readyToSend.value) return
+  const conversationId = props.conversationId
+  readyToSend.value = false
   const result = await r.stop()
+  if (recorder.value !== r) return
+  recorder.value = null
   if (!result) {
     ElMessage.info(t('chat.recordTooShort'))
     return
   }
-  await messages.sendVoice(props.conversationId, result.file, result.duration)
+  await messages.sendVoice(conversationId, result.file, result.duration)
 }
 
 function cancelRecord(): void {
+  readyToSend.value = false
   recorder.value?.cancel()
   recorder.value = null
 }
@@ -156,7 +168,7 @@ onBeforeUnmount(cancelRecord)
         </div>
         <span class="text-xs">{{ t('chat.recording') }}</span>
       </div>
-      <el-button type="primary" data-testid="record-send" @click="finishRecord">{{ t('chat.recordStop') }}</el-button>
+      <el-button type="primary" :disabled="!readyToSend" data-testid="record-send" @click="finishRecord">{{ t('chat.recordStop') }}</el-button>
     </template>
 
     <template v-else>

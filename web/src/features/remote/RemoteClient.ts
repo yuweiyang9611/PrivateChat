@@ -105,8 +105,6 @@ export class RemoteClient {
   private realtimeGeneration = -1
   /** 已经让被控端去接快速线路，还在等它回话 */
   private realtimeAsked = false
-  /** 收到 peer: connected 时不等 VideoConfig 提前发出的快速线路请求，避免与编码器初始化串行 */
-  private realtimePreRequested = false
   /** 若被控端抢在 VideoConfig 前就发布了快速线路，暂存代数等 applyTransport 立刻接手 */
   private pendingRealtimeGeneration: number | null = null
   private realtimeFailures = 0
@@ -384,9 +382,8 @@ export class RemoteClient {
       return
     }
     if (this.line === 'relay') {
-      if (this.realtimePreRequested) {
-        this.realtimePreRequested = false
-        this.pendingRealtimeGeneration = null
+      if (this.realtimeAsked || this.realtimeTimer !== undefined) {
+        this.dropRealtime()
         this.send(encode.setTransport(Transport.Relay))
       }
       return
@@ -403,25 +400,25 @@ export class RemoteClient {
     else this.on.audio?.('off')
   }
 
-  private requestRealtime(): void {
-    if (!this.onFastLine || this.closed || !this.peer) return
-    // 重复的配置通知和 visibilitychange 也会到这里，已有等待或握手时继续用它。
-    if (this.realtime || this.realtimeAsked || this.realtimeTimer !== undefined || this.realtimeFailures > REALTIME_RETRY_DELAYS_MS.length) return
+  private requestRealtime(beforeConfig = false): void {
+    if (this.closed || !this.peer || !this.wantRealtime || !realtimeSupported()) return
+    if (!beforeConfig && !this.realtimeAvailable) return
     // 页面在后台时不接：浏览器这时不回调"出了一帧"，接上了也等不到第一帧，白白算一次失败。回到前台再接（onVisibility）
     if (!pageVisible()) return
-    this.realtimeAsked = true
-    this.telemetry?.startup.fastRequested(performance.now())
-    if (this.realtimeFailures > 0) this.on.line?.('connecting')
-    const preRequested = this.realtimePreRequested
-    this.realtimePreRequested = false
-    if (!preRequested) this.send(encode.setTransport(Transport.Realtime))
-    this.prefetchRealtimeInfo()
-    this.realtimeTimer = window.setTimeout(() => this.failRealtime('对方电脑没有回应'), REALTIME_REQUEST_TIMEOUT_MS)
     if (this.pendingRealtimeGeneration !== null) {
       const generation = this.pendingRealtimeGeneration
       this.pendingRealtimeGeneration = null
       this.pullRealtime(generation)
+      return
     }
+    // peer 通知和后续配置共用同一次请求、计时与超时。
+    if (this.realtime || this.realtimeAsked || this.realtimeTimer !== undefined || this.realtimeFailures > REALTIME_RETRY_DELAYS_MS.length) return
+    if (!this.send(encode.setTransport(Transport.Realtime))) return
+    this.realtimeAsked = true
+    this.telemetry?.startup.fastRequested(performance.now())
+    if (this.realtimeFailures > 0) this.on.line?.('connecting')
+    this.prefetchRealtimeInfo()
+    this.realtimeTimer = window.setTimeout(() => this.failRealtime('对方电脑没有回应'), REALTIME_REQUEST_TIMEOUT_MS)
   }
 
   private prefetchRealtimeInfo(): void {
@@ -491,7 +488,7 @@ export class RemoteClient {
    */
   private failRealtime(reason: string, tellAgent = true): void {
     // 用户已经切走了；或者这次失败已经算过了（两边各报一次）
-    if (!this.onFastLine || (!this.realtime && !this.realtimeAsked)) return
+    if (!this.wantRealtime || (!this.realtime && !this.realtimeAsked)) return
     this.dropRealtime('failed')
     this.realtimeInfoPrefetch = null
     if (tellAgent) this.send(encode.setTransport(Transport.Relay))
@@ -504,7 +501,7 @@ export class RemoteClient {
       }, delay)
     }
     this.telemetry?.realtimeFailed(reason, delay !== undefined)
-    this.setLine('connecting', { reason, retrying: delay !== undefined })
+    if (this.onFastLine) this.setLine('connecting', { reason, retrying: delay !== undefined })
   }
 
   /** 收掉快速线路这边正在接 / 已经接上的连接 */
@@ -514,7 +511,6 @@ export class RemoteClient {
     this.realtimeTimer = undefined
     window.clearInterval(this.reportTimer)
     this.realtimeAsked = false
-    this.realtimePreRequested = false
     this.pendingRealtimeGeneration = null
     const realtime = this.realtime
     this.realtime = null
@@ -576,11 +572,7 @@ export class RemoteClient {
         // 告诉它这边认得 Desktop 帧：对方电脑锁屏、弹出管理员确认时，它会说在哪种界面上、为什么停了（没说过的老页面只收到"已暂停"）。
         this.reportViewerFeatures()
         // 不等被控端初始化编码器发出 VideoConfig，先提前发快速线路请求并预取 ICE，让建连与编码器初始化并行
-        if (this.wantRealtime && realtimeSupported() && pageVisible()) {
-          this.realtimePreRequested = true
-          this.send(encode.setTransport(Transport.Realtime))
-          this.prefetchRealtimeInfo()
-        }
+        this.requestRealtime(true)
       }
     } catch {
       // 不认识的文本消息
@@ -611,9 +603,11 @@ export class RemoteClient {
         return
       case 'transport':
         if (f.state === TransportState.Realtime) {
-          if (!this.onFastLine && this.wantRealtime && realtimeSupported() && this.realtimePreRequested) {
+          if (!this.onFastLine && this.realtimeAsked) {
             this.features |= Features.Realtime
             this.pendingRealtimeGeneration = f.generation
+            window.clearTimeout(this.realtimeTimer)
+            this.realtimeTimer = undefined
             this.applyTransport()
           } else {
             this.pullRealtime(f.generation)

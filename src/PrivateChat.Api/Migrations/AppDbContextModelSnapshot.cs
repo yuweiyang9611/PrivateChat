@@ -226,6 +226,10 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("replaces_id");
 
+                    b.Property<bool>("RoomCleared")
+                        .HasColumnType("boolean")
+                        .HasColumnName("room_cleared");
+
                     b.Property<Guid>("UserId")
                         .HasColumnType("uuid")
                         .HasColumnName("user_id");
@@ -253,6 +257,13 @@ namespace PrivateChat.Api.Migrations
                     b.Property<Guid?>("ConversationId")
                         .HasColumnType("uuid")
                         .HasColumnName("conversation_id");
+
+                    b.PrimitiveCollection<List<Guid>>("DeclinedUserIds")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid[]")
+                        .HasColumnName("declined_user_ids")
+                        .HasDefaultValueSql("'{}'");
 
                     b.Property<long>("EgressBytesEstimate")
                         .HasColumnType("bigint")
@@ -699,6 +710,31 @@ namespace PrivateChat.Api.Migrations
                     b.ToTable("device_update_statuses", (string)null);
                 });
 
+            modelBuilder.Entity("PrivateChat.Api.Domain.DriveFileRegistration", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_id");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("node_id");
+
+                    b.Property<byte[]>("RequestHash")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("request_hash");
+
+                    b.HasKey("UserId", "RequestId")
+                        .HasName("pk_drive_file_registrations");
+
+                    b.ToTable("drive_file_registrations", (string)null);
+                });
+
             modelBuilder.Entity("PrivateChat.Api.Domain.DriveNode", b =>
                 {
                     b.Property<Guid>("Id")
@@ -963,6 +999,10 @@ namespace PrivateChat.Api.Migrations
 
                     b.HasIndex("ConversationId")
                         .HasDatabaseName("ix_messages_conversation_id");
+
+                    b.HasIndex("Id")
+                        .HasDatabaseName("ix_messages_recalled_id")
+                        .HasFilter("deleted_at IS NOT NULL");
 
                     b.HasIndex("ConversationId", "Seq")
                         .IsUnique()

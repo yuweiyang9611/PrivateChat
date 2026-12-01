@@ -15,7 +15,7 @@ public sealed record FolderRefDto(Guid Id, Guid? ParentId, string Name);
 
 public enum NameConflict { Rename, Replace }
 public sealed record CreateFolderRequest(Guid SpaceId, Guid? ParentId, string Name);
-public sealed record CreateFileRequest(Guid SpaceId, Guid? ParentId, Guid BlobId, string Name, NameConflict OnConflict = NameConflict.Rename);
+public sealed record CreateFileRequest(Guid SpaceId, Guid? ParentId, Guid BlobId, string Name, NameConflict OnConflict = NameConflict.Rename, Guid? ClientRequestId = null);
 public sealed record MoveTarget(Guid SpaceId, Guid? ParentId);
 public sealed record PatchNodeRequest(string? Name, MoveTarget? MoveTo);
 public sealed record PatchSpaceRequest(long? QuotaBytes, bool? ClearQuota, bool? ChildReadOnly);

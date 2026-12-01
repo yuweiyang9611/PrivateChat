@@ -191,7 +191,7 @@ public sealed class CallService(
         {
             var old = call.Participants.FirstOrDefault(p => p.Id == rid && p.UserId == me);
             // 旧身份已经被清理掉了（客厅里离开超过一小时）：睡了很久的设备不要悄悄回到通话里
-            if (old is null) throw Gone("已不在通话中");
+            if (old is null || old.RoomCleared) throw Gone("已不在通话中");
             if (ElsewhereSince(call.Participants, me, old)) throw ReplacedElsewhere();
         }
 
@@ -239,6 +239,11 @@ public sealed class CallService(
             await EndCoreAsync(call, CallEndReason.Declined, DateTimeOffset.UtcNow, ct);
             return;
         }
+        if (!call.DeclinedUserIds.Contains(me))
+        {
+            call.DeclinedUserIds.Add(me);
+            await db.SaveChangesAsync(ct);
+        }
         await (await AudienceAsync(call, ct)).SendAsync(ChatEvents.CallDeclined, new CallDeclinedDto(call.Id, me), ct);
         // 群聊里拒接：自己其它设备上还在响的通知收掉
         if (call.ConversationId is { } cid)
@@ -272,7 +277,10 @@ public sealed class CallService(
         {
             if (role != UserRole.Admin) throw ApiException.Forbidden("只有管理员可以清空会议室");
             var everyone = call.Participants.Where(p => p.LeftAt == null).ToList();
+            // 已被掉线清理的旧席位也作废，以免漏掉清场通知的设备恢复网络时自动回来。
+            foreach (var participant in call.Participants) participant.RoomCleared = true;
             if (everyone.Count > 0) await LeaveCoreAsync(call, everyone, "ended", now, ct);
+            else await db.SaveChangesAsync(ct);
             return;
         }
         if (call.StartedBy != me && role != UserRole.Admin) throw ApiException.Forbidden("只有发起人或管理员可以结束通话");

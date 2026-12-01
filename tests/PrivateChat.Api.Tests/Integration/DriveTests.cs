@@ -3,9 +3,13 @@ using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using PrivateChat.Api.Domain;
+using PrivateChat.Api.Features.Blobs;
 using PrivateChat.Api.Features.Chat;
 using PrivateChat.Api.Features.Drive;
+using PrivateChat.Api.Infrastructure;
+using PrivateChat.Api.Infrastructure.Blobs;
 
 namespace PrivateChat.Api.Tests.Integration;
 
@@ -80,6 +84,34 @@ public class DriveTests
         Assert.Equal("照片.jpg", replaced.Name);
         var trash = await (await x.Admin.GetAsync("/api/drive/trash")).ReadAsync<List<TrashItemDto>>();
         Assert.Contains(trash, t => t.Node.Id == a.Id);
+    }
+
+    [PgFact]
+    public async Task Replaying_a_file_registration_charges_once_and_never_resurrects_a_purged_file()
+    {
+        await using var x = await SetupAsync();
+        var blob = await x.App.AddBlobAsync(x.AdminId);
+        var space = x.AdminPersonal.Id;
+        await x.Admin.PatchJsonAsync($"/api/drive/spaces/{space}", new { quotaBytes = blob.Size });
+        var requestId = Guid.NewGuid();
+        var body = new { spaceId = space, blobId = blob.Id, name = "照片.jpg", clientRequestId = requestId };
+        var registrations = await Task.WhenAll(Enumerable.Range(0, 2).Select(async _ =>
+            await (await x.Admin.PostJsonAsync("/api/drive/files", body)).ReadAsync<NodeDto>()));
+        var node = Assert.Single((await ListAsync(x.Admin, space)).Items);
+        Assert.All(registrations, r => Assert.Equal(node.Id, r.Id));
+        Assert.Equal(blob.Size, (await ListAsync(x.Admin, space)).Space.UsedBytes);
+
+        var conflicting = await x.Admin.PostJsonAsync("/api/drive/files", new { spaceId = space, blobId = blob.Id, name = "另一张.jpg", clientRequestId = requestId });
+        Assert.Equal(HttpStatusCode.Conflict, conflicting.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.DeleteAsync($"/api/drive/nodes/{node.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.DeleteAsync($"/api/drive/trash/{node.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await x.Admin.PostJsonAsync("/api/drive/files", body)).StatusCode);
+        Assert.Empty((await ListAsync(x.Admin, space)).Items);
+
+        // 另一位成员可以独立使用同一个请求号。
+        var ownBlob = await x.App.AddBlobAsync(x.Bob.Id);
+        var other = await x.BobClient.PostJsonAsync("/api/drive/files", new { spaceId = x.BobPersonal.Id, blobId = ownBlob.Id, name = "照片.jpg", clientRequestId = requestId });
+        Assert.True(other.IsSuccessStatusCode);
     }
 
     [PgFact]
@@ -488,5 +520,69 @@ public class DriveTests
             Assert.Equal(1, await worker.CollectGarbageAsync(db, default));
         }
         Assert.DoesNotContain(trashed.Id, await x.App.WithDbAsync(db => db.Blobs.Select(b => b.Id).ToListAsync()));
+    }
+
+    [PgFact]
+    public async Task Uploading_the_same_content_during_gc_keeps_the_new_original_downloadable()
+    {
+        await using var x = await SetupAsync();
+        byte[] content = [12, 34, 56];
+        var old = await x.App.AddBlobAsync(x.AdminId, "application/octet-stream", content);
+        var expired = DateTimeOffset.UtcNow.AddDays(-10);
+        await x.App.WithDbAsync(async db =>
+        {
+            await db.Blobs.Where(b => b.Id == old.Id).ExecuteUpdateAsync(s => s.SetProperty(b => b.CreatedAt, expired));
+            await db.BlobClaims.Where(c => c.BlobId == old.Id).ExecuteUpdateAsync(s => s.SetProperty(c => c.CreatedAt, expired));
+        });
+        var services = x.App.Services;
+        var store = new PausedDeleteStore(services.GetRequiredService<IBlobStore>());
+        var worker = new StorageMaintenanceWorker(services.GetRequiredService<IServiceScopeFactory>(), store,
+            services.GetRequiredService<DerivedStore>(), NullLogger<StorageMaintenanceWorker>.Instance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var tempPath = Path.Combine(x.App.DataRoot, "reupload.tmp");
+        await File.WriteAllBytesAsync(tempPath, content, ct);
+        using var uploadScope = services.CreateScope();
+        var uploadDb = uploadScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await uploadDb.Database.OpenConnectionAsync(ct);
+        var pid = ((Npgsql.NpgsqlConnection)uploadDb.Database.GetDbConnection()).ProcessID;
+        var collect = x.App.WithDbAsync(db => worker.CollectGarbageAsync(db, ct));
+        Task<BlobIngestService.IngestResult> upload;
+        try
+        {
+            await store.Deleting.Task.WaitAsync(ct);
+            upload = uploadScope.ServiceProvider.GetRequiredService<BlobIngestService>()
+                .IngestFileAsync(tempPath, old.Mime, old.Sha256, x.Bob.Id, ct);
+            // 有锁时等到 PostgreSQL 确认入库事务正被挡住，无锁时等上传完成，精确重放两种次序。
+            while (!upload.IsCompleted && !await x.App.WithDbAsync(db => db.Database
+                .SqlQuery<bool>($"SELECT cardinality(pg_blocking_pids({pid})) > 0 AS \"Value\"").SingleAsync(ct)))
+                await Task.Delay(10, ct);
+        }
+        finally
+        {
+            store.Resume.TrySetResult();
+            await collect;
+        }
+        var fresh = await upload;
+        Assert.NotEqual(old.Id, fresh.Blob.Id);
+        var downloaded = await x.BobClient.GetByteArrayAsync($"/api/blobs/{fresh.Blob.Id}", ct);
+        Assert.Equal(content, downloaded);
+    }
+
+    private sealed class PausedDeleteStore(IBlobStore inner) : IBlobStore
+    {
+        public TaskCompletionSource Deleting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task DeleteAsync(string key, CancellationToken ct = default)
+        {
+            Deleting.TrySetResult();
+            await Resume.Task.WaitAsync(ct);
+            await inner.DeleteAsync(key, ct);
+        }
+        public string KeyFor(string sha) => inner.KeyFor(sha);
+        public Task<bool> ExistsAsync(string key, CancellationToken ct = default) => inner.ExistsAsync(key, ct);
+        public Task<Stream> OpenReadAsync(string key, CancellationToken ct = default) => inner.OpenReadAsync(key, ct);
+        public Task PutAsync(string key, Stream content, CancellationToken ct = default) => inner.PutAsync(key, content, ct);
+        public Task MoveInAsync(string key, string source, CancellationToken ct = default) => inner.MoveInAsync(key, source, ct);
     }
 }

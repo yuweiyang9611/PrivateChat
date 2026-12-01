@@ -17,10 +17,13 @@ public sealed class BlobsController(AppDbContext db, BlobAccessService access, B
         if (req.Sha256 is null || req.Sha256.Length != 64 || !req.Sha256.All(Uri.IsHexDigit))
             throw ApiException.BadRequest("sha256 必须是 64 位十六进制");
         var sha = req.Sha256.ToLowerInvariant();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await BlobAccessService.LockContentAsync(db, sha, ct);
         var blob = await db.Blobs.FirstOrDefaultAsync(b => b.Sha256 == sha, ct);
         if (blob is null || blob.Size != req.Size) return new PrecheckResponse(false, null);
         // 秒传：拿得出哈希就视为持有（家庭场景可接受"已知哈希即可确认文件存在"的风险），登记后才能引用
         await BlobAccessService.ClaimAsync(db, blob.Id, User.UserId(), ct);
+        await tx.CommitAsync(ct);
         return new PrecheckResponse(true, blob.Id);
     }
 

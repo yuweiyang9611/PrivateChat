@@ -32,6 +32,8 @@ public class CallSession
     public CallEndReason? EndReason { get; set; }
     public DateTimeOffset? ScheduledAt { get; set; }
     public long EgressBytesEstimate { get; set; }
+    /// <summary>已拒绝响铃的成员。通话仍可主动加入，刷新页面或切换设备时沿用拒接结果。</summary>
+    public List<Guid> DeclinedUserIds { get; set; } = [];
     public List<CallParticipant> Participants { get; set; } = [];
 }
 
@@ -54,6 +56,8 @@ public class CallParticipant
     /// <summary>最近一次心跳；超过阈值没有心跳视为掉线。</summary>
     public DateTimeOffset LastSeenAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LeftAt { get; set; }
+    /// <summary>管理员清场前的旧席位，只能由用户主动加入客厅取得新席位。</summary>
+    public bool RoomCleared { get; set; }
     public List<CallTrack> Tracks { get; set; } = [];
 }
 

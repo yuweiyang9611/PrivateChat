@@ -15,6 +15,7 @@ interface FakeSession {
   handlers: Handlers
   published: { kind: string; track: FakeTrack }[]
   replaced: { kind: string; track: FakeTrack | null }[]
+  replaceTrack(kind: string, track: FakeTrack | null): Promise<boolean>
   unpublished: string[]
   subscriptions: Ref[]
   closed: boolean
@@ -219,7 +220,7 @@ function call(id: string, extra: Partial<CallDto> = {}): CallDto {
   return {
     id, conversationId: CONV, type: 'Video', roomSlug: null, startedBy: DAD,
     startedAt: new Date().toISOString(), answeredAt: null, endedAt: null, endReason: null,
-    participants: [], joinedUserIds: [],
+    participants: [], joinedUserIds: [], declinedUserIds: [],
     ...extra,
   }
 }
@@ -271,6 +272,27 @@ afterEach(async () => {
 })
 
 describe('来电', () => {
+  it('第一通取消后，仍在响铃期的第二通接替它；过期的来电跳过', async () => {
+    const { store } = await boot()
+    const first = incomingFromDad('first')
+    store.onIncomingCall(first)
+    store.onIncomingCall(call('old', { startedAt: new Date(Date.now() - 70_000).toISOString() }))
+    store.onIncomingCall(call('second', { startedBy: MOM, conversationId: 'another-conv' }))
+    expect(store.incoming?.id).toBe('first')
+    store.onCallUpdated({ ...first, endedAt: new Date().toISOString(), endReason: 'Cancelled' })
+    expect(store.incoming?.id).toBe('second')
+    expect(ctl.ringtone.at(-1)).toBe('incoming')
+  })
+
+  it('另一台设备或全新页面从快照恢复时不再提示已经拒接的群聊来电，仍可手动加入', async () => {
+    const c = incomingFromDad()
+    c.declinedUserIds = [ME]
+    ctl.active = [c]
+    const { store } = await boot()
+    expect(store.incoming).toBeNull()
+    expect(store.ongoingIn(CONV)?.id).toBe(c.id)
+    expect(await store.join(c.id)).toBe(true)
+  })
   it('别人打来的会响铃；自己发起的、已经结束的不响', async () => {
     const { store } = await boot()
     store.onIncomingCall(call('mine', { startedBy: ME }))
@@ -336,6 +358,69 @@ describe('来电', () => {
 })
 
 describe('接听与通话中', () => {
+  it('登录失效时立即停止麦克风、摄像头、共享屏幕与媒体连接', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    await store.toggleScreen()
+    const local = tracks().filter((t) => ['mic', 'camera-user', 'screen'].includes(t.label))
+    expect(local).toHaveLength(3)
+    const client = await import('@/api/client')
+    vi.spyOn(client, 'fetchMe').mockResolvedValue({ probe: 'unauthorized' })
+    const session = (await import('@/stores/session')).useSessionStore()
+    await session.load()
+    expect(session.user).toBeNull()
+    expect(store.current).toBeNull()
+    expect(lastSession().closed).toBe(true)
+    expect(local.every((t) => t.stopped)).toBe(true)
+  })
+
+  it('麦克风权限在重新登录后才返回时，释放旧轨道并保留新通话', async () => {
+    const { store } = await boot()
+    const media = await import('@/features/calls/rtc/media')
+    const lateMic = await media.getMicrophone()
+    let grant!: (track: MediaStreamTrack) => void
+    vi.spyOn(media, 'getMicrophone').mockImplementationOnce(() => new Promise((resolve) => { grant = resolve }))
+    const session = (await import('@/stores/session')).useSessionStore()
+    const user = session.user
+    store.onIncomingCall(incomingFromDad('old'))
+    const old = store.accept()
+    session.user = null
+    session.user = user
+    store.onIncomingCall(incomingFromDad('new'))
+    expect(await store.accept()).toBe(true)
+    grant(lateMic)
+    expect(await old).toBe(false)
+    expect((lateMic as unknown as FakeTrack).stopped).toBe(true)
+    expect(store.current?.callId).toBe('new')
+    expect(lastSession().published.every((p) => !p.track.stopped)).toBe(true)
+    expect(ctl.joins).toEqual(['new'])
+  })
+
+  it('换成占位画面卡住时也立刻释放摄像头；退出后才选好的共享屏幕直接释放', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    let replaced!: (ok: boolean) => void
+    vi.spyOn(lastSession(), 'replaceTrack').mockImplementationOnce(() => new Promise((resolve) => { replaced = resolve }))
+    const closingCamera = store.toggleCam()
+    const media = await import('@/features/calls/rtc/media')
+    const lateScreen = await media.getScreen()
+    let picked!: (track: MediaStreamTrack) => void
+    const picker = vi.spyOn(media, 'getScreen').mockImplementationOnce(() => new Promise((resolve) => { picked = resolve }))
+    const sharing = store.toggleScreen()
+    await store.toggleScreen()
+    expect(picker).toHaveBeenCalledTimes(1)
+    const session = (await import('@/stores/session')).useSessionStore()
+    session.user = null
+    expect(tracks().find((t) => t.label === 'camera-user')?.stopped).toBe(true)
+    picked(lateScreen)
+    replaced(true)
+    await Promise.all([closingCamera, sharing])
+    expect((lateScreen as unknown as FakeTrack).stopped).toBe(true)
+    expect(store.current).toBeNull()
+    expect(store.localScreen).toBeNull()
+  })
   it('接听：拿麦克风和摄像头 → 加入 → 发布自己的 → 订阅对方已发布的轨道', async () => {
     const { store } = await boot()
     store.onIncomingCall(incomingFromDad())
@@ -876,6 +961,22 @@ describe('切回前台', () => {
 })
 
 describe('客厅与通知入口', () => {
+  it('掉线期间客厅被清场，对账遇到服务器拒绝恢复旧席位就停止采集', async () => {
+    const room = call('room', { roomSlug: 'living-room', conversationId: null, type: 'Meeting' })
+    ctl.rooms = [room]
+    ctl.server.room = room
+    const { store } = await boot()
+    await store.join(room.id)
+    await settle()
+    room.participants = []
+    ctl.joinErrors.push(410)
+    await store.refresh()
+    await settle()
+    expect(ctl.joinReplacing).toEqual([undefined, 'p-me-1'])
+    expect(ctl.joins).toEqual([room.id])
+    expect(store.current).toBeNull()
+    expect(tracks().every((t) => t.stopped)).toBe(true)
+  })
   it('客厅不响铃；进去之后直接是通话中，离开后房间还在', async () => {
     const room = call('room-1', { conversationId: null, roomSlug: 'living-room', type: 'Meeting', startedBy: DAD, participants: [participant('p-dad', DAD, DAD_TRACKS)] })
     ctl.rooms = [room]

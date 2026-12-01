@@ -18,7 +18,8 @@ public sealed class StorageMaintenanceWorker(IServiceScopeFactory scopes, IBlobS
     public static readonly TimeSpan TrashRetention = TimeSpan.FromDays(30);
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
     private const int GcBatch = 200;
-    private const string CandidatesSql = "SELECT b.id AS \"Value\" FROM blobs b WHERE " + Unreferenced + " LIMIT 200";
+    private sealed record Candidate(Guid Id, string Sha256);
+    private const string CandidatesSql = "SELECT b.id AS \"Id\", b.sha256 AS \"Sha256\" FROM blobs b WHERE " + Unreferenced + " LIMIT 200";
 
     /// <summary>"没人要了"的判定，选候选与真正删除时都用同一段条件。</summary>
     private const string Unreferenced = """
@@ -67,21 +68,23 @@ public sealed class StorageMaintenanceWorker(IServiceScopeFactory scopes, IBlobS
         var total = 0;
         while (!ct.IsCancellationRequested)
         {
-            var candidates = await db.Database.SqlQueryRaw<Guid>(CandidatesSql).ToListAsync(ct);
+            var candidates = await db.Database.SqlQueryRaw<Candidate>(CandidatesSql).ToListAsync(ct);
             if (candidates.Count == 0) break;
-            foreach (var id in candidates)
-                if (await DeleteIfUnreferencedAsync(db, id, ct)) total++;
+            foreach (var candidate in candidates)
+                if (await DeleteIfUnreferencedAsync(db, candidate, ct)) total++;
             if (candidates.Count < GcBatch) break;
         }
         return total;
     }
 
-    private async Task<bool> DeleteIfUnreferencedAsync(AppDbContext db, Guid id, CancellationToken ct)
+    private async Task<bool> DeleteIfUnreferencedAsync(AppDbContext db, Candidate candidate, CancellationToken ct)
     {
+        var (id, sha) = candidate;
         string? storageKey;
         List<string> derivedKeys;
         await using (var tx = await db.Database.BeginTransactionAsync(ct))
         {
+            await BlobAccessService.LockContentAsync(db, sha, ct);
             var conn = db.Database.GetDbConnection();
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx.GetDbTransaction();
@@ -98,7 +101,11 @@ public sealed class StorageMaintenanceWorker(IServiceScopeFactory scopes, IBlobS
             await db.BlobClaims.Where(c => c.BlobId == id).ExecuteDeleteAsync(ct);
             await tx.CommitAsync(ct);
         }
-        // 数据库先提交再删文件：删文件失败只会留下孤儿文件，不会出现"记录在、文件没了"
+        // 删行已提交，再取得同一把内容锁。若上传已在两次事务之间复用了原件，文件归新记录；
+        // 否则持锁直到磁盘清理完，正在等锁的上传之后才会检查或写入同一个路径。
+        await using var cleanup = await db.Database.BeginTransactionAsync(ct);
+        await BlobAccessService.LockContentAsync(db, sha, ct);
+        if (await db.Blobs.AnyAsync(b => b.Sha256 == sha, ct)) return true;
         try
         {
             await blobs.DeleteAsync(storageKey, ct);
@@ -108,6 +115,7 @@ public sealed class StorageMaintenanceWorker(IServiceScopeFactory scopes, IBlobS
         {
             logger.LogWarning(ex, "删除文件失败 {BlobId}", id);
         }
+        await cleanup.CommitAsync(ct);
         return true;
     }
 }

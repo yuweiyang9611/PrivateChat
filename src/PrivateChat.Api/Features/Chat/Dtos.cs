@@ -36,4 +36,6 @@ public sealed record ReactionsDto(Guid MessageId, Guid ConversationId, long Seq,
 
 public sealed record ReadReceiptDto(Guid ConversationId, Guid UserId, long Seq);
 public sealed record TypingDto(Guid ConversationId, Guid UserId);
-public sealed record SyncResultDto(Dictionary<Guid, List<MessageDto>> Messages, List<Guid> NeedFullReload);
+public sealed record MessageDeletedDto(Guid MessageId, Guid ConversationId, long Seq);
+public sealed record RecallPageDto(List<MessageDeletedDto> Items, Guid? NextId);
+public sealed record SyncResultDto(Dictionary<Guid, List<MessageDto>> Messages, List<Guid> NeedFullReload, RecallPageDto? Recalls = null);
