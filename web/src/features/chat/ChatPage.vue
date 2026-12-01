@@ -113,6 +113,6 @@ function onFocused(found: boolean): void {
 
     <MessageList :conversation-id="id" :focus-seq="focusSeq" class="min-h-0 flex-1" @focused="onFocused" />
 
-    <Composer :conversation-id="id" />
+    <Composer :key="id" :conversation-id="id" />
   </div>
 </template>

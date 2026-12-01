@@ -11,6 +11,13 @@ namespace PrivateChat.Api.Features.Blobs;
 /// </summary>
 public sealed class BlobAccessService(AppDbContext db, DriveAccess drive)
 {
+    /// <summary>同一 SHA 的落盘、登记和回收在各 API 进程间串行。事务结束时 PostgreSQL 会释放锁。</summary>
+    internal static Task LockContentAsync(AppDbContext db, string sha, CancellationToken ct)
+    {
+        if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("内容锁需要数据库事务");
+        return db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({sha}, 1))", ct);
+    }
+
     public async Task<bool> CanReadAsync(Guid blobId, Guid userId, CancellationToken ct)
     {
         if (await db.BlobClaims.AnyAsync(c => c.BlobId == blobId && c.UserId == userId, ct)) return true;

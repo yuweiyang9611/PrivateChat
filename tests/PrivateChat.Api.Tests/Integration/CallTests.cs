@@ -350,6 +350,9 @@ public class CallTests
         var declined = await adminHub.WaitAsync<CallDeclinedDto>("CallDeclined");
         Assert.Equal((call.Id, x.Bob.Id), (declined.CallId, declined.UserId));
         Assert.Null((await GetAsync(x.Admin, call.Id)).EndedAt);
+        await x.BobClient.PostAsync($"/api/calls/{call.Id}/decline", null);
+        var active = await (await x.BobClient.GetAsync("/api/calls/active")).ReadAsync<List<CallDto>>();
+        Assert.Equal([x.Bob.Id], Assert.Single(active).DeclinedUserIds);
 
         // 孩子账号也能接
         var carolJoin = await JoinAsync(x.CarolClient, call.Id);
@@ -868,7 +871,7 @@ public class CallTests
         Assert.Empty(carolHub.All("IncomingCall"));
         // 没进去的家人也看得到谁在里面
         Assert.Equal(x.Bob.Id, (await carolHub.WaitAsync<ParticipantEventDto>("ParticipantJoined")).Participant.UserId);
-        await JoinAsync(x.CarolClient, room.Id);
+        var carolJoin = await JoinAsync(x.CarolClient, room.Id);
         Assert.Empty(await (await x.Admin.GetAsync("/api/calls/active")).ReadAsync<List<CallDto>>());
         Assert.Empty(await (await x.Admin.GetAsync("/api/calls")).ReadAsync<List<CallDto>>());
         Assert.Equal(2, (await (await x.Admin.GetAsync("/api/calls/rooms")).ReadAsync<List<CallDto>>()).Single().Participants.Count);
@@ -884,6 +887,8 @@ public class CallTests
         var after = (await (await x.Admin.GetAsync("/api/calls/rooms")).ReadAsync<List<CallDto>>()).Single();
         Assert.Equal((room.Id, (DateTimeOffset?)null, 0), (after.Id, after.EndedAt, after.Participants.Count));
         Assert.Equal("ended", (await carolHub.WaitAsync<ParticipantLeftDto>("ParticipantLeft", 2)).Reason);
+        Assert.Equal(HttpStatusCode.Gone, (await x.CarolClient.PostAsync($"/api/calls/{room.Id}/join?replacing={carolJoin.ParticipantId}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Gone, (await x.BobClient.PostAsync($"/api/calls/{room.Id}/join?replacing={bobJoin.ParticipantId}", null)).StatusCode);
         await JoinAsync(x.CarolClient, room.Id);
 
         // 掉线的人照样被清理，但房间不结束

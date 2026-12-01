@@ -22,6 +22,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<DerivedBlob> DerivedBlobs => Set<DerivedBlob>();
     public DbSet<Space> Spaces => Set<Space>();
     public DbSet<DriveNode> DriveNodes => Set<DriveNode>();
+    public DbSet<DriveFileRegistration> DriveFileRegistrations => Set<DriveFileRegistration>();
     public DbSet<NodeShare> NodeShares => Set<NodeShare>();
 
     public DbSet<Post> Posts => Set<Post>();
@@ -76,6 +77,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => new { x.ConversationId, x.Seq }).IsUnique();
             e.HasIndex(x => new { x.SenderId, x.ClientMessageId }).IsUnique();
             e.HasIndex(x => x.ConversationId);
+            e.HasIndex(x => x.Id).HasDatabaseName("ix_messages_recalled_id").HasFilter("deleted_at IS NOT NULL");
             e.Property(x => x.Payload).HasColumnType("jsonb");
             e.HasMany(x => x.Attachments).WithOne().HasForeignKey(x => x.MessageId);
             e.HasMany(x => x.Reactions).WithOne().HasForeignKey(x => x.MessageId);
@@ -113,6 +115,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => x.BlobId);
             e.HasIndex(x => x.TrashRootId);
         });
+        b.Entity<DriveFileRegistration>(e => e.HasKey(r => new { r.UserId, r.RequestId }));
         b.Entity<NodeShare>(e =>
         {
             e.HasIndex(x => x.NodeId);
@@ -142,6 +145,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         b.Entity<CallSession>(e =>
         {
+            e.Property(x => x.DeclinedUserIds).HasDefaultValueSql("'{}'");
             e.HasIndex(x => x.ConversationId);
             // 一个会话同一时间只有一通进行中的通话
             e.HasIndex(x => x.ConversationId, "ActiveConversation").HasDatabaseName("ix_call_sessions_active_conversation").IsUnique().HasFilter("ended_at IS NULL AND conversation_id IS NOT NULL");

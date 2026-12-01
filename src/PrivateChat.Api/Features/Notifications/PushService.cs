@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using Lib.Net.Http.WebPush.Authentication;
 using Microsoft.EntityFrameworkCore;
@@ -26,6 +25,41 @@ public static class PushKinds
     public const string Moment = "moment";
 }
 
+/// <summary>离线用户待推送的消息。取走整批后，新到的消息另起一批。</summary>
+public sealed class MessagePushBatches
+{
+    private sealed class Batch
+    {
+        public DateTimeOffset LastAdded;
+        public readonly List<Guid> MessageIds = [];
+    }
+
+    private readonly Dictionary<Guid, Batch> _pending = [];
+    private readonly Lock _gate = new();
+    private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(3);
+
+    public void Add(Guid userId, Guid messageId, DateTimeOffset at)
+    {
+        lock (_gate)
+        {
+            if (!_pending.TryGetValue(userId, out var batch)) _pending[userId] = batch = new();
+            batch.MessageIds.Add(messageId);
+            if (at > batch.LastAdded) batch.LastAdded = at;
+        }
+    }
+
+    public List<(Guid UserId, List<Guid> Ids)> TakeDue(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            var due = _pending.Where(p => now - p.Value.LastAdded >= Debounce)
+                .Select(p => (UserId: p.Key, Ids: p.Value.MessageIds)).ToList();
+            foreach (var (userId, _) in due) _pending.Remove(userId);
+            return due;
+        }
+    }
+}
+
 /// <summary>
 /// Web Push 发送（docs/DESIGN.md 3.5）：
 /// - 新消息只推给不在线、未静音的会话成员，按用户去抖 3 秒合并成一条；
@@ -33,15 +67,7 @@ public static class PushKinds
 /// </summary>
 public sealed class PushService(IHttpClientFactory httpFactory, IServiceScopeFactory scopes, KeyStore keys, IOptions<WebPushOptions> options, PresenceTracker presence, ILogger<PushService> logger)
 {
-    private sealed class Batch
-    {
-        public readonly Lock Gate = new();
-        public DateTimeOffset LastAdded;
-        public readonly List<Guid> MessageIds = [];
-    }
-
-    private readonly ConcurrentDictionary<Guid, Batch> _batches = new();
-    private readonly TimeSpan _debounce = TimeSpan.FromSeconds(3);
+    private readonly MessagePushBatches _batches = new();
     private readonly Lazy<VapidAuthentication> _vapid = new(() => new VapidAuthentication(keys.Vapid.PublicKey, keys.Vapid.PrivateKey) { Subject = options.Value.Subject });
 
     public static string? EndpointOf(string? stored)
@@ -63,29 +89,15 @@ public sealed class PushService(IHttpClientFactory httpFactory, IServiceScopeFac
         foreach (var userId in recipients)
         {
             if (presence.IsOnline(userId)) continue;
-            var batch = _batches.GetOrAdd(userId, _ => new Batch());
-            lock (batch.Gate)
-            {
-                batch.MessageIds.Add(message.Id);
-                batch.LastAdded = now;
-            }
+            _batches.Add(userId, message.Id, DateTimeOffset.UtcNow);
         }
     }
 
     /// <summary>由 PushWorker 每秒调用：把静默超过 3 秒的批次发出去。</summary>
     public async Task FlushDueAsync(CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
-        foreach (var (userId, batch) in _batches)
+        foreach (var (userId, ids) in _batches.TakeDue(DateTimeOffset.UtcNow))
         {
-            List<Guid> ids;
-            lock (batch.Gate)
-            {
-                if (now - batch.LastAdded < _debounce || batch.MessageIds.Count == 0) continue;
-                ids = [.. batch.MessageIds];
-                batch.MessageIds.Clear();
-            }
-            _batches.TryRemove(userId, out _);
             // 发送前再看一眼：这 3 秒里上线了就不打扰
             if (presence.IsOnline(userId)) continue;
             try

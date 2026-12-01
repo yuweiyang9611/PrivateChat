@@ -82,6 +82,15 @@ public class DriveNode
     public Guid? DeletedBy { get; set; }
 }
 
+/// <summary>一次网盘文件登记的回执。彻底删除节点后仍保留，迟到的重试不会把文件重新建回来。</summary>
+public class DriveFileRegistration
+{
+    public Guid UserId { get; set; }
+    public Guid RequestId { get; set; }
+    public Guid NodeId { get; set; }
+    public byte[] RequestHash { get; set; } = [];
+}
+
 public class NodeShare
 {
     public Guid Id { get; set; } = Guid.CreateVersion7();

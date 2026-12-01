@@ -21,12 +21,13 @@ public sealed record ParticipantDto(Guid Id, Guid UserId, bool MicOn, bool CamOn
 public sealed record CallDto(
     Guid Id, Guid? ConversationId, CallType Type, string? RoomSlug, Guid StartedBy,
     DateTimeOffset StartedAt, DateTimeOffset? AnsweredAt, DateTimeOffset? EndedAt, CallEndReason? EndReason,
-    List<ParticipantDto> Participants, List<Guid> JoinedUserIds)
+    List<ParticipantDto> Participants, List<Guid> JoinedUserIds, List<Guid> DeclinedUserIds)
 {
     public static CallDto From(CallSession c) => new(
         c.Id, c.ConversationId, c.Type, c.RoomSlug, c.StartedBy, c.StartedAt, c.AnsweredAt, c.EndedAt, c.EndReason,
         c.Participants.Where(p => p.LeftAt == null).OrderBy(p => p.JoinedAt).Select(ParticipantDto.From).ToList(),
-        c.Participants.OrderBy(p => p.JoinedAt).Select(p => p.UserId).Distinct().ToList());
+        c.Participants.OrderBy(p => p.JoinedAt).Select(p => p.UserId).Distinct().ToList(),
+        c.DeclinedUserIds);
 }
 
 public sealed record JoinResponse(Guid ParticipantId, List<IceServer> IceServers, CallDto Call);

@@ -10,10 +10,12 @@ const ctl = vi.hoisted(() => ({
   fallback: null as Reply | null,
   listCalls: 0,
   overviewCalls: 0,
+  post: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({
   api: {
+    POST: ctl.post,
     GET: async (path: string) => {
       if (path === '/api/drive') {
         ctl.overviewCalls++
@@ -54,11 +56,20 @@ const itemNames = (d: ReturnType<typeof useDriveStore>) => (d.listing?.items ?? 
 beforeEach(async () => {
   setActivePinia(createPinia())
   Object.assign(ctl, { list: [], fallback: null, listCalls: 0, overviewCalls: 0 })
+  ctl.post.mockReset()
   await db.driveListings.clear()
 })
 
 afterEach(() => {
   vi.useRealTimers()
+})
+
+it('上传队列的登记编号会随文件写入请求提交给服务器', async () => {
+  ctl.post.mockResolvedValue(ok({ id: 'node' }))
+  await useDriveStore().addFile(SPACE, null, 'blob', 'photo.jpg', { refresh: false, clientRequestId: 'request' })
+  expect(ctl.post).toHaveBeenCalledWith('/api/drive/files', {
+    body: { spaceId: SPACE, parentId: null, blobId: 'blob', name: 'photo.jpg', onConflict: 'Rename', clientRequestId: 'request' },
+  })
 })
 
 describe('网盘目录的离线副本', () => {

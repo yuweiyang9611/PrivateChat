@@ -1,4 +1,6 @@
 using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -216,6 +218,32 @@ public sealed class DriveService(AppDbContext db, DriveAccess access, BlobAccess
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         await LockSpacesAsync(db, ct, space.Id);
         await RequireContainerWriteAsync(space, req.ParentId, a, ct);
+        var nodeId = Guid.CreateVersion7();
+        if (req.ClientRequestId is { } requestId)
+        {
+            if (requestId == Guid.Empty) throw ApiException.BadRequest("文件登记编号不能为空");
+            // 同一用户的同一个登记编号也可能被两个不同目标同时提交。
+            var requestKey = $"{a.UserId}/{requestId}";
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({requestKey}, 2))", ct);
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{req.SpaceId}\n{req.ParentId}\n{req.BlobId}\n{req.OnConflict}\n{name}"));
+            var previous = await db.DriveFileRegistrations.FindAsync([a.UserId, requestId], ct);
+            if (previous is not null)
+            {
+                if (!previous.RequestHash.AsSpan().SequenceEqual(hash)) throw ApiException.Conflict("此登记编号已用于另一项文件操作");
+                // 文件可能已经被用户改名、移动或删除。只返回仍在有权查看的原目录里的节点。
+                return await Project(db.DriveNodes.Where(n => n.Id == previous.NodeId && n.SpaceId == space.Id
+                    && n.ParentId == req.ParentId && n.DeletedAt == null)).SingleOrDefaultAsync(ct)
+                    ?? throw ApiException.Conflict("先前登记的文件已移动或删除");
+            }
+            db.DriveFileRegistrations.Add(new DriveFileRegistration
+            {
+                UserId = a.UserId, RequestId = requestId, NodeId = nodeId, RequestHash = hash,
+            });
+        }
+        // 长时间暂停后才登记时，原先上传的凭证可能已超过回收宽限期。
+        var sha = await db.Blobs.Where(b => b.Id == req.BlobId).Select(b => b.Sha256).SingleOrDefaultAsync(ct)
+            ?? throw ApiException.NotFound("文件内容");
+        await BlobAccessService.LockContentAsync(db, sha, ct);
         var blob = await db.Blobs.FirstOrDefaultAsync(b => b.Id == req.BlobId, ct) ?? throw ApiException.NotFound("文件内容");
         if (!await blobAccess.CanReferenceAsync(blob.Id, a.UserId, ct)) throw ApiException.Forbidden("无权使用该文件内容");
         await EnsureQuotaAsync(space, blob.Size, ct);
@@ -229,7 +257,7 @@ public sealed class DriveService(AppDbContext db, DriveAccess access, BlobAccess
         }
         var node = await InsertWithFreeNameAsync(new DriveNode
         {
-            SpaceId = space.Id, ParentId = req.ParentId, Name = name, IsFolder = false,
+            Id = nodeId, SpaceId = space.Id, ParentId = req.ParentId, Name = name, IsFolder = false,
             BlobId = blob.Id, Size = blob.Size, Mime = blob.Mime, CreatedBy = a.UserId,
         }, ct);
         await tx.CommitAsync(ct);

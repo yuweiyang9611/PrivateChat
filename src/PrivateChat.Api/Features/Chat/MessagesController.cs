@@ -51,7 +51,7 @@ public sealed class MessagesController(MessageService messages, IHubContext<Chat
     {
         var m = await messages.RecallAsync(id, User.UserId(), User.Role(), ct);
         await hub.Clients.Group(ChatEvents.ConversationGroup(m.ConversationId))
-            .SendAsync(ChatEvents.MessageDeleted, new { messageId = m.Id, conversationId = m.ConversationId, seq = m.Seq }, ct);
+            .SendAsync(ChatEvents.MessageDeleted, new MessageDeletedDto(m.Id, m.ConversationId, m.Seq), ct);
         return NoContent();
     }
 }

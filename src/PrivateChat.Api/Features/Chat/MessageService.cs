@@ -151,7 +151,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
 
     public async Task<SyncResultDto> SyncAsync(Guid userId, Dictionary<Guid, long> lastSeqs, CancellationToken ct)
     {
-        var result = new SyncResultDto([], []);
+        var result = new SyncResultDto([], [], await RecallsAsync(userId, null, ct));
         var memberOf = await db.ConversationMembers.Where(m => m.UserId == userId).Select(m => m.ConversationId).ToListAsync(ct);
         foreach (var convId in memberOf)
         {
@@ -163,6 +163,20 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
             if (msgs.Count > 0) result.Messages[convId] = msgs.Select(MessageDto.From).ToList();
         }
         return result;
+    }
+
+    // 撤回保留原 seq。每次重连从头对一次撤回编号，老缓存也能补上；实时事件覆盖翻页期间的新撤回。
+    public async Task<RecallPageDto> RecallsAsync(Guid userId, Guid? afterId, CancellationToken ct)
+    {
+        const int pageSize = 200;
+        var q = db.Messages.Where(m => m.DeletedAt != null &&
+            db.ConversationMembers.Any(member => member.UserId == userId && member.ConversationId == m.ConversationId));
+        if (afterId is { } after) q = q.Where(m => m.Id > after);
+        var items = await q.OrderBy(m => m.Id).Select(m => new MessageDeletedDto(m.Id, m.ConversationId, m.Seq))
+            .Take(pageSize + 1).ToListAsync(ct);
+        if (items.Count <= pageSize) return new(items, null);
+        items.RemoveAt(pageSize);
+        return new(items, items[^1].MessageId);
     }
 
     public async Task<long> MarkReadAsync(Guid conversationId, Guid userId, long seq, CancellationToken ct)

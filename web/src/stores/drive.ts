@@ -168,8 +168,8 @@ export const useDriveStore = defineStore('drive', () => {
   }
 
   /** refresh: false 给上传队列用——不等整页刷新，改走 onChanged 的合并刷新 */
-  async function addFile(spaceId: string, parentId: string | null, blobId: string, name: string, opts: { refresh?: boolean } = {}): Promise<NodeDto> {
-    const node = unwrap(await api.POST('/api/drive/files', { body: { spaceId, parentId, blobId, name, onConflict: 'Rename' } }))
+  async function addFile(spaceId: string, parentId: string | null, blobId: string, name: string, opts: { refresh?: boolean; clientRequestId?: string } = {}): Promise<NodeDto> {
+    const node = unwrap(await api.POST('/api/drive/files', { body: { spaceId, parentId, blobId, name, onConflict: 'Rename', clientRequestId: opts.clientRequestId } }))
     if (opts.refresh !== false) await refreshIfShowing(spaceId, parentId)
     return node
   }

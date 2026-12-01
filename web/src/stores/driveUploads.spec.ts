@@ -6,9 +6,11 @@ interface FakeUpload { file: File; resolve: (id: string) => void; reject: (e: un
 const ctl = vi.hoisted(() => ({
   online: true,
   uploads: [] as FakeUpload[],
-  added: [] as { spaceId: string; parentId: string | null; blobId: string; name: string; opts?: { refresh?: boolean } }[],
+  added: [] as { spaceId: string; parentId: string | null; blobId: string; name: string; opts?: { refresh?: boolean; clientRequestId?: string } }[],
   changed: [] as { spaceId: string; parentId?: string | null }[],
   addFails: null as null | Error,
+  loseResponse: false,
+  reconnected: () => {},
 }))
 
 vi.mock('@/upload', () => ({
@@ -27,16 +29,17 @@ vi.mock('@/upload', () => ({
   },
 }))
 
-vi.mock('@/net/online', () => ({ isOnline: () => ctl.online, onOnline: () => () => undefined }))
+vi.mock('@/net/online', () => ({ isOnline: () => ctl.online, onOnline: (cb: () => void) => { ctl.reconnected = cb; return () => undefined } }))
 
 vi.mock('@/stores/drive', () => {
   class DriveError extends Error {}
   return {
     DriveError,
     useDriveStore: () => ({
-      addFile: async (spaceId: string, parentId: string | null, blobId: string, name: string, opts?: { refresh?: boolean }) => {
+      addFile: async (spaceId: string, parentId: string | null, blobId: string, name: string, opts?: { refresh?: boolean; clientRequestId?: string }) => {
         if (ctl.addFails) throw ctl.addFails
         ctl.added.push({ spaceId, parentId, blobId, name, opts })
+        if (ctl.loseResponse) { ctl.online = false; throw new TypeError('Lost response') }
       },
       onChanged: (e: { spaceId: string; parentId?: string | null }) => { ctl.changed.push(e) },
     }),
@@ -50,7 +53,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0))
 
 beforeEach(() => {
   setActivePinia(createPinia())
-  Object.assign(ctl, { online: true, uploads: [], added: [], changed: [], addFails: null })
+  Object.assign(ctl, { online: true, uploads: [], added: [], changed: [], addFails: null, loseResponse: false })
 })
 
 afterEach(() => {
@@ -67,14 +70,14 @@ describe('网盘上传队列', () => {
     ctl.uploads[0]!.resolve('blob-a')
     await tick(); await tick()
     // 登记时不等整页刷新，改走合并刷新（批量上传不会每个文件刷一遍目录）
-    expect(ctl.added).toEqual([{ spaceId: 'space', parentId: 'folder', blobId: 'blob-a', name: 'a', opts: { refresh: false } }])
+    expect(ctl.added).toEqual([{ spaceId: 'space', parentId: 'folder', blobId: 'blob-a', name: 'a', opts: { refresh: false, clientRequestId: q.items[0]!.id } }])
     expect(ctl.changed).toEqual([{ spaceId: 'space', parentId: 'folder' }])
     expect(q.items[0]!.status).toBe('done')
     expect(ctl.uploads).toHaveLength(3)
     expect(q.items[2]!.status).toBe('uploading')
   })
 
-  it('暂停让出名额，继续时接着传', async () => {
+  it('暂停让出名额，恢复后在有名额时接着传', async () => {
     const q = useDriveUploadsStore()
     q.add([file('a'), file('b'), file('c')], 's', null)
     const a = q.items[0]!.id
@@ -84,8 +87,48 @@ describe('网盘上传队列', () => {
     expect(q.items[2]!.status).toBe('uploading') // 让出的名额给了第三个
 
     q.resume(a)
+    expect(ctl.uploads[0]!.paused).toBe(true)
+    expect(q.items[0]!.status).toBe('queued')
+    expect(q.active).toBe(MAX_PARALLEL)
+    ctl.uploads[1]!.resolve('blob-b')
+    await tick()
     expect(ctl.uploads[0]!.paused).toBe(false)
     expect(q.items[0]!.status).toBe('uploading')
+    expect(ctl.uploads).toHaveLength(3)
+    expect(q.active).toBe(MAX_PARALLEL)
+  })
+
+  it('暂停时秒传完成，等恢复再登记', async () => {
+    const q = useDriveUploadsStore()
+    q.add([file('a')], 's', null)
+    q.pause(q.items[0]!.id)
+    ctl.uploads[0]!.resolve('blob-a')
+    await tick()
+    expect(ctl.added).toHaveLength(0)
+    expect(q.items[0]!.status).toBe('paused')
+    q.resume(q.items[0]!.id)
+    await tick()
+    expect(q.items[0]!.status).toBe('done')
+    expect(ctl.added).toHaveLength(1)
+    expect(ctl.uploads).toHaveLength(1)
+  })
+
+  it('登记已到达但回包断线，重连时复用同一登记编号', async () => {
+    const q = useDriveUploadsStore()
+    q.add([file('a')], 's', null)
+    ctl.loseResponse = true
+    ctl.uploads[0]!.resolve('blob-a')
+    await tick()
+    expect(q.items[0]!.status).toBe('queued')
+    ctl.loseResponse = false
+    ctl.online = true
+    ctl.reconnected()
+    await tick()
+    expect(q.items[0]!.status).toBe('done')
+    expect(ctl.added).toHaveLength(2)
+    expect(ctl.added[0]).toEqual(ctl.added[1])
+    expect(ctl.added[0]!.opts?.clientRequestId).toBe(q.items[0]!.id)
+    expect(ctl.uploads).toHaveLength(1)
   })
 
   it('断网导致失败时回到队列，联网前不重新开始', async () => {
@@ -109,7 +152,9 @@ describe('网盘上传队列', () => {
 
     ctl.addFails = null
     q.retry(q.items[0]!.id)
-    expect(q.items[0]!.status).toBe('uploading')
+    await tick()
+    expect(q.items[0]!.status).toBe('done')
+    expect(ctl.uploads).toHaveLength(2)
 
     const b = q.items[1]!.id
     q.cancel(b)

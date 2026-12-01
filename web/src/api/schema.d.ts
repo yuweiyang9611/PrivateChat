@@ -3848,6 +3848,7 @@ export interface components {
             endReason: null | components["schemas"]["CallEndReason"];
             participants: components["schemas"]["ParticipantDto"][];
             joinedUserIds: string[];
+            declinedUserIds: string[];
         };
         /** @enum {unknown} */
         CallEndReason: "Completed" | "Missed" | "Declined" | "Cancelled" | null;
@@ -3927,6 +3928,8 @@ export interface components {
             blobId: string;
             name: string;
             onConflict?: components["schemas"]["NameConflict"];
+            /** Format: uuid */
+            clientRequestId?: null | string;
         };
         CreateFolderRequest: {
             /** Format: uuid */
