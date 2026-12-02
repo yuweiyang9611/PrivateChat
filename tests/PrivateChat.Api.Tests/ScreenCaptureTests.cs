@@ -1,0 +1,140 @@
+using PrivateChat.Agent.Video;
+using PrivateChat.Contracts.Remote;
+
+namespace PrivateChat.Api.Tests
+{
+    public class ScreenCaptureTests
+    {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Denial_retry_waits_for_the_output_and_recovers_on_the_same_dxgi_source(bool service)
+        {
+            var screen = new ScreenInfo(0, new(0, 0, 2, 2), true, @"\\.\DISPLAY1");
+            var dxgi = new DxgiScreenSource();
+            using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Dxgi, new HashSet<string>(), dxgi);
+            if (service) source.DesktopChanged(1, RemoteDesktopKind.Unknown);
+            source.Capture(screen, 2, 2);
+            Assert.True(source.SecureDesktop);
+
+            dxgi.CaptureProblem = "找不到显示器输出 DISPLAY1";
+            source.RetryAfterDenial();
+            Assert.Equal(1, dxgi.ReopenForDenialCalls);
+            for (var retry = 0; retry < 12; retry++)
+            {
+                Assert.Equal(FrameFormat.Nv12, source.Capture(screen, 2, 2).Format);
+                Assert.True(source.SecureDesktop);
+                Assert.Equal("DXGI", source.Name);
+                Assert.Equal(-1, source.ContentEpoch);
+                Assert.Equal(dxgi.CaptureProblem, source.LastProblem);
+            }
+
+            // 持续被拒期间按退避再次触发重建，应继续调用同一 DXGI 来源重枚举而不回退 GDI。
+            source.RetryAfterDenial();
+            Assert.Equal(2, dxgi.ReopenForDenialCalls);
+            Assert.Equal(FrameFormat.Nv12, source.Capture(screen, 2, 2).Format);
+            Assert.True(source.SecureDesktop);
+            Assert.Equal("DXGI", source.Name);
+
+            dxgi.CaptureProblem = null;
+            Assert.Equal(FrameFormat.Nv12, source.Capture(screen, 2, 2).Format);
+            Assert.False(source.SecureDesktop);
+            Assert.Equal("DXGI", source.Name);
+            Assert.Equal(service ? 1 : -1, source.ContentEpoch);
+        }
+
+        [Fact]
+        public void Denial_retry_with_unsupported_duplication_falls_back_to_gdi_for_the_session()
+        {
+            var screen = new ScreenInfo(0, new(0, 0, 2, 2), true, @"\\.\DISPLAY1");
+            var dxgi = new DxgiScreenSource { ReopenFailure = "DuplicateOutput：DXGI_ERROR_UNSUPPORTED" };
+            using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Dxgi, new HashSet<string>(), dxgi);
+            source.DesktopChanged(1, RemoteDesktopKind.Normal);
+            source.Capture(screen, 2, 2);
+            Assert.True(source.SecureDesktop);
+
+            source.RetryAfterDenial();
+            Assert.Equal(1, dxgi.ReopenForDenialCalls);
+            Assert.True(dxgi.Disposed);
+            Assert.False(source.SecureDesktop);
+            Assert.Equal(dxgi.ReopenFailure, source.LastProblem);
+            Assert.Equal(1, source.CaptureDeniedCount);
+            source.DesktopChanged(2, RemoteDesktopKind.Normal);
+            Assert.Equal(FrameFormat.Bgra, source.Capture(screen, 2, 2).Format);
+            Assert.Equal($"GDI（桌面复制不能用：{dxgi.ReopenFailure}）", source.Name);
+            source.RetryAfterDenial();
+            Assert.Equal(1, dxgi.ReopenForDenialCalls);
+        }
+
+        [Theory]
+        [InlineData(RemoteDesktopKind.Unknown, false)]
+        [InlineData(RemoteDesktopKind.SignIn, false)]
+        [InlineData(RemoteDesktopKind.Normal, false)]
+        [InlineData(RemoteDesktopKind.SecurePrompt, true)]
+        [InlineData(RemoteDesktopKind.LockScreen, true)]
+        public void Denied_duplication_only_uses_temporary_gdi_on_recognized_secure_desktops(RemoteDesktopKind kind, bool useGdi)
+        {
+            var screen = new ScreenInfo(0, new(0, 0, 2, 2), true, "DISPLAY1");
+            using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Dxgi, new HashSet<string>());
+            source.DesktopChanged(1, RemoteDesktopKind.Normal);
+            source.Capture(screen, 2, 2);
+            Assert.True(source.SecureDesktop);
+
+            source.DesktopChanged(2, kind);
+            for (var retry = 0; retry < 12; retry++)
+            {
+                source.Capture(screen, 2, 2);
+                Assert.Equal(!useGdi, source.SecureDesktop);
+                Assert.Equal(useGdi, source.Name == ScreenCapture.TemporaryGdi);
+                Assert.Equal(useGdi ? 2 : -1, source.ContentEpoch);
+            }
+        }
+    }
+}
+
+// 测试项目跨平台编译 ScreenCapture，只有下层的 Windows 抓屏实现换成替身。
+namespace PrivateChat.Agent.Video
+{
+    internal sealed class DxgiScreenSource : IDisposable
+    {
+        public string Name => "DXGI";
+        public bool HasDesktopImage => CaptureProblem is null;
+        public bool SecureDesktop => Denied;
+        public bool Denied { get; private set; }
+        public string? CaptureProblem { get; set; } = "DuplicateOutput1：E_ACCESSDENIED";
+        public string? Problem => Denied ? CaptureProblem : null;
+        public string? LastProblem { get; private set; }
+        public int CaptureDeniedCount { get; private set; }
+        public int ReopenForDenialCalls { get; private set; }
+        public string? ReopenFailure { get; init; }
+        public bool Disposed { get; private set; }
+        public void DesktopChanged() => Denied = false;
+        public void ReopenForDenial()
+        {
+            ReopenForDenialCalls++;
+            if (ReopenFailure is not null) throw new CaptureFallbackException(ReopenFailure);
+        }
+        public CapturedFrame Capture(ScreenInfo screen, int width, int height)
+        {
+            Denied = CaptureProblem is not null;
+            if (CaptureProblem is not null) LastProblem = CaptureProblem;
+            if (CaptureProblem == "DuplicateOutput1：E_ACCESSDENIED") CaptureDeniedCount++;
+            return new([], width, height, width, FrameFormat.Nv12);
+        }
+        public (int VendorId, string Adapter)? Adapter(string name) => null;
+        public int AdapterVendorId(ScreenInfo screen) => 0;
+        public void Dispose() => Disposed = true;
+    }
+
+    internal sealed class GdiScreenSource : IDisposable
+    {
+        public const string GdiName = "GDI";
+        public int ContentEpoch { get; private set; } = -1;
+        public IReadOnlyList<ScreenInfo> Screens() => [];
+        public void DesktopChanged(int epoch, RemoteDesktopKind kind) => ContentEpoch = epoch;
+        public CapturedFrame Capture(ScreenInfo screen, int width, int height) => new([], width, height, width * 4);
+        public void Dispose() { }
+    }
+
+    internal sealed class CaptureFallbackException(string message) : Exception(message);
+}

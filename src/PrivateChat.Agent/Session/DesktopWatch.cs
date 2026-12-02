@@ -35,7 +35,7 @@ internal sealed class DesktopWatch
     private readonly AutoResetEvent _wake = new(false);
     private Thread? _thread;
     private volatile bool _stopped;
-    private volatile bool _probeNormal = true;
+    private long _normalProbeAt = long.MinValue;
     private bool _lost;
     private long _lastConsoleCheck = -ConsoleCheckMs;
     private string? _lastError;
@@ -69,13 +69,34 @@ internal sealed class DesktopWatch
     /// <summary>写日志用的说明（界面变了、认不出来的原因）。在这个线程上触发。</summary>
     public event Action<string>? Note;
 
+    /// <summary>每种暂停原因在本次会话首次出现时报告一次（已脱敏）。</summary>
+    public event Action<string>? UnknownCause;
+    /// <summary>每次连续进入某种认不出来的原因时报告一次（按区间去重、已脱敏，供结构化桌面遥测计数）。</summary>
+    public event Action<string>? UnknownCauseEntered;
+    private string? _lastTelemetryCause;
+
     /// <summary>每看一次、交给 gate 之前（拿着锁，同一个时间）：锁屏那边要先知道电脑前的人动没动键鼠、锁屏标志（Start 之前设）。</summary>
     public Action<DesktopSnapshot, long>? BeforeObserve { get; set; }
     /// <summary>看的时候出了意外的错（同样的错只报一次）。在这个线程上触发。</summary>
     public event Action<Exception>? Error;
 
-    /// <summary>最近一次看到的（不算截屏被拒）是平常的桌面：采集线程据此决定要不要再试一次截屏。</summary>
-    public bool ProbeSaysNormal => _probeNormal;
+    /// <summary>最近一次探测仍然新鲜，并且在未锁定的普通桌面。采集线程据此重试截屏和唤醒显示器。</summary>
+    public bool ProbeSaysNormal
+    {
+        get
+        {
+            var at = Interlocked.Read(ref _normalProbeAt);
+            return at != long.MinValue && Now() - at <= DesktopGate.FreshMs;
+        }
+    }
+
+    /// <summary>在桌面锁内查询。服务要求按锁屏处理时，即使探测暂时还报普通桌面也不能唤醒。</summary>
+    public bool NormalForDisplayPower(bool canTryCapture) => ProbeSaysNormal && !_gate.LockHeld && _gate.Kind switch
+    {
+        RemoteDesktopKind.Normal => canTryCapture && !_gate.FollowFailed,
+        RemoteDesktopKind.Unknown => _sourceDenied(),
+        _ => false,
+    };
 
     public void Start()
     {
@@ -189,11 +210,22 @@ internal sealed class DesktopWatch
             }
         }
         var raw = DesktopPolicy.Classify(s);
-        _probeNormal = raw == RemoteDesktopKind.Normal;
         var denied = raw == RemoteDesktopKind.Normal && _sourceDenied();
         var kind = denied ? RemoteDesktopKind.Unknown : raw;
         if (kind == RemoteDesktopKind.Unknown)
-            Cause(failed ? "看输入桌面时出错" : denied ? "截屏被拒（桌面复制说是安全桌面），系统却说是平常的桌面" : DesktopPolicy.UnknownCause(s));
+        {
+            var cause = failed ? "看输入桌面时出错" : denied ? "截屏被拒（桌面复制说是安全桌面），系统却说是平常的桌面" : DesktopPolicy.UnknownCause(s);
+            // 自定义桌面的名字可能包含第三方程序或敏感信息：遥测只保留 Windows 自带类别，其余归入“其他”
+            var safe = cause is null ? null : TelemetryPrivacy.IsUnknownCause(cause) ? cause : DesktopPolicy.UnknownCause(s with { Name = "其他" });
+            Cause(cause, safe);
+            if (UnknownCauseEntered is { } entered && safe is not null && safe != _lastTelemetryCause)
+            {
+                try { entered(safe); }
+                catch (Exception ex) { Report(ex); }
+            }
+            _lastTelemetryCause = safe;
+        }
+        else _lastTelemetryCause = null;
 
         bool applied, known;
         RemoteDesktopKind before, after;
@@ -203,6 +235,7 @@ internal sealed class DesktopWatch
         bool uac;
         lock (_gateLock)
         {
+            Interlocked.Exchange(ref _normalProbeAt, raw == RemoteDesktopKind.Normal ? now : long.MinValue);
             before = _gate.Kind;
             known = _gate.Known;
             if (BeforeObserve is { } observing)
@@ -245,10 +278,13 @@ internal sealed class DesktopWatch
         _countedAt = now;
     }
 
-    private void Cause(string? cause)
+    private void Cause(string? cause, string? safe)
     {
         if (cause is null || !_causes.Add(cause)) return;
         Say($"桌面：认不出来，先暂停（{cause}；同样的原因不再记）");
+        if (safe is null) return;
+        try { UnknownCause?.Invoke(safe); }
+        catch (Exception ex) { Report(ex); }
     }
 
     private void Say(string note)

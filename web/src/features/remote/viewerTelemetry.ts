@@ -2,6 +2,7 @@ import type { TelemetryStat, ViewerPlaybackTelemetry, ViewerSessionTelemetry } f
 import type { FastPlaybackDelta } from './playbackCounters'
 import type { ViewerStartupTelemetry } from './telemetry'
 import { ViewerStartup } from './viewerStartup'
+import { DesktopKind, DesktopReason, desktopReasonName } from './protocol'
 
 // 控制端这边的遥测（docs/DESIGN.md"远程协助遥测"）：这次远程里这个浏览器看到的画面怎么样——每秒解出几帧、卡住过几次、
 // 要过几次关键帧、请对方少发过几次、快速线路断过几次……RemoteClient 在事情发生的地方各记一笔，每秒给一次状态；
@@ -121,13 +122,13 @@ export class Notes {
     return { items: this.items.map((n) => ({ ...n })), others: this.others }
   }
 
-  static from(saved: unknown): Notes {
+  static from(saved: unknown, allow: (text: string) => boolean = () => true): Notes {
     const notes = new Notes()
     const o = (saved ?? {}) as Partial<SavedNotes>
     if (Array.isArray(o.items)) {
       for (const n of o.items.slice(0, MAX_NOTES - 1)) {
         const text = typeof n?.text === 'string' ? clipNote(n.text) : ''
-        if (text) notes.items.push({ text, count: Math.max(1, Math.floor(num(n.count))) })
+        if (text && allow(text)) notes.items.push({ text, count: Math.max(1, Math.floor(num(n.count))) })
       }
     }
     notes.others = Math.max(0, Math.floor(num(o.others)))
@@ -168,6 +169,9 @@ export interface ViewerEnvironment {
 
 /** 存到 sessionStorage 里的（刷新页面接着同一次远程时接着记） */
 interface SavedTelemetry {
+  desktop?: { pauseCount: number; pausedMs: number; reasons: SavedNotes; lockMs: number; promptMs: number }
+  relayReconnects?: number
+  audioMs?: number
   startup?: ViewerStartupTelemetry | null
   playback?: SavedPlayback
   v: 1
@@ -224,6 +228,35 @@ export class ViewerTelemetry {
   private lossPermille = new Series()
   private lineProblems = new Notes()
   private errors = new Notes()
+  private pauseReasons = new Notes()
+  private pauseReason: string | null = null
+  private visibleKind: number | null = null
+  private pauseCount = 0
+  private pausedMs = 0
+  private lockMs = 0
+  private promptMs = 0
+  private audioMs = 0
+  private relayReconnects = 0
+
+  desktopChanged(now: number, paused: boolean, reason: number | undefined, visibleKind: number | null): void {
+    const reported = reason && Object.values(DesktopReason).some(v => v === reason) ? desktopReasonName(reason) : null
+    const next = paused ? reported ?? this.pauseReason ?? 'Unknown' : null
+    if (next === this.pauseReason && visibleKind === this.visibleKind) return
+    this.account(now)
+    if (next && !this.pauseReason) this.pauseCount++
+    if (next && next !== this.pauseReason) this.pauseReasons.add(next)
+    this.pauseReason = next
+    this.visibleKind = visibleKind
+    this.revision++
+  }
+
+  relayReconnected(): void { this.relayReconnects++; this.revision++ }
+
+  audioPlayed(ms: number): void {
+    if (!Number.isFinite(ms) || ms <= 0) return
+    this.audioMs += ms
+    this.revision++
+  }
   private totalMs = 0
   private relayMs = 0
   private realtimeMs = 0
@@ -267,6 +300,7 @@ export class ViewerTelemetry {
     const watching = s.visible && s.connected && s.line !== 'connecting'
     const changed = watching !== this.watching || s.line !== this.state.line
     this.state = { ...s }
+    if (!s.connected) { this.pauseReason = null; this.visibleKind = null }
     if (!changed) return
     // 不看了，或者换了线路（两条线路上帧的时间对不上）：正停着的画面算到这里为止；之后从出第一帧重新算
     if (this.watching) this.cut(now)
@@ -417,8 +451,13 @@ export class ViewerTelemetry {
       else if (this.state.connected && this.state.line === 'realtime') realtimeMs += pending
     }
     const optional = (s: Series): TelemetryStat | null => (s.samples ? s.stat() : null)
+    const desktop = this.desktopTimes(now)
     return {
       final,
+      desktop: { pauseCount: this.pauseCount, pauseReasons: this.pauseReasons.list(),
+        pausedMs: Math.round(desktop.pausedMs), lockScreenSeconds: Math.floor(desktop.lockMs / 1000),
+        securePromptSeconds: Math.floor(desktop.promptMs / 1000) },
+      audioSeconds: Math.floor(this.audioMs / 1000), relayReconnects: this.relayReconnects,
       startup: this.startup.snapshot(now),
       browser: env.browser,
       platform: env.platform,
@@ -452,6 +491,8 @@ export class ViewerTelemetry {
   save(now: number): SavedTelemetry {
     return {
       v: 1,
+      desktop: { pauseCount: this.pauseCount, reasons: this.pauseReasons.toJSON(), ...this.desktopTimes(now) },
+      audioMs: this.audioMs, relayReconnects: this.relayReconnects,
       startup: this.startup.snapshot(now),
       playback: { ...this.playbackCounts(), fastDecodeMs: this.fastDecodeMs.toJSON(), relayDecodeQueue: this.relayDecodeQueue.toJSON() },
       decodedFps: this.decodedFps.toJSON(),
@@ -492,6 +533,13 @@ export class ViewerTelemetry {
     t.lineProblems = Notes.from(o.lineProblems)
     t.errors = Notes.from(o.errors)
     const count = (v: unknown): number => Math.max(0, Math.floor(num(v)))
+    t.pauseCount = count(o.desktop?.pauseCount)
+    t.pausedMs = count(o.desktop?.pausedMs)
+    t.lockMs = count(o.desktop?.lockMs)
+    t.promptMs = count(o.desktop?.promptMs)
+    t.pauseReasons = Notes.from(o.desktop?.reasons, text => Object.hasOwn(DesktopReason, text))
+    t.audioMs = Math.max(0, num(o.audioMs))
+    t.relayReconnects = count(o.relayReconnects)
     t.totalMs = Math.max(0, num(o.totalMs))
     t.relayMs = Math.max(0, num(o.relayMs))
     t.realtimeMs = Math.max(0, num(o.realtimeMs))
@@ -506,8 +554,21 @@ export class ViewerTelemetry {
   }
 
   /** 把时间记到上一个状态上：总时长，画面在中继 / 快速线路上的时长 */
+  private desktopTimes(now: number) {
+    const dt = this.accountedAt === null ? 0 : now - this.accountedAt
+    const viewed = this.state.connected && this.state.visible && dt > 0 && dt <= MAX_GAP_MS ? dt : 0
+    return { pausedMs: this.pausedMs + (this.pauseReason ? viewed : 0),
+      lockMs: this.lockMs + (this.visibleKind === DesktopKind.LockScreen ? viewed : 0),
+      promptMs: this.promptMs + (this.visibleKind === DesktopKind.SecurePrompt ? viewed : 0) }
+  }
+
   private account(now: number): void {
     const at = this.accountedAt
+    const times = this.desktopTimes(now)
+    if (times.pausedMs !== this.pausedMs || times.lockMs !== this.lockMs || times.promptMs !== this.promptMs) this.revision++
+    this.pausedMs = times.pausedMs
+    this.lockMs = times.lockMs
+    this.promptMs = times.promptMs
     this.accountedAt = now
     if (at === null) return
     const dt = now - at

@@ -377,6 +377,11 @@ function startClient(): void {
   line.value = 'relay'
   lineProblem.value = null
   desktop.value = null
+  const data = telemetryFor(props.id)
+  function noteDesktop() {
+    data.desktopChanged(performance.now(), secureDesktop.value, pausedDesktop.value?.reason,
+      !secureDesktop.value && desktop.value?.see ? desktop.value.kind : null)
+  }
   const c = new RemoteClient(props.id, canvas.value, {
     state: (s) => {
       link.value = s
@@ -414,6 +419,7 @@ function startClient(): void {
         surface?.getContext('2d')?.clearRect(0, 0, surface.width, surface.height)
       }
       blocked.value = code === StatusCode.Ok ? null : { code, message }
+      noteDesktop()
     },
     // 对方说在哪种界面上、为什么停了：暂停的遮罩照旧跟着状态（Status）走，这里只换上它说的原因
     desktop: (d) => {
@@ -421,6 +427,7 @@ function startClient(): void {
       const changed = desktop.value?.epoch !== d.epoch
       if (changed || !d.see || !d.fresh) seenEpoch.value = null
       desktop.value = d
+      noteDesktop()
       if (changed || !d.operate) {
         clearPendingInput()
         textOpen.value = false
@@ -452,7 +459,7 @@ function startClient(): void {
       // 快速线路接不上、中途断了：不自动换线路，把原因摆在画面上，由用户决定要不要切到标准线路
       lineProblem.value = problem ?? null
     },
-  }, telemetryFor(props.id))
+  }, data)
   client = c
   // 画质按这台设备上记着的来：先交给它记着，对方连上来就发（老版本的程序按最接近的那一档）
   quality.value = legacyQualityOf(videoSettings.value)

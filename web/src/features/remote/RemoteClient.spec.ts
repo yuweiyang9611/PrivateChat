@@ -103,7 +103,7 @@ it('收到视频配置或排队解码都不算出图，手动切回中继后实�
   expect(telemetry.startup.snapshot(performance.now())).toEqual({
     firstFrameLine: 'relay', connectToFirstFrameMs: 462, requestToFirstFrameMs: null,
     attempts: [
-      { attempt: 1, totalMs: 100, outcome: 'failed', publisherWaitMs: 100, pullToFirstFrameMs: null },
+      { attempt: 1, totalMs: 100, outcome: 'failed', failureReason: '对方电脑接不上快速线路', publisherWaitMs: 100, pullToFirstFrameMs: null },
       { attempt: 2, totalMs: 50, outcome: 'cancelled', publisherWaitMs: 50, pullToFirstFrameMs: null },
     ],
   })

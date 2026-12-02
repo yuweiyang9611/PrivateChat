@@ -80,7 +80,7 @@ public sealed partial class SessionRunner
             var before = gate.Generation;
             gate.HoldLock(held);
             release = before != gate.Generation;
-            if (_peer) ReportDesktop(gate);
+            ReportDesktop(gate);
         }
         AgentLog.Info(held ? $"服务说这个会话锁上了（第 {generation} 代）：平常桌面、UAC 都先按锁屏算" : $"服务确认这个会话解锁了（第 {generation} 代）");
         Narrowed(release);
@@ -117,7 +117,7 @@ public sealed partial class SessionRunner
                 var before = gate.Generation;
                 gate.Restrict();
                 release = before != gate.Generation;
-                if (_peer) ReportDesktop(gate);
+                ReportDesktop(gate);
             }
         }
         if (!changed) return;
@@ -146,7 +146,7 @@ public sealed partial class SessionRunner
             var generation = gate.Generation;
             gate.Restrict();
             release = generation != gate.Generation;
-            if (_peer) ReportDesktop(gate);
+            ReportDesktop(gate);
         }
         Narrowed(release);
     }
@@ -206,8 +206,25 @@ public sealed partial class SessionRunner
         }
     }
 
+    private void TrackTelemetryDesktop(DesktopGate gate)
+    {
+        if (!gate.Known) return;
+        var reason = !gate.Access.See && gate.Reason == RemoteDesktopReason.None ? RemoteDesktopReason.Unknown : gate.Reason;
+        TrackTelemetryDesktop(gate.Epoch, gate.Kind, reason);
+    }
+
+    // 调用方持有 _desktop。轮询不变时只比较类别，不进入遥测锁。
+    private void TrackTelemetryDesktop(int epoch, RemoteDesktopKind kind, RemoteDesktopReason reason)
+    {
+        if (_telemetry is null || _telemetryDesktop == (epoch, kind, reason)) return;
+        var transition = _telemetryDesktop is { } old && (old.Epoch != epoch || old.Kind != kind);
+        _telemetryDesktop = (epoch, kind, reason);
+        _telemetry.DesktopSegment(kind, reason, transition);
+    }
+
     private void TrackDesktop(DesktopGate gate)
     {
+        TrackTelemetryDesktop(gate);
         if (string.Equals(gate.Name, DesktopPolicy.WinlogonDesktop, StringComparison.OrdinalIgnoreCase)) _winlogonObservedAt = Environment.TickCount64;
         var state = (gate.Kind, See: gate.Access.See && !gate.FollowFailed, Operate: gate.Access.Operate && !gate.FollowFailed && gate.FenceOpen);
         if (state == _reportedDesktop) return;
@@ -238,7 +255,11 @@ public sealed partial class SessionRunner
     {
         if (_gate is null)
         {
-            line?.Publisher.SendVideo(ts, frame.Data);
+            if (line is not null)
+            {
+                line.Publisher.SendVideo(ts, frame.Data);
+                _telemetry?.VideoSent();
+            }
             if (VerboseLine && line is not null && frame.IsKey) AgentLog.Info($"快速线路：发了一个关键帧，{frame.Data.Length} 字节（时间戳 {ts}）");
             return lineOnly || Relay();
         }
@@ -276,8 +297,16 @@ public sealed partial class SessionRunner
                     {
                         lock (_desktop)
                             if (!_peer || _cts.IsCancellationRequested || packet.Line != _line || _gate!.Epoch != packet.Epoch || !_gate.CanSee()) continue;
-                        if (packet.Audio) packet.Line.Publisher.SendAudio(packet.Timestamp, packet.Data);
-                        else packet.Line.Publisher.SendVideo(packet.Timestamp, packet.Data);
+                        if (packet.Audio)
+                        {
+                            packet.Line.Publisher.SendAudio(packet.Timestamp, packet.Data);
+                            NoteAudioSent();
+                        }
+                        else
+                        {
+                            packet.Line.Publisher.SendVideo(packet.Timestamp, packet.Data);
+                            _telemetry?.VideoSent();
+                        }
                     }
                 }
             }
@@ -327,6 +356,7 @@ public sealed partial class SessionRunner
         {
             if (line is null) return Send(RemoteFrames.Audio(timestamp, RemoteAudioCodec.Opus, Audio.AudioFormat.Channels, packet));
             line.Publisher.SendAudio(timestamp, packet.ToArray());
+            NoteAudioSent();
             return true;
         }
         lock (_desktop)

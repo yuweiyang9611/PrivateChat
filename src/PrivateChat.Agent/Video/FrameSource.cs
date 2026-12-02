@@ -31,6 +31,8 @@ public interface IFrameSource : IDisposable
 {
     void DesktopChanged(int epoch, PrivateChat.Contracts.Remote.RemoteDesktopKind kind) { }
     int ContentEpoch => -1;
+    string? LastProblem => null;
+    int CaptureDeniedCount => 0;
 
     IReadOnlyList<ScreenInfo> Screens();
 
@@ -45,6 +47,9 @@ public interface IFrameSource : IDisposable
 
     /// <summary>真屏幕上已经知道现在是锁屏 / 安全桌面（桌面复制被拒）。</summary>
     bool SecureDesktop => false;
+
+    /// <summary>系统确认在未锁定的平常桌面但截屏持续被拒时，请来源尝试一次完整重建（如重新枚举 DXGI 输出）。</summary>
+    void RetryAfterDenial() { }
 }
 
 public static class FrameGeometry

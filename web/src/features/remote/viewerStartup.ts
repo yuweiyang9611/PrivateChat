@@ -1,4 +1,30 @@
-import type { ViewerFastAttemptTelemetry, ViewerStartupTelemetry } from './telemetry'
+import type { IceCandidateType, ViewerFastAttemptTelemetry, ViewerStartupTelemetry } from './telemetry'
+
+export function candidateType(value: unknown): IceCandidateType | null {
+  return value === 'host' || value === 'srflx' || value === 'prflx' || value === 'relay' ? value : null
+}
+
+// 与 TelemetryPrivacy.ScrubDiagnostic 一致。带 IPv4 后缀的 IPv6 由点分地址规则识别。
+const privateDetail = /[\\/]|(?:^|\s)[a-z]=|candidate:|\.\p{L}|\b[a-z]:[^\s\\/:]|\b(?:\d{1,3}\.){3}\d{1,3}\b/iu
+const ipv6Candidate = /(?:^|\W)((?:[\da-f]{0,4}:){2,8}[\da-f]{0,4})(?![\w:])/giu
+
+export function diagnosticNote(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()
+  if (!text) return undefined
+  if (privateDetail.test(text.replaceAll('ICE/DTLS', 'ICE DTLS'))) return '<已脱敏>'
+  for (const [, address] of text.matchAll(ipv6Candidate)) {
+    try {
+      new URL('http://[' + address + ']')
+      return '<已脱敏>'
+    } catch {
+      // URL 的 IPv6 解析器会拒绝时间戳、组数错误等合法诊断文本中的片段。
+    }
+  }
+  return Array.from(text).slice(0, 160).join('')
+}
+
+type AttemptDetails = Pick<ViewerFastAttemptTelemetry, 'gatherMs' | 'localCandidateType' | 'remoteCandidateType' | 'failureReason'>
 
 type Line = NonNullable<ViewerStartupTelemetry['firstFrameLine']>
 type Outcome = ViewerFastAttemptTelemetry['outcome']
@@ -26,7 +52,7 @@ export class ViewerStartup {
   private requestMs: number | null = null
   private connectMs: number | null = null
   private attempts: ViewerFastAttemptTelemetry[] = []
-  private pending: { attempt: number; start: number; requested: boolean; pull: number | null } | null = null
+  private pending: { attempt: number; start: number; requested: boolean; pull: number | null; details: AttemptDetails } | null = null
   private readonly changed: () => void
 
   constructor(changed: () => void) { this.changed = changed }
@@ -47,14 +73,26 @@ export class ViewerStartup {
     this.finish(now, 'cancelled')
     const attempt = (this.attempts.at(-1)?.attempt ?? 0) + 1
     if (this.attempts.length === MAX_ATTEMPTS) this.attempts.shift()
-    this.pending = { attempt, start: now, requested, pull: null }
+    this.pending = { attempt, start: now, requested, pull: null, details: {} }
     this.changed()
   }
 
-  pulling(now: number): void {
+  pulling(now: number): number {
     // 对端可能重新发布了一代新轨道，这次拉流没有对应的请求时刻。
     if (!this.pending || this.pending.pull !== null) this.begin(now, false)
     this.pending!.pull = now
+    this.changed()
+    return this.pending!.attempt
+  }
+
+  // getStats 可能在首帧之后才返回。按尝试序号填回原记录。
+  details(attempt: number, update: AttemptDetails): void {
+    const row = this.pending?.attempt === attempt ? this.pending.details : this.attempts.find(a => a.attempt === attempt)
+    if (!row) return
+    if (update.gatherMs != null) row.gatherMs = duration(update.gatherMs)
+    if (update.localCandidateType !== undefined) row.localCandidateType = candidateType(update.localCandidateType)
+    if (update.remoteCandidateType !== undefined) row.remoteCandidateType = candidateType(update.remoteCandidateType)
+    if (update.failureReason) row.failureReason = diagnosticNote(update.failureReason)
     this.changed()
   }
 
@@ -67,8 +105,9 @@ export class ViewerStartup {
     this.changed()
   }
 
-  finish(now: number, outcome: 'failed' | 'cancelled' | 'firstFrame'): void {
+  finish(now: number, outcome: 'failed' | 'cancelled' | 'firstFrame', reason?: string): void {
     if (!this.pending) return
+    if (outcome === 'failed' && reason) this.pending.details.failureReason = diagnosticNote(reason)
     this.attempts.push(this.measure(now, outcome))
     this.pending = null
     this.changed()
@@ -78,7 +117,7 @@ export class ViewerStartup {
     const { attempt, start, requested, pull } = this.pending!
     return { attempt, outcome, totalMs: elapsed(start, now) ?? 0,
       publisherWaitMs: requested ? elapsed(start, pull ?? now) : null,
-      pullToFirstFrameMs: elapsed(pull, now) }
+      pullToFirstFrameMs: elapsed(pull, now), ...this.pending!.details }
   }
 
   snapshot(now: number): ViewerStartupTelemetry | null {
@@ -103,6 +142,7 @@ export class ViewerStartup {
       this.attempts.push({ attempt: a.attempt, outcome: a.outcome === 'pending' ? 'cancelled' : a.outcome,
         totalMs: duration(a.totalMs) ?? 0, publisherWaitMs: duration(a.publisherWaitMs),
         pullToFirstFrameMs: duration(a.pullToFirstFrameMs) })
+      this.details(a.attempt, a)
     }
   }
 }

@@ -176,6 +176,54 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
         return consent;
     }
 
+    /// <summary>
+    /// 托盘进程可能打不开 SYSTEM 的 consent.exe。按进程号再查一次，仍认不出前台时暂停。
+    /// </summary>
+    internal static ForegroundConsentState ProbeForegroundConsent(uint ownSession)
+    {
+        var window = Native.GetForegroundWindow();
+        if (window == IntPtr.Zero) return ForegroundConsentState.NotConsent;
+        Native.GetWindowThreadProcessId(window, out var pid);
+        if (pid == 0) return ForegroundConsentState.Unknown;
+        var process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process != IntPtr.Zero)
+        {
+            try
+            {
+                var buffer = new char[1024];
+                var length = buffer.Length;
+                if (Native.QueryFullProcessImageNameW(process, 0, buffer, ref length) && length > 0)
+                    return ConsentPath.AsSpan().Equals(buffer.AsSpan(0, length), StringComparison.OrdinalIgnoreCase)
+                        ? ForegroundConsentState.Consent : ForegroundConsentState.NotConsent;
+            }
+            finally { Native.CloseHandle(process); }
+        }
+
+        var image = ImageByPid(pid);
+        if (image is null)
+        {
+            // Toolhelp 的快照里只有文件名；按 PID 找，避免把后台另一个同名进程当作前台。
+            try { image = ProcessList.Named(string.Empty).FirstOrDefault(p => (uint)p.Pid == pid)?.Name; }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+        if (string.IsNullOrWhiteSpace(image)) return ForegroundConsentState.Unknown;
+        if (!image.EndsWith(@"\System32\consent.exe", StringComparison.OrdinalIgnoreCase) &&
+            !image.Equals("consent.exe", StringComparison.OrdinalIgnoreCase))
+            return ForegroundConsentState.NotConsent;
+        return Native.ProcessIdToSessionId(pid, out var session) && session == ownSession
+            ? ForegroundConsentState.Consent : ForegroundConsentState.Unknown;
+    }
+
+    private static unsafe string? ImageByPid(uint pid)
+    {
+        const int capacity = 1024;
+        char* buffer = stackalloc char[capacity];
+        var info = new Native.ProcessIdInfo { ProcessId = pid, MaximumLength = capacity * sizeof(char), Buffer = (nint)buffer };
+        var status = Native.NtQuerySystemInformation(Native.SystemProcessIdInformation, ref info, sizeof(Native.ProcessIdInfo), out _);
+        return status >= 0 && info.Length is > 0 and <= capacity * sizeof(char) && info.Length % sizeof(char) == 0
+            ? new string(buffer, 0, info.Length / sizeof(char)) : null;
+    }
+
     private static bool IsSystemConsent(uint pid)
     {
         var consent = false;
@@ -218,6 +266,19 @@ internal sealed class SystemDesktopProbe(uint ownSession) : IDesktopProbe
 
     private static class Native
     {
+        public const int SystemProcessIdInformation = 88;
+        // HANDLE ProcessId，随后是 UNICODE_STRING（字节长度、容量、调用方提供的缓冲区）。
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ProcessIdInfo
+        {
+            public nuint ProcessId;
+            public ushort Length, MaximumLength;
+            public nint Buffer;
+        }
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtQuerySystemInformation(int infoClass, ref ProcessIdInfo info, int size, out int returned);
+
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         public const uint TOKEN_QUERY = 0x0008;
         public const uint DESKTOP_READOBJECTS = 0x0001;

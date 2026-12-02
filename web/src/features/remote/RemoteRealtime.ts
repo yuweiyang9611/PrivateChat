@@ -1,6 +1,8 @@
 import { api } from '@/api/client'
-import { unwrap } from '@/stores/remote'
+import { RemoteApiError, unwrap } from '@/stores/remote'
 import type { ReceiverReport } from './protocol'
+import { candidateType } from './viewerStartup'
+import type { IceCandidateType } from './telemetry'
 import { FastPlaybackCounters, type FastPlaybackDelta } from './playbackCounters'
 
 export interface RealtimeInfo {
@@ -8,12 +10,22 @@ export interface RealtimeInfo {
   iceServers: { urls: string[]; username?: string | null; credential?: string | null }[]
 }
 
+/** 按 RFC 8839 固定字段读取候选类型并归一化为小写（兼容 type 为空字符串或仅给 SDP 的浏览器）。 */
+export function candidateTypeOf(candidate: Pick<RTCIceCandidate, 'type' | 'candidate'>): string | null {
+  const direct = candidate.type?.trim().toLowerCase()
+  if (direct) return direct
+  const parts = candidate.candidate?.trim().split(/\s+/) ?? []
+  // RFC 8839: candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type>
+  if (parts.length >= 8 && parts[6]?.toLowerCase() === 'typ') return parts[7]!.toLowerCase()
+  return null
+}
+
 /**
  * 等浏览器为 Cloudflare offer 收集 answer 候选：
  * 全部收完或收到结束标记（candidate === null）立刻返回；
- * 拿到第一个候选后再宽限 graceMs（200 ms）让更优候选到达，不再死等慢 TURN 拖满 1 秒。
+ * 只有 host 时继续等；首个反射或中继候选到达后再宽限 graceMs。
  */
-export function gatherAnswer(pc: RTCPeerConnection, graceMs = 200, timeoutMs = 1000): Promise<void> {
+export function gatherAnswer(pc: RTCPeerConnection, graceMs = 200, timeoutMs = 1200): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
   return new Promise((resolve) => {
     let grace: ReturnType<typeof setTimeout> | undefined
@@ -26,8 +38,11 @@ export function gatherAnswer(pc: RTCPeerConnection, graceMs = 200, timeoutMs = 1
     }
     const onState = (): void => { if (pc.iceGatheringState === 'complete') done() }
     const onCandidate = (e: RTCPeerConnectionIceEvent): void => {
-      if (!e.candidate) done()
-      else if (grace === undefined) grace = setTimeout(done, graceMs)
+      if (!e.candidate) return done()
+      const type = candidateTypeOf(e.candidate)
+      if (grace === undefined && (type === 'srflx' || type === 'prflx' || type === 'relay')) {
+        grace = setTimeout(done, graceMs)
+      }
     }
     const timer = setTimeout(done, timeoutMs)
     pc.addEventListener('icegatheringstatechange', onState)
@@ -40,11 +55,36 @@ export function realtimeSupported(): boolean {
   return typeof RTCPeerConnection !== 'undefined'
 }
 
+function selectedCandidatePair(stats: RTCStatsReport): RTCIceCandidatePairStats | undefined {
+  let selected: RTCIceCandidatePairStats | undefined
+  let nominated: RTCIceCandidatePairStats | undefined
+  for (const report of stats.values()) {
+    if (report.type === 'transport' && report.selectedCandidatePairId) {
+      const pair = stats.get(report.selectedCandidatePairId)
+      if (pair?.type === 'candidate-pair') return pair
+    } else if (report.type === 'candidate-pair') {
+      if (report.selected === true) selected ??= report
+      if (report.nominated === true && report.state === 'succeeded') nominated ??= report
+    }
+  }
+  return selected ?? nominated
+}
+
+export function nominatedTypes(stats: RTCStatsReport, pair = selectedCandidatePair(stats)) {
+  if (!pair) return null
+  const local = candidateType(stats.get(pair.localCandidateId)?.candidateType)
+  const remote = candidateType(stats.get(pair.remoteCandidateId)?.candidateType)
+  return local || remote ? { local, remote } : null
+}
+
 export interface RemoteRealtimeEvents {
+  gathered?: (ms: number) => void
+  candidates?: (local: IceCandidateType | null, remote: IceCandidateType | null) => void
+  audioPlayed?: (ms: number) => void
   /** 第一帧画面已经出来：可以从中继切过来了 */
   first: () => void
   /** 接不上，或者接上以后断了、不出画面了 */
-  failed: (reason: string) => void
+  failed: (reason: string, diagnostic?: string) => void
   /** 声音：playing 在放；blocked 浏览器要先点一下页面才让出声；off 没开 */
   audio: (state: 'off' | 'playing' | 'blocked') => void
   /** 画面卡在一个怎么要都补不回来的包上：该让对方发一个关键帧了（见 StuckWatch） */
@@ -107,7 +147,7 @@ export class SilenceWatch {
 
   /** 每取到一次接收统计调一次；packets 是画面和声音一共收到的包数。返回 true：很久一个包都没到 */
   sample(now: number, packets: number): boolean {
-    if (this.packets >= 0 && packets > this.packets) this.counting = true
+    if (packets > 0) this.counting = true
     if (packets !== this.packets || now - this.lastCheckAt > TIMER_GAP_MS) this.lastPacketAt = now
     this.packets = packets
     this.lastCheckAt = now
@@ -244,6 +284,8 @@ export class RemoteRealtime {
   private readonly sessionId: string
   private fastRttMs = 0
   private readonly paint: (video: HTMLVideoElement, mediaMs: number | null, received: number, rtt: number) => void
+  private lastCandidates?: { localId: string; remoteId: string; local: IceCandidateType | null; remote: IceCandidateType | null }
+  private playedSeconds = 0
   private readonly on: RemoteRealtimeEvents
   private readonly prefetchedInfo?: Promise<RealtimeInfo | null>
 
@@ -262,6 +304,7 @@ export class RemoteRealtime {
     this.paint = paint
     this.on = on
     this.prefetchedInfo = prefetchedInfo
+    this.sound.ontimeupdate = () => this.noteAudioPlayed()
     this.video.muted = true
     this.video.playsInline = true
     this.video.autoplay = true
@@ -274,6 +317,7 @@ export class RemoteRealtime {
 
   async start(): Promise<void> {
     const path = { id: this.sessionId }
+    let stage = '获取快速线路配置或拉流'
     try {
       const infoPromise = this.prefetchedInfo
         ? this.prefetchedInfo.then((cached) => cached ?? unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path } })))
@@ -281,7 +325,8 @@ export class RemoteRealtime {
       const pullPromise = unwrap(api.POST('/api/remote/sessions/{id}/realtime/pull', { params: { path } }))
       const [info, pulled] = await Promise.all([infoPromise, pullPromise])
       if (this.closed) return
-      if (!info.available) throw new Error('服务器没有开快速线路')
+      if (!info.available) { this.fail('服务器没有开快速线路'); return }
+      stage = '创建 WebRTC 连接'
       const pc = new RTCPeerConnection({
         bundlePolicy: 'max-bundle',
         iceServers: info.iceServers.map((s) => ({ urls: s.urls, username: s.username ?? undefined, credential: s.credential ?? undefined })),
@@ -290,23 +335,34 @@ export class RemoteRealtime {
       pc.ontrack = (e) => this.onTrack(e)
       pc.onconnectionstatechange = () => this.onConnectionState(pc)
 
+      stage = '应用 offer'
       await pc.setRemoteDescription({ type: 'offer', sdp: pulled.offer })
+      stage = '创建 answer'
       const answer = await pc.createAnswer()
+      stage = '收集 answer 候选'
+      const gatherStart = performance.now()
       try {
-        // 声明能收双声道：不写的话 Chrome 会把对方电脑的声音混成单声道
-        await pc.setLocalDescription({ type: 'answer', sdp: withStereo(answer.sdp ?? '') })
-      } catch {
-        await pc.setLocalDescription(answer)
+        try {
+          // 声明能收双声道：不写的话 Chrome 会把对方电脑的声音混成单声道
+          await pc.setLocalDescription({ type: 'answer', sdp: withStereo(answer.sdp ?? '') })
+        } catch {
+          await pc.setLocalDescription(answer)
+        }
+        await gatherAnswer(pc)
+      } finally {
+        if (!this.closed) this.on.gathered?.(Math.round(performance.now() - gatherStart))
       }
-      await gatherAnswer(pc)
       if (this.closed) return
+      stage = '提交 answer'
       await unwrap(api.POST('/api/remote/sessions/{id}/realtime/renegotiate', { params: { path }, body: { answer: pc.localDescription?.sdp ?? '' } }))
       if (this.closed) return
       this.firstTimer = window.setTimeout(() => {
         if (!this.started) this.fail('10 秒没有出画面')
       }, FIRST_FRAME_TIMEOUT_MS)
     } catch (e) {
-      this.fail(e instanceof Error ? e.message : String(e))
+      const detail = e instanceof RemoteApiError ? (e.status ? `HTTP ${e.status}` : '网络不通')
+        : e instanceof DOMException && ['OperationError', 'InvalidStateError', 'NotSupportedError', 'SyntaxError'].includes(e.name) ? e.name : '失败'
+      this.fail(e instanceof Error ? e.message : String(e), `${stage}：${detail}`)
     }
   }
 
@@ -372,12 +428,28 @@ export class RemoteRealtime {
     return this.mediaMs
   }
 
+  private observeCandidatePair(stats: RTCStatsReport): RTCIceCandidatePairStats | undefined {
+    const pair = selectedCandidatePair(stats)
+    if (!pair || this.closed || !this.on.candidates) return pair
+    const types = nominatedTypes(stats, pair)
+    if (!types) return pair
+    const last = this.lastCandidates
+    const { localCandidateId: localId, remoteCandidateId: remoteId } = pair
+    // 候选报告可能暂缺。只有 ID 对得上，才能把已知类型用于当前线路。
+    if (last && last.localId === localId) types.local ??= last.local
+    if (last && last.remoteId === remoteId) types.remote ??= last.remote
+    this.lastCandidates = { localId, remoteId, ...types }
+    if (types.local !== last?.local || types.remote !== last?.remote) this.on.candidates(types.local, types.remote)
+    return pair
+  }
+
   private onConnectionState(pc: RTCPeerConnection): void {
     if (this.closed || this.pc !== pc) return
     window.clearTimeout(this.disconnectTimer)
     if (pc.connectionState === 'connected' && !this.started && !this.notifiedConnected) {
       this.notifiedConnected = true
       this.on.connected?.()
+      if (this.on.candidates) void pc.getStats().then((stats) => this.observeCandidatePair(stats)).catch(() => undefined)
     }
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.fail('连接断开')
     else if (pc.connectionState === 'disconnected') {
@@ -403,14 +475,13 @@ export class RemoteRealtime {
     let packets = 0
     try {
       const stats = await pc.getStats()
+      rttMs = (this.observeCandidatePair(stats)?.currentRoundTripTime ?? 0) * 1000
       stats.forEach((s: Record<string, unknown>) => {
         if (s.type === 'inbound-rtp') packets += Number(s.packetsReceived ?? 0)
         if (s.type === 'inbound-rtp' && s.kind === 'video') {
           framesDecoded = Number(s.framesDecoded ?? 0)
           nackCount = Number(s.nackCount ?? 0)
           retransmitted = Number(s.retransmittedPacketsReceived ?? 0)
-        } else if (s.type === 'candidate-pair' && s.nominated && s.currentRoundTripTime !== undefined) {
-          rttMs = Number(s.currentRoundTripTime) * 1000
         }
       })
     } catch {
@@ -447,6 +518,7 @@ export class RemoteRealtime {
     const playback: FastPlaybackDelta[] = []
     try {
       const stats = await pc.getStats()
+      rttMs = (this.observeCandidatePair(stats)?.currentRoundTripTime ?? 0) * 1000
       stats.forEach((s: Record<string, unknown>) => {
         if (s.type === 'inbound-rtp' && s.kind === 'video') {
           const delta = this.playbackCounters.observe(s)
@@ -456,8 +528,6 @@ export class RemoteRealtime {
           bytes = Number(s.bytesReceived ?? 0)
           delay = Number(s.jitterBufferDelay ?? 0)
           emitted = Number(s.jitterBufferEmittedCount ?? 0)
-        } else if (s.type === 'candidate-pair' && s.nominated && s.currentRoundTripTime !== undefined) {
-          rttMs = Number(s.currentRoundTripTime) * 1000
         }
       })
     } catch {
@@ -549,10 +619,19 @@ export class RemoteRealtime {
     this.peak = peak
   }
 
-  private fail(reason: string): void {
+  private noteAudioPlayed(): void {
+    if (!this.on.audioPlayed) return
+    const played = this.sound.played
+    let seconds = 0
+    for (let i = 0; i < played.length; i++) seconds += played.end(i) - played.start(i)
+    if (seconds > this.playedSeconds) this.on.audioPlayed((seconds - this.playedSeconds) * 1000)
+    this.playedSeconds = seconds
+  }
+
+  private fail(reason: string, diagnostic = reason): void {
     if (this.closed) return
     this.close()
-    this.on.failed(reason)
+    this.on.failed(reason, diagnostic)
   }
 
   close(): void {
@@ -571,6 +650,8 @@ export class RemoteRealtime {
     this.video.pause()
     this.video.srcObject = null
     this.sound.pause()
+    this.noteAudioPlayed()
+    this.sound.ontimeupdate = null
     this.sound.srcObject = null
     void this.meter?.context.close().catch(() => undefined)
     this.meter = null

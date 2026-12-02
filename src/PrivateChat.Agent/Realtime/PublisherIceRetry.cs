@@ -24,12 +24,12 @@ internal sealed class PublisherIceRetry
     }
 
     /// <summary>直连尝试时不必等慢的 TURN 收集满 1.5 秒；ICE 超时改走仅 TURN 重试时再给足收集时间。</summary>
-    internal const int DirectGatherTimeoutMs = 400;
+    internal const int DirectGatherTimeoutMs = 800;
     internal const int RelayGatherTimeoutMs = 1500;
-    internal const int DirectGatherWaitMs = 500;
+    internal const int DirectGatherWaitMs = 1000;
     internal const int RelayGatherWaitMs = 5000;
-    /// <summary>有 TURN 兜底时，首次纯直连尝试 4 秒连不上就尽快切 TURN 重试；没有 TURN 兜底或已在 TURN 重试时给足 8 秒。</summary>
-    internal static readonly TimeSpan DirectConnectTimeout = TimeSpan.FromSeconds(4);
+    /// <summary>有 TURN 兜底时给首次直连 6 秒完成跨境 ICE / DTLS 握手。没有 TURN 或仅 TURN 重试时给足 8 秒。</summary>
+    internal static readonly TimeSpan DirectConnectTimeout = TimeSpan.FromSeconds(6);
     internal static readonly TimeSpan FullConnectTimeout = TimeSpan.FromSeconds(8);
 
     internal static int GatherTimeoutMs(bool relayOnly) => relayOnly ? RelayGatherTimeoutMs : DirectGatherTimeoutMs;

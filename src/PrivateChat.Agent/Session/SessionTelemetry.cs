@@ -36,7 +36,8 @@ public readonly record struct SessionSecond(
 /// 纯计算、不碰 Windows（测试项目把这个文件编进去测）。哪个线程都能调：都在一把锁里，锁里只做几次加法、拷几个数组；
 /// <see cref="Build"/> 排序在锁外，采集线程最多等一次拷贝。
 /// </summary>
-public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicMilliseconds = null)
+public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicMilliseconds = null,
+    string? agentMode = null, string? tlsMode = null)
 {
     /// <summary>设成 off 就什么遥测都不报：不探测硬件、不上报，每次远程的汇总也不做。</summary>
     public const string SwitchVariable = "PRIVATECHAT_AGENT_TELEMETRY";
@@ -77,11 +78,71 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
     private int _lineConnects, _lineFailures;
     private string _encoder = "", _capture = "";
     private bool _qualityMode;
+    private readonly long[] _desktopMs = new long[5];
+    private RemoteDesktopKind? _desktopKind;
+    private long _desktopSince;
+    private int _transitions, _captureDenied, _inputDropped, _displayWakeAttempts, _wsReconnects;
+    private long _audioMs;
+    private long? _firstPeerAt;
+    private int _firstFrameMs = -1;
+    private readonly Notes _pauseReasons = new(), _unknownCauses = new();
+    private string? _lastCaptureProblem;
+
+    public void DesktopSegment(RemoteDesktopKind? kind, RemoteDesktopReason reason, bool transition)
+    {
+        lock (_gate)
+        {
+            var now = NowMs;
+            if (_desktopKind is { } old) _desktopMs[(int)old] += Math.Max(0, now - _desktopSince);
+            (_desktopKind, _desktopSince) = (kind, now);
+            if (transition) _transitions++;
+            if (reason != RemoteDesktopReason.None) _pauseReasons.Add(reason.ToString());
+            _revision++;
+        }
+    }
+
+    internal void OnUnknownCause(string cause)
+    {
+        if (!TelemetryPrivacy.IsUnknownCause(cause)) return;
+        lock (_gate) { _unknownCauses.Add(Clean(cause)); _revision++; }
+    }
+
+    internal void CaptureProblem(string problem, int denials)
+    {
+        var note = Clean(TelemetryPrivacy.ScrubDiagnostic(problem));
+        lock (_gate)
+        {
+            _lastCaptureProblem = note;
+            _captureDenied += denials;
+            _revision++;
+        }
+    }
+
+    internal void OnInputDropped() => Interlocked.Increment(ref _inputDropped);
+    internal void OnDisplayWakeAttempt() => Count(ref _displayWakeAttempts);
+    internal void OnWsReconnect() => Count(ref _wsReconnects);
+    internal void OnAudioSent(int milliseconds) => Interlocked.Add(ref _audioMs, milliseconds);
+
+    internal void PeerConnected()
+    {
+        lock (_gate) _firstPeerAt ??= NowMs;
+    }
+
+    internal void VideoSent()
+    {
+        if (Volatile.Read(ref _firstFrameMs) >= 0) return;
+        lock (_gate)
+            if (_firstFrameMs < 0 && _firstPeerAt is { } at)
+            {
+                Volatile.Write(ref _firstFrameMs, (int)Math.Clamp(NowMs - at, 0, int.MaxValue));
+                _revision++;
+            }
+    }
 
     /// <summary>每记一笔加一：和上次报的时候一样就是什么都没变（中途那份可以不报）。</summary>
     public int Revision
     {
-        get { lock (_gate) return _revision; }
+        get { lock (_gate) return unchecked(_revision + Volatile.Read(ref _inputDropped) + (int)(Interlocked.Read(ref _audioMs) / 1000)); }
     }
 
     /// <summary>统计线程每秒一次（控制端连着时）。</summary>
@@ -198,7 +259,7 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
         private int _stage = -1;
         private long? _ended;
         private string _outcome = "pending", _strategy = "unknown";
-        private string? _local, _remote;
+        private string? _local, _remote, _failureStage, _error;
 
         public void Enter(PublisherStage stage, bool? relayOnly = null)
         {
@@ -211,7 +272,7 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
             }
         }
 
-        public void Finish(PublisherOutcome outcome, (string? Local, string? Remote) pair = default)
+        public void Finish(PublisherOutcome outcome, (string? Local, string? Remote) pair = default, string? error = null)
         {
             lock (owner._gate)
             {
@@ -224,6 +285,11 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
                     PublisherOutcome.Cancelled => "cancelled",
                     _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
                 };
+                if (outcome == PublisherOutcome.Failed)
+                {
+                    _failureStage = _stage switch { 0 => "iceConfig", 1 => "gather", 2 => "publish", 3 => "handshake", _ => null };
+                    _error = error is null ? null : Clean(TelemetryPrivacy.ScrubDiagnostic(error));
+                }
                 _local = Candidate(pair.Local);
                 _remote = Candidate(pair.Remote);
                 owner._revision++;
@@ -238,7 +304,7 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
             var end = _ended ?? now;
             int? StageMs(int index) => _entered[index] is { } from
                 ? Duration(from, index < _stage ? _entered[index + 1]!.Value : end) : null;
-            return new(number, _outcome, _strategy, Duration(start, end), StageMs(0), StageMs(1), StageMs(2), StageMs(3), _local, _remote);
+            return new(number, _outcome, _strategy, Duration(start, end), StageMs(0), StageMs(1), StageMs(2), StageMs(3), _local, _remote, _failureStage, _error);
         }
 
         private static int Duration(long from, long to) => (int)Math.Clamp(to - from, 0, int.MaxValue);
@@ -252,6 +318,18 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
             _revision++;
             _lineFailures++;
             _lineProblems.Add(Clean(reason));
+        }
+    }
+
+    internal void OnUnknownDesktop(string cause) => OnError($"桌面暂停（认不出来）：{cause}");
+
+    /// <summary>线路仍在工作时的诊断消息，不计为断线。</summary>
+    internal void OnLineProblem(string problem)
+    {
+        lock (_gate)
+        {
+            _revision++;
+            _lineProblems.Add(Clean(TelemetryPrivacy.ScrubDiagnostic(problem)));
         }
     }
 
@@ -270,6 +348,8 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
     {
         AgentSessionTelemetry report;
         Series.Snapshot[] series;
+        List<((RemoteVideoMode Mode, int MaxWidth, int MaxHeight, int Fps, int MaxKbps) Key, int Seconds)> settings;
+        List<((int Width, int Height) Key, int Seconds)> sizes;
         lock (_gate)
         {
             var now = NowMs;
@@ -278,12 +358,15 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
                 _sentFps.Copy(), _sentKbps.Copy(), _targetKbps.Copy(), _captureMs.Copy(), _encodeMs.Copy(), _cpuPercent.Copy(), _rttMs.Copy(),
                 _lossPermille.Copy(), _receivedKbps.Copy(), _jitterBufferMs.Copy(), _viewerFps.Copy(),
             ];
+            settings = _settings.Copy();
+            sizes = _sizes.Copy();
+            int Seconds(RemoteDesktopKind kind) => (int)((_desktopMs[(int)kind] +
+                (_desktopKind == kind ? Math.Max(0, now - _desktopSince) : 0)) / 1000);
             report = new AgentSessionTelemetry(
                 agentVersion, final,
                 _videoSeconds, _relaySeconds, _realtimeSeconds,
                 _encoder, _qualityMode, _capture,
-                [.. _settings.Top().Select(u => new TelemetrySettingsUse(u.Key.Mode, u.Key.MaxWidth, u.Key.MaxHeight, u.Key.Fps, u.Key.MaxKbps, u.Seconds))],
-                [.. _sizes.Top().Select(u => new TelemetrySizeUse(u.Key.Width, u.Key.Height, u.Seconds))],
+                [], [],
                 Empty, Empty, Empty,
                 Empty, Empty, Empty, Empty,
                 _cpuBoundSeconds, _secureSeconds,
@@ -292,12 +375,18 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
                 _maxFpsCaps, _minMaxFps,
                 _lineConnects, _lineFailures, _lineProblems.ToList(),
                 null, null, null, null,
-                _errors.ToList(), [.. _publisherAttempts.Select(attempt => attempt.Snapshot(now))]);
+                _errors.ToList(), [.. _publisherAttempts.Select(attempt => attempt.Snapshot(now))],
+                Desktop: new(Seconds(RemoteDesktopKind.Normal), Seconds(RemoteDesktopKind.SecurePrompt), Seconds(RemoteDesktopKind.LockScreen),
+                    Seconds(RemoteDesktopKind.SignIn), Seconds(RemoteDesktopKind.Unknown), _transitions, _pauseReasons.ToList(), _unknownCauses.ToList(),
+                    _captureDenied, _lastCaptureProblem, _displayWakeAttempts, Volatile.Read(ref _inputDropped)),
+                Connection: new(agentMode, tlsMode, _wsReconnects, (int)(Interlocked.Read(ref _audioMs) / 1000), _firstFrameMs < 0 ? null : _firstFrameMs));
         }
         // 排序在锁外：采集线程、统计线程不用等
         var stats = series.Select(s => s.ToStat()).ToArray();
         return report with
         {
+            Settings = [.. Top(settings).Select(u => new TelemetrySettingsUse(u.Key.Mode, u.Key.MaxWidth, u.Key.MaxHeight, u.Key.Fps, u.Key.MaxKbps, u.Seconds))],
+            Sizes = [.. Top(sizes).Select(u => new TelemetrySizeUse(u.Key.Width, u.Key.Height, u.Seconds))],
             SentFps = stats[0], SentKbps = stats[1], TargetKbps = stats[2],
             CaptureMs = stats[3], EncodeMs = stats[4], CpuPercent = stats[5], RttMs = stats[6],
             // 没走快速线路（控制端一次都没在那边汇报过）时是 null
@@ -402,11 +491,13 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
         }
 
         /// <summary>用得最久的 MaxUses 种（一样久的先用到的优先），还是按第一次用到的先后排。</summary>
-        public List<(TKey Key, int Seconds)> Top() => _items.Count <= MaxUses
-            ? [.. _items]
-            : [.. _items.Select((use, order) => (use, order)).OrderByDescending(x => x.use.Seconds).ThenBy(x => x.order)
-                .Take(MaxUses).OrderBy(x => x.order).Select(x => x.use)];
+        public List<(TKey Key, int Seconds)> Copy() => [.. _items];
     }
+
+    private static IEnumerable<(TKey Key, int Seconds)> Top<TKey>(List<(TKey Key, int Seconds)> items) => items.Count <= MaxUses
+        ? items
+        : items.Select((use, order) => (use, order)).OrderByDescending(x => x.use.Seconds)
+            .Take(MaxUses).OrderBy(x => x.order).Select(x => x.use);
 
     /// <summary>出过的问题：同样的说明只留一条、记次数；不同的说明最多 MaxNotes - 1 条，再来新的合成最后一条"另有 N 次"。</summary>
     private sealed class Notes

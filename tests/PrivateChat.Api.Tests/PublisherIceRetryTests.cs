@@ -40,8 +40,8 @@ public class PublisherIceRetryTests
     [Fact]
     public void Direct_attempt_uses_short_gather_budget_and_turn_retry_keeps_full_budget()
     {
-        Assert.Equal(PublisherIceRetry.DirectGatherTimeoutMs, PublisherIceRetry.GatherTimeoutMs(false));
-        Assert.Equal(PublisherIceRetry.DirectGatherWaitMs, PublisherIceRetry.GatherWaitMs(false));
+        Assert.Equal(800, PublisherIceRetry.GatherTimeoutMs(false));
+        Assert.Equal(1000, PublisherIceRetry.GatherWaitMs(false));
         Assert.Equal(PublisherIceRetry.RelayGatherTimeoutMs, PublisherIceRetry.GatherTimeoutMs(true));
         Assert.Equal(PublisherIceRetry.RelayGatherWaitMs, PublisherIceRetry.GatherWaitMs(true));
         Assert.True(PublisherIceRetry.GatherTimeoutMs(false) < PublisherIceRetry.GatherTimeoutMs(true));
@@ -50,7 +50,7 @@ public class PublisherIceRetryTests
         Assert.False(PublisherIceRetry.UseIceUrl("turn:turn.cloudflare.com:3478?transport=udp", relayOnly: false));
         Assert.False(PublisherIceRetry.UseIceUrl("stun:stun.cloudflare.com:3478", relayOnly: true));
         Assert.True(PublisherIceRetry.UseIceUrl("turns:turn.cloudflare.com:443?transport=tcp", relayOnly: true));
-        Assert.Equal(PublisherIceRetry.DirectConnectTimeout, PublisherIceRetry.ConnectTimeout(relayOnly: false, Servers));
+        Assert.Equal(TimeSpan.FromSeconds(6), PublisherIceRetry.ConnectTimeout(relayOnly: false, Servers));
         Assert.Equal(PublisherIceRetry.FullConnectTimeout, PublisherIceRetry.ConnectTimeout(relayOnly: true, Servers));
         Assert.Equal(PublisherIceRetry.FullConnectTimeout, PublisherIceRetry.ConnectTimeout(relayOnly: false, [new(["stun:example.test:3478"])]));
     }

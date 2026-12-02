@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Runtime.InteropServices;
 using PrivateChat.Agent.Session;
 using PrivateChat.Agent.Telemetry;
 
@@ -20,7 +21,7 @@ namespace PrivateChat.Agent.Video;
 ///   开着时找到的显卡输出可能已经作废，先把设备整个放掉、重新找一遍输出再开一次（每轮失去访问只这么做一次）。
 ///   一直 ACCESS_LOST、一幅新画面都拿不到（连着 <see cref="LostLimit"/> 次、至少 <see cref="LostLimitMs"/> 毫秒；Windows 11 上有竖屏显示器
 ///   AcquireNextFrame 总是返回它的报告）：不再用桌面复制，免得一直交出旧画面。
-/// - 找不到这块显示器对应的显卡输出：<see cref="NotFoundGraceMs"/> 毫秒之内当成暂时的（Screen.AllScreens 还没跟上显示器的变化），每 0.5 秒再找；过了才不用。
+/// - 初次打开找不到输出时，给 Screen.AllScreens <see cref="NotFoundGraceMs"/> 毫秒跟上变化；被拒后重开时保持暂停，每 0.5 秒重找输出。
 /// - 显卡驱动重置（DEVICE_REMOVED / RESET）：过 1 秒把设备整个重建一次；再来一次就抛 <see cref="CaptureFallbackException"/>。
 ///   不支持、被别的程序占满（最多 4 个）、视频处理器建不起来、别的意外错误也抛它：调用方（<see cref="ScreenCaptures"/>）这次远程改用 GDI。
 ///   这些暂时的情况都不往外抛异常（采集循环里漏出一个异常整个远程就断了）。
@@ -47,6 +48,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     private static readonly int[] Formats = [DxgiNative.FormatB8G8R8A8];
 
     private enum Clean { None, Black, Image }
+    private enum ReopenKind { None, AfterLoss, AfterDenial }
 
     // 现在复制的显示器、所在的显卡
     private string? _deviceName;
@@ -107,7 +109,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     private int _lostCount;
     private long _lostSince;
     private bool _interrupted;
-    private bool _reopened;
+    private ReopenKind _reopen;
     // 从什么时候起找不到显示器对应的显卡输出（-1：找得到）
     private long _notFoundSince = -1;
 
@@ -133,10 +135,13 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
         _lostCount = _deviceLosses = 0;
         _lostSince = _reopenAt = 0;
         _notFoundSince = -1;
-        _interrupted = _reopened = false;
+        _interrupted = false;
+        // 段号变了也可能还是同一个断开的输出。找到新画面或换输出之后才结束被拒重试。
+        if (_reopen != ReopenKind.AfterDenial) _reopen = ReopenKind.None;
         Com.Release(ref _duplication);
         _retryAt = 0;
-        _denied = _hasImage = _imageChanged = _pointerVisible = false;
+        _denied = _reopen == ReopenKind.AfterDenial;
+        _hasImage = _imageChanged = _pointerVisible = false;
         _shape = null;
         _drawn = _cursorTarget = Rectangle.Empty;
         _cleanState = Clean.None;
@@ -177,7 +182,17 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     public int Images { get; private set; }
 
     /// <summary>最近一次没拿到画面的原因（"DuplicateOutput1：E_ACCESSDENIED（0x80070005）"之类）；拿到新画面后清掉。探测、自检用。</summary>
-    public string? Problem { get; private set; }
+    public string? Problem
+    {
+        get;
+        private set
+        {
+            field = value;
+            if (value is not null) LastProblem = value;
+        }
+    }
+    public string? LastProblem { get; private set; }
+    public int CaptureDeniedCount { get; private set; }
 
     /// <summary>桌面复制给的画面现在怎么转（DXGI_MODE_ROTATION：1 不转，2 / 3 / 4 = 顺时针 90° / 180° / 270°）。探测用。</summary>
     internal int Rotation => _rotation;
@@ -258,8 +273,23 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
 
     private CaptureFallbackException Broken(string reason)
     {
+        LastProblem = reason;
         _broken = reason;
         return new CaptureFallbackException(reason);
+    }
+
+    private string DisplayLabel
+    {
+        get
+        {
+            var name = _deviceName ?? "";
+            if (name.StartsWith(@"\\.\", StringComparison.Ordinal) || name.StartsWith(@"\\?\", StringComparison.Ordinal))
+                name = name[4..];
+            name = name.Replace("\\", "").Replace("/", "");
+            // 日志和遥测只写系统的 DISPLAYn 编号。其他设备标识可能带路径或用户自定义文字。
+            return name.StartsWith("DISPLAY", StringComparison.OrdinalIgnoreCase) && name.Length > 7
+                && !name.AsSpan(7).ContainsAnyExceptInRange('0', '9') ? name : "未知显示器";
+        }
     }
 
     /// <summary>换了显示器：旧的全部放掉，指针、画面从头来。</summary>
@@ -275,7 +305,8 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
         Problem = null;
         _retryAt = _reopenAt = 0;
         _lostCount = 0;
-        _interrupted = _reopened = false;
+        _interrupted = false;
+        _reopen = ReopenKind.None;
         _notFoundSince = -1;
         Name = Adapter(deviceName) is { } adapter ? $"桌面复制（{adapter.Adapter}）" : "桌面复制";
     }
@@ -283,53 +314,77 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     /// <summary>
     /// 找到这块显示器的 DXGI 输出（每次都新建 DXGI 工厂重新枚举），在它所在的显卡上建设备和视频处理器。
     /// 找不到时先当成暂时的（插拔显示器、换投影方式时 Screen.AllScreens 要过一会儿才跟上，那时采集循环会换到别的显示器）：
-    /// 0.5 秒后再找，<see cref="NotFoundGraceMs"/> 毫秒还找不到才不用桌面复制。
+    /// 0.5 秒后再找，初次打开受 <see cref="NotFoundGraceMs"/> 限制。被拒后重开要等显示器重新接入。
     /// </summary>
     private void Open()
     {
+        if (_reopen == ReopenKind.AfterDenial) _denied = true;
         IntPtr adapter = 0, output = 0;
         var adapterName = "";
         var vendor = 0;
-        var name = _deviceName!;
-        var found = Enumerate((a, ad, o, od) =>
+        var (hr, operation) = Enumerate((a, ad, o, od) =>
         {
-            if (!string.Equals(Com.Text(od.DeviceName, 32), name, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(Com.Text(od.DeviceName, 32), _deviceName, StringComparison.OrdinalIgnoreCase)) return false;
             (adapter, output, adapterName, vendor) = (a, o, Com.Text(ad.Description, 128).Trim(), (int)ad.VendorId);
             return true;
         });
-        if (!found)
+        if (RetryDeniedOpen(hr, operation)) return;
+        CaptureErrors.Check(hr, operation);
+        if (output == 0)
         {
             var now = Environment.TickCount64;
+            var problem = $"找不到显示器输出 {DisplayLabel}";
             if (_notFoundSince < 0)
             {
                 _notFoundSince = now;
-                AgentLog.Info($"桌面复制：找不到显示器 {name} 对应的显卡输出，{NotFoundGraceMs / 1000} 秒内再找找");
+                AgentLog.Info($"桌面复制：{problem}，稍后再找");
             }
             _adapters = null;
-            if (now - _notFoundSince >= NotFoundGraceMs) throw Broken($"找不到显示器 {name} 对应的显卡输出（找了 {NotFoundGraceMs / 1000} 秒）");
+            if (!_denied && now - _notFoundSince >= NotFoundGraceMs) throw Broken($"{problem}（找了 {NotFoundGraceMs / 1000} 秒）");
             _reopenAt = now + RetryMs;
-            Problem = $"找不到显示器 {name} 对应的显卡输出";
+            Problem = problem;
             return;
         }
         _notFoundSince = -1;
         try
         {
-            _output5 = Com.Query(output, DxgiNative.IID_IDXGIOutput5);
-            _output1 = Com.Query(output, DxgiNative.IID_IDXGIOutput1);
-            if (_output1 == 0 && _output5 == 0) throw Broken("显卡输出不支持桌面复制（没有 IDXGIOutput1）");
-            var hr = Dxgi.D3D11CreateDevice(adapter, Dxgi.DriverTypeUnknown, 0, D3D11Native.CreateDeviceVideoSupport | D3D11Native.CreateDeviceBgraSupport,
+            var hr5 = Marshal.QueryInterface(output, in DxgiNative.IID_IDXGIOutput5, out _output5);
+            var hr1 = Marshal.QueryInterface(output, in DxgiNative.IID_IDXGIOutput1, out _output1);
+            if (_output1 == 0 && _output5 == 0)
+            {
+                if (RetryDeniedOpen(hr1, "查询 IDXGIOutput1") || RetryDeniedOpen(hr5, "查询 IDXGIOutput5")) return;
+                throw Broken("显卡输出不支持桌面复制（没有 IDXGIOutput1）");
+            }
+            hr = Dxgi.D3D11CreateDevice(adapter, Dxgi.DriverTypeUnknown, 0, D3D11Native.CreateDeviceVideoSupport | D3D11Native.CreateDeviceBgraSupport,
                 0, 0, Dxgi.D3D11SdkVersion, out _device, out var level, out _context);
-            CaptureErrors.Check(hr, $"在 {adapterName} 上建 D3D11 设备");
+            operation = $"在 {adapterName} 上建 D3D11 设备";
+            if (RetryDeniedOpen(hr, operation)) return;
+            CaptureErrors.Check(hr, operation);
             _converter = new VideoConverter(_device, _context);
             _vendorId = vendor;
             Name = $"桌面复制（{adapterName}）";
-            AgentLog.Info($"桌面复制：显示器 {name}，显卡 {adapterName}（D3D 功能级别 {level >> 12}.{(level >> 8) & 0xF}）");
+            AgentLog.Info($"桌面复制：显示器 {DisplayLabel}，显卡 {adapterName}（D3D 功能级别 {level >> 12}.{(level >> 8) & 0xF}）");
         }
         finally
         {
             Com.Release(ref output);
             Com.Release(ref adapter);
         }
+    }
+
+    // 被拒后重新枚举时，输出仍可能在切换；放掉这次建到一半的设备，下一次从新工厂开始。
+    private bool RetryDeniedOpen(int hr, string operation)
+    {
+        if (_reopen != ReopenKind.AfterDenial || hr is not (DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED
+            or DxgiNative.DXGI_ERROR_ACCESS_LOST or DxgiNative.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            or DxgiNative.DXGI_ERROR_SESSION_DISCONNECTED or DxgiNative.DXGI_ERROR_MODE_CHANGE_IN_PROGRESS)) return false;
+        if (hr is DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED) CaptureDeniedCount++;
+        _denied = true;
+        CloseDevice();
+        _adapters = null;
+        _reopenAt = Environment.TickCount64 + RetryMs;
+        Problem = $"{operation}：{HResults.Describe(hr)}";
+        return true;
     }
 
     /// <summary>建复制。锁屏 / UAC、会话断开这类暂时的情况只记下原因（过一会儿再试）；别的失败抛出去。</summary>
@@ -355,19 +410,24 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             what = "DuplicateOutput";
             hr = DxgiNative.DuplicateOutput(_output1, _device, out duplication);
         }
+        // 被拒后重开时若仅是 E_ACCESSDENIED，保留已建好的设备继续按 500 ms 轻重试，由调用方按退避决定何时完整重建；
+        // 遇到输出切换类暂态错误才释放设备重新枚举，不误拦截正常锁屏下的 NOT_CURRENTLY_AVAILABLE 回退。
+        if (hr is not (DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED)
+            && RetryDeniedOpen(hr, what)) return;
         switch (hr)
         {
             case >= 0:
                 _duplication = duplication;
                 _rotation = DxgiNative.GetDuplicationDesc(duplication).Rotation;
-                if (_denied) AgentLog.Info($"桌面复制：{_deviceName} 又能复制了");
+                if (_denied) AgentLog.Info($"桌面复制：{DisplayLabel} 又能复制了");
                 _denied = false;
                 Problem = null;
                 _allDirty = true;
                 _firstAcquire = true;
                 return;
             case DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED:
-                if (!_denied) AgentLog.Info($"桌面复制：{_deviceName} 现在不让复制（锁屏或系统安全提示界面）：{HResults.Describe(hr)}");
+                CaptureDeniedCount++;
+                if (!_denied) AgentLog.Info($"桌面复制：{DisplayLabel} 现在不让复制（锁屏或系统安全提示界面）：{HResults.Describe(hr)}");
                 _denied = true;
                 Problem = $"{what}：{HResults.Describe(hr)}";
                 // 拿不到画面的原因清楚了（安全桌面）：之前的 ACCESS_LOST 不再往上数
@@ -384,7 +444,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             default:
                 // 失去访问（或被拒）之后重建失败：开着时找到的显卡输出可能已经作废了（显示器拔了、换了投影方式、锁着屏时接了扩展坞），
                 // 整个重开一次再说。显卡掉了照常走设备重建
-                if (_interrupted && !_reopened && !CaptureErrors.DeviceLost(hr))
+                if (_interrupted && _reopen == ReopenKind.None && !CaptureErrors.DeviceLost(hr))
                 {
                     Reopen($"{what}：{HResults.Describe(hr)}");
                     return;
@@ -406,7 +466,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
         _lostCount++;
         if (_lostCount >= LostLimit && now - _lostSince >= LostLimitMs)
             throw Broken($"桌面复制一直拿不到画面：{(now - _lostSince) / 1000.0:F1} 秒里 {_lostCount} 次 ACCESS_LOST（最后一次 {Problem}）");
-        if (!_reopened && !OutputAttached()) Reopen($"显示器 {_deviceName} 已经不在桌面上了");
+        if (_reopen == ReopenKind.None && !OutputAttached()) Reopen($"显示器 {DisplayLabel} 已经不在桌面上了");
     }
 
     /// <summary>开着时找到的那个显卡输出还接在桌面上（问不到也算不在）。</summary>
@@ -417,11 +477,18 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             && string.Equals(Com.Text(desc.DeviceName, 32), _deviceName, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>设备、复制整个放掉，下一次 Capture 重新枚举显卡输出再开（每轮失去访问只一次；拿到新画面后才能再来）。先交出上一帧。</summary>
-    private void Reopen(string reason)
+    /// <summary>系统确认在未锁定的平常桌面却持续 E_ACCESSDENIED 时，完整释放设备并重新枚举输出重试（由调用方按退避节流）。</summary>
+    internal void ReopenForDenial()
     {
-        _reopened = true;
-        AgentLog.Info($"桌面复制：{_deviceName} 失去访问后接不上了（{reason}），重新找显卡输出、整个重开一次");
+        if (!_denied || _broken is not null || _disposed) return;
+        Reopen("平常桌面上持续被拒（E_ACCESSDENIED）", ReopenKind.AfterDenial);
+    }
+
+    /// <summary>设备、复制整个放掉，下一次 Capture 重新枚举显卡输出再开（每轮失去访问只一次；拿到新画面后才能再来）。先交出上一帧。</summary>
+    private void Reopen(string reason, ReopenKind kind = ReopenKind.AfterLoss)
+    {
+        _reopen = kind;
+        AgentLog.Info($"桌面复制：{DisplayLabel} 失去访问后接不上了（{reason}），重新找显卡输出、整个重开一次");
         CloseDevice();
         _adapters = null;
         _reopenAt = 0;
@@ -455,7 +522,11 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     {
         var hr = DxgiNative.AcquireNextFrame(_duplication, timeoutMs, out var info, out var resource);
         if (hr == DxgiNative.DXGI_ERROR_WAIT_TIMEOUT) return false;
-        if (hr is DxgiNative.DXGI_ERROR_ACCESS_LOST or DxgiNative.E_ACCESSDENIED)
+        if (hr < 0 && hr is not (DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED)
+            && RetryDeniedOpen(hr, "AcquireNextFrame")) return false;
+        var accessDenied = hr is DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED;
+        if (accessDenied) CaptureDeniedCount++;
+        if (hr == DxgiNative.DXGI_ERROR_ACCESS_LOST || accessDenied)
         {
             // 桌面切换（锁屏、UAC、全屏程序换模式、改分辨率）：放掉，下一次重建（安全桌面上会被拒）
             Com.Release(ref _duplication);
@@ -463,7 +534,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             Problem = $"AcquireNextFrame：{HResults.Describe(hr)}";
             if (hr == DxgiNative.DXGI_ERROR_ACCESS_LOST) CountLost();
             else (_interrupted, _lostCount) = (true, 0); // 安全桌面：拿不到画面的原因清楚了
-            if (_following && hr == DxgiNative.E_ACCESSDENIED) _denied = true;
+            if ((_following || _reopen == ReopenKind.AfterDenial) && accessDenied) _denied = true;
             return false;
         }
         CaptureErrors.Check(hr, "AcquireNextFrame");
@@ -477,6 +548,8 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             Com.Release(ref resource);
             released = DxgiNative.ReleaseFrame(_duplication);
         }
+        if (released < 0 && released is not (DxgiNative.E_ACCESSDENIED or DxgiNative.DXGI_ERROR_ACCESS_DENIED)
+            && RetryDeniedOpen(released, "ReleaseFrame")) return false;
         if (released == DxgiNative.DXGI_ERROR_ACCESS_LOST)
         {
             Com.Release(ref _duplication);
@@ -515,7 +588,8 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             Problem = null;
             // 拿到新画面了：失去访问、重开这一轮算过去了
             _lostCount = 0;
-            _interrupted = _reopened = false;
+            _interrupted = false;
+            _reopen = ReopenKind.None;
         }
         if (info.LastMouseUpdateTime != 0)
         {
@@ -717,27 +791,29 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     internal static List<OutputInfo> Outputs()
     {
         var outputs = new List<OutputInfo>();
-        Enumerate((_, ad, _, od) =>
+        var (hr, operation) = Enumerate((_, ad, _, od) =>
         {
             outputs.Add(new OutputInfo(Com.Text(od.DeviceName, 32), Com.Text(ad.Description, 128).Trim(), (int)ad.VendorId));
             return false;
         });
+        CaptureErrors.Check(hr, operation);
         return outputs;
     }
 
     /// <summary>
     /// 逐个看接在桌面上的显卡输出；visit 返回 true 时停下，那一对 adapter / output 指针归调用方（要它 Release），其余的这里都放掉。
     /// </summary>
-    private static bool Enumerate(Func<IntPtr, NativeAdapterDesc1, IntPtr, NativeOutputDesc, bool> visit)
+    private static (int Hr, string Operation) Enumerate(Func<IntPtr, NativeAdapterDesc1, IntPtr, NativeOutputDesc, bool> visit)
     {
-        CaptureErrors.Check(DxgiNative.CreateFactory(out var factory), "CreateDXGIFactory1");
+        var hr = DxgiNative.CreateFactory(out var factory);
+        if (hr < 0) return (hr, "CreateDXGIFactory1");
         try
         {
             for (var a = 0; a < 16; a++)
             {
-                var hr = DxgiNative.EnumAdapters1(factory, a, out var adapter);
+                hr = DxgiNative.EnumAdapters1(factory, a, out var adapter);
                 if (hr == DxgiNative.DXGI_ERROR_NOT_FOUND) break;
-                CaptureErrors.Check(hr, "EnumAdapters1");
+                if (hr < 0) return (hr, "EnumAdapters1");
                 var keep = false;
                 try
                 {
@@ -755,14 +831,14 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
                             if (!keep) Com.Release(ref output);
                         }
                     }
-                    if (keep) return true;
+                    if (keep) return (0, "");
                 }
                 finally
                 {
                     if (!keep) Com.Release(ref adapter);
                 }
             }
-            return false;
+            return (0, "");
         }
         finally
         {

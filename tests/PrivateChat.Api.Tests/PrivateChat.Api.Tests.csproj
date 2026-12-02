@@ -38,6 +38,7 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\ProcessList.cs" Link="Agent\ProcessList.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\ForegroundGrantRules.cs" Link="Agent\ForegroundGrantRules.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopPolicy.cs" Link="Agent\DesktopPolicy.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\TrayDesktopPolicy.cs" Link="Agent\TrayDesktopPolicy.cs" />
     <!-- 服务模式挡管理员权限窗口的规矩（Windows 那部分在 WindowsTargetProbe.cs、SendInputSink.cs，不编进来）、控制台换了会话就结束 -->
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputTargetFilter.cs" Link="Agent\InputTargetFilter.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Input\InputController.cs" Link="Agent\InputController.cs" />
@@ -53,8 +54,10 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Session\SecureAttention.cs" Link="Agent\SecureAttention.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopGate.cs" Link="Agent\DesktopGate.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Platform\SessionDisplayPower.cs" Link="Agent\SessionDisplayPower.cs" />
     <!-- 每 50 ms 看一次的 desktop-watch（测试里换成假的探测、假的钟，直接调 Probe，不起线程） -->
     <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopWatch.cs" Link="Agent\DesktopWatch.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Session\CaptureDenialWarning.cs" Link="Agent\CaptureDenialWarning.cs" />
     <!-- 锁屏：远程替人解锁的账本、电脑前有没有人（假的那个；真电脑上的 RawInputPresence 不编进来）、重新锁屏的记录和提示、勾选绑定的那个人 -->
     <Compile Include="..\..\src\PrivateChat.Agent\Session\RelockTracker.cs" Link="Agent\RelockTracker.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\Presence.cs" Link="Agent\Presence.cs" />
@@ -75,6 +78,7 @@
     <Compile Include="..\..\src\PrivateChat.Agent\Session\VideoSettings.cs" Link="Agent\VideoSettings.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\AutoResolution.cs" Link="Agent\AutoResolution.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Video\FrameSource.cs" Link="Agent\FrameSource.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Video\ScreenCaptures.cs" Link="Agent\ScreenCaptures.cs" />
     <!-- 桌面复制截屏里的纯计算：变化区域 → 画面上的块、画鼠标指针（拿 Nv12.cs 的 BGRA → NV12 对照颜色公式；它用了指针，要允许 unsafe） -->
     <Compile Include="..\..\src\PrivateChat.Agent\Video\CaptureTiles.cs" Link="Agent\CaptureTiles.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Video\Dxgi\CursorOverlay.cs" Link="Agent\CursorOverlay.cs" />
@@ -89,6 +93,7 @@
     <!-- 快速线路（经 Cloudflare Realtime）里的纯计算：H.264 的 RTP 分片、码率控制 -->
     <Compile Include="..\..\src\PrivateChat.Agent\Realtime\H264Rtp.cs" Link="Agent\H264Rtp.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Realtime\PublisherIceRetry.cs" Link="Agent\PublisherIceRetry.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Realtime\PublisherOpening.cs" Link="Agent\PublisherOpening.cs" />
     <Compile Include="..\..\src\PrivateChat.Agent\Session\RealtimeRateControl.cs" Link="Agent\RealtimeRateControl.cs" />
   </ItemGroup>
 

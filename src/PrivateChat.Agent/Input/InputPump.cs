@@ -83,7 +83,7 @@ public sealed class InputPump
     private Thread? _thread;
     private volatile bool _completed;
 
-    // Post 那边的状态，只在 _post 锁里改（这个线程不拿这把锁）
+    // Post 那边的状态，只在 _post 锁里改。线程退出时拿同一把锁停止接收。
     private readonly Lock _post = new();
     private Slot? _tail;
     private long _fullSince = -1;
@@ -156,6 +156,9 @@ public sealed class InputPump
         _allowDesktop = allowDesktop;
     }
 
+    /// <summary>没有送到的输入，每个只记一次。连续鼠标移动合并到最新位置属于正常投递。</summary>
+    public event Action? Dropped;
+
     /// <summary>排着还没处理的个数。</summary>
     public int Pending => Math.Max(0, Volatile.Read(ref _count));
 
@@ -178,56 +181,55 @@ public sealed class InputPump
     /// </summary>
     public bool Post(InputItem item)
     {
-        if (_completed) return false;
-        bool queued = false, textDropped = false, stuck = false;
-        var text = item.Frame is ControlFrame.Text t ? t.Value.Length : 0;
-        lock (_post)
-        {
-            if (Volatile.Read(ref _count) < Capacity)
-            {
-                var textQueued = Volatile.Read(ref _textQueued);
-                if (text > 0 && textQueued > 0 && textQueued + text > TextBudget)
-                {
-                    // 排着的文字太多了（控制端发得比这边打得快）：这段丢掉，告诉控制端没打完
-                    if (!_textDropNoticed) _textDropNoticed = textDropped = true;
-                }
-                else
-                {
-                    var slot = new Slot(item);
-                    Interlocked.Increment(ref _count);
-                    if (text > 0) Interlocked.Add(ref _textQueued, text);
-                    _queue.Enqueue(slot);
-                    _tail = slot;
-                    _fullSince = -1;
-                    _textDropNoticed = false;
-                    queued = true;
-                }
-            }
-            else
-            {
-                var now = Now();
-                if (_fullSince < 0) _fullSince = now;
-                else if (!_stuck && now - _fullSince >= StuckMs) _stuck = stuck = true;
-                switch (item.Frame)
-                {
-                    case ControlFrame.MouseMove when _tail is { } tail && Volatile.Read(ref tail.Item).Frame is ControlFrame.MouseMove:
-                        Volatile.Write(ref tail.Item, item);
-                        queued = true;
-                        break;
-                    case ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false } or ControlFrame.ReleaseAll:
-                        _releaseWhenDrained = true;
-                        queued = true;
-                        break;
-                    case ControlFrame.Text when !_textDropNoticed:
-                        _textDropNoticed = textDropped = true;
-                        break;
-                }
-            }
-        }
+        bool queued, textDropped, stuck;
+        lock (_post) queued = TryPostLocked(item, out textDropped, out stuck);
         if (queued) Wake();
+        else ReportDrop();
         if (textDropped) Overflowed?.Invoke();
         if (stuck) Stuck?.Invoke();
         return queued;
+    }
+
+    private bool TryPostLocked(InputItem item, out bool textDropped, out bool stuck)
+    {
+        textDropped = stuck = false;
+        if (_completed) return false;
+        var text = item.Frame is ControlFrame.Text t ? t.Value.Length : 0;
+        if (Volatile.Read(ref _count) < Capacity)
+        {
+            var textQueued = Volatile.Read(ref _textQueued);
+            if (text > 0 && textQueued > 0 && textQueued + text > TextBudget)
+            {
+                if (!_textDropNoticed) _textDropNoticed = textDropped = true;
+                return false;
+            }
+            var slot = new Slot(item);
+            Interlocked.Increment(ref _count);
+            if (text > 0) Interlocked.Add(ref _textQueued, text);
+            _queue.Enqueue(slot);
+            _tail = slot;
+            _fullSince = -1;
+            _textDropNoticed = false;
+            return true;
+        }
+
+        var now = Now();
+        if (_fullSince < 0) _fullSince = now;
+        else if (!_stuck && now - _fullSince >= StuckMs) _stuck = stuck = true;
+        switch (item.Frame)
+        {
+            case ControlFrame.MouseMove when _tail is { } tail:
+                var previous = Volatile.Read(ref tail.Item);
+                return previous.Frame is ControlFrame.MouseMove &&
+                    ReferenceEquals(Interlocked.CompareExchange(ref tail.Item, item, previous), previous);
+            case ControlFrame.Key { Down: false } or ControlFrame.MouseButton { Down: false } or ControlFrame.ReleaseAll:
+                _releaseWhenDrained = true;
+                return true;
+            case ControlFrame.Text when !_textDropNoticed:
+                _textDropNoticed = textDropped = true;
+                break;
+        }
+        return false;
     }
 
     /// <summary>下一个输入之前先全部松开（换了控制端、进了锁屏、会话收尾）。从不等，拿着 gateLock 也能调。</summary>
@@ -242,9 +244,10 @@ public sealed class InputPump
     /// </summary>
     public bool Complete(TimeSpan timeout)
     {
-        _completed = true;
+        lock (_post) _completed = true;
         Wake();
         var thread = _thread;
+        if (thread is null) DiscardPending();
         return thread is null || thread == Thread.CurrentThread || thread.Join(timeout);
     }
 
@@ -291,7 +294,8 @@ public sealed class InputPump
         }
         finally
         {
-            _completed = true;
+            lock (_post) _completed = true;
+            DiscardPending();
             try
             {
                 attacher?.Dispose();
@@ -314,6 +318,7 @@ public sealed class InputPump
         }
         catch (Exception ex)
         {
+            if (item is not null) ReportDrop();
             Report(ex);
         }
     }
@@ -330,25 +335,41 @@ public sealed class InputPump
         }
     }
 
+    private void ReportDrop()
+    {
+        try { Dropped?.Invoke(); }
+        catch (Exception ex) { Report(ex); }
+    }
+
+    private void DiscardPending()
+    {
+        while (_queue.TryDequeue(out var slot))
+        {
+            Take(slot);
+            ReportDrop();
+        }
+    }
+
+    private InputItem Take(Slot slot)
+    {
+        var item = Interlocked.Exchange(ref slot.Item, Consumed);
+        if (item.Frame is ControlFrame.Text t) Interlocked.Add(ref _textQueued, -t.Value.Length);
+        // 先归还文字预算，再公布空出来的队位。
+        Interlocked.Decrement(ref _count);
+        return item;
+    }
+
     private bool TryTake(out InputItem item)
     {
         item = null!;
         if (!_queue.TryDequeue(out var slot)) return false;
-        Interlocked.Decrement(ref _count);
-        item = Volatile.Read(ref slot.Item);
-        // 文字的格子不会被换掉（满了时只换队尾的移动）
-        if (item.Frame is ControlFrame.Text t)
-        {
-            if (t.Value.Length > 0) Interlocked.Add(ref _textQueued, -t.Value.Length);
-            Volatile.Write(ref slot.Item, Consumed);
-        }
+        item = Take(slot);
         // 排得深了（这边跟不上）：连着的移动只留最后一个
         while (item.Frame is ControlFrame.MouseMove && Volatile.Read(ref _count) > CoalesceDepth
                && _queue.TryPeek(out var next) && Volatile.Read(ref next.Item).Frame is ControlFrame.MouseMove
                && _queue.TryDequeue(out var taken))
         {
-            Interlocked.Decrement(ref _count);
-            item = Volatile.Read(ref taken.Item);
+            item = Take(taken);
         }
         return true;
     }
@@ -365,7 +386,7 @@ public sealed class InputPump
                 SendText(item, t.Value, attacher);
                 break;
             default:
-                Apply(item, item.Frame, attacher);
+                if (!Apply(item, item.Frame, attacher)) ReportDrop();
                 break;
         }
     }
@@ -444,9 +465,13 @@ public sealed class InputPump
             if (i > 0)
             {
                 if (_releaseNow) Release(attacher);
-                if (_completed) return;
+                if (_completed) { ReportDrop(); return; }
             }
-            if (!Apply(item, new ControlFrame.Text(text.Substring(i, n)), attacher)) return;
+            if (!Apply(item, new ControlFrame.Text(text.Substring(i, n)), attacher))
+            {
+                ReportDrop();
+                return;
+            }
             i += n;
         }
     }

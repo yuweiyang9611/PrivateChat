@@ -57,6 +57,66 @@ describe('会话诊断详情', () => {
     expect(viewer?.textContent).not.toContain('已收到首帧')
   })
 
+  it('显示两端桌面、抓屏错误、连接模式和单次尝试详情', async () => {
+    const root = await display({
+      desktop: { unknownCauses: ['打不开输入桌面'], pauseReasons: ['Unknown（3 次）'], transitions: 6,
+        captureDeniedCount: 4, lastCaptureProblem: 'DuplicateOutput1：E_ACCESSDENIED (0x80070005)' },
+      connection: { agentMode: 'service', tlsMode: 'managed', wsReconnects: 0 },
+      publisherAttempts: [{ ...publisher, failureStage: 'handshake', error: '超时' }],
+    }, {
+      desktop: { pauseCount: 3, pausedMs: 2500 }, relayReconnects: 2, audioSeconds: 22,
+      startup: { requestToFirstFrameMs: null, connectToFirstFrameMs: null, firstFrameLine: null,
+        attempts: [{ attempt: 1, outcome: 'failed', totalMs: 300, publisherWaitMs: 0, pullToFirstFrameMs: 300,
+          gatherMs: 140, localCandidateType: 'host', remoteCandidateType: 'relay', failureReason: 'HTTP 503' }] },
+    })
+    expect(reading(root, '桌面切段次数')).toBe('6')
+    expect(reading(root, '抓屏被拒次数')).toBe('4')
+    expect(root.textContent).toContain('打不开输入桌面')
+    expect(root.textContent).toContain('DuplicateOutput1：E_ACCESSDENIED (0x80070005)')
+    expect(reading(root, '累计暂停时长')).toBe('2.5 s')
+    expect(reading(root, '程序运行模式')).toBe('系统服务')
+    expect(reading(root, 'TLS 模式')).toBe('内置 TLS')
+    expect(reading(root, '被控端 WS 重连')).toBe('0')
+    const media = i18n.global.getLocaleMessage('zh-CN').remote.diagnostics.media
+    expect(root.querySelector('[data-testid="diagnostics-desktop"] .metric-note')?.textContent).toBe(media.desktopMetricNote)
+    expect(root.querySelector('[data-testid="diagnostics-connection"] .metric-note')?.textContent).toBe(media.audioMetricNote)
+    expect(root.textContent).toContain('连接握手 · 超时')
+    expect(root.textContent).toContain('140 ms')
+    expect(root.textContent).toContain('本地 host → 对端 relay')
+    expect(root.textContent).toContain('HTTP 503')
+  })
+
+  it('托盘和系统 TLS 使用本地化名称，仅被控端上报零秒也显示声音说明', async () => {
+    const root = await display({ connection: { agentMode: 'user', tlsMode: 'system', audioSeconds: 0 } }, null)
+    expect(reading(root, '程序运行模式')).toBe('用户托盘')
+    expect(reading(root, 'TLS 模式')).toBe('系统 TLS')
+    expect(root.querySelector('[data-testid="diagnostics-connection"] .metric-note')?.textContent)
+      .toBe(i18n.global.getLocaleMessage('zh-CN').remote.diagnostics.media.audioMetricNote)
+    expect(root.querySelector('[data-testid="diagnostics-desktop"]')).toBeNull()
+  })
+
+  it('保留未知模式，标记缺测模式，两端均未上报声音时省略说明', async () => {
+    const root = await display({ connection: { agentMode: 'portable' as never, tlsMode: null } }, { relayReconnects: 0 })
+    expect(reading(root, '程序运行模式')).toBe('portable')
+    expect(reading(root, 'TLS 模式')).toBe('未记录')
+    expect(root.querySelector('[data-testid="diagnostics-connection"] .metric-note')).toBeNull()
+  })
+
+  it('英文界面使用英文模式名和计量说明', async () => {
+    const previous = i18n.global.locale.value
+    i18n.global.locale.value = 'en'
+    try {
+      const root = await display({ desktop: { normalSeconds: 5 }, connection: { agentMode: 'user', tlsMode: 'managed' } }, { audioSeconds: 0 })
+      const media = i18n.global.getLocaleMessage('en').remote.diagnostics.media
+      expect(reading(root, media.agentMode)).toBe('User tray')
+      expect(reading(root, media.tlsMode)).toBe('Managed TLS')
+      expect(root.querySelector('[data-testid="diagnostics-desktop"] .metric-note')?.textContent).toBe(media.desktopMetricNote)
+      expect(root.querySelector('[data-testid="diagnostics-connection"] .metric-note')?.textContent).toBe(media.audioMetricNote)
+    } finally {
+      i18n.global.locale.value = previous
+    }
+  })
+
   it('只显示合法候选类型，并区分缺了一端和已确认未经过 TURN', async () => {
     const root = await display({ publisherAttempts: [
       { ...publisher, localCandidateType: 'host', remoteCandidateType: null },

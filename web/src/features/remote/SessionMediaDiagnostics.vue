@@ -24,14 +24,14 @@ function percentiles(stat: TelemetryStat | null | undefined, second: 'p10' | 'p9
   return stat && stat.samples > 0 ? `${value(stat.p50)} / ${value(stat[second])}` : label('unmeasured')
 }
 
-function candidate(type: IceCandidateType | null): string | null {
+function candidate(type: IceCandidateType | null | undefined): string | null {
   switch (type) {
     case 'host': case 'srflx': case 'prflx': case 'relay': return type
     default: return null
   }
 }
 
-function selectedPath(a: PublisherAttemptTelemetry): string {
+function selectedPath(a: PublisherAttemptTelemetry | ViewerFastAttemptTelemetry): string {
   const local = candidate(a.localCandidateType)
   const remote = candidate(a.remoteCandidateType)
   if (!local && !remote) return label('unmeasured')
@@ -49,6 +49,18 @@ function outcomeText(outcome: PublisherAttemptTelemetry['outcome'] | ViewerFastA
   }
 }
 
+function agentModeText(mode: string | null | undefined): string {
+  if (mode === 'service') return label('agentModeService')
+  if (mode === 'user') return label('agentModeUser')
+  return mode || label('unmeasured')
+}
+
+function tlsModeText(mode: string | null | undefined): string {
+  if (mode === 'system') return label('tlsModeSystem')
+  if (mode === 'managed') return label('tlsModeManaged')
+  return mode || label('unmeasured')
+}
+
 function publisherMetrics(a: PublisherAttemptTelemetry): Metric[] {
   return [
     ['iceConfig', elapsed(a.iceConfigMs)], ['gather', elapsed(a.gatherMs)],
@@ -57,8 +69,31 @@ function publisherMetrics(a: PublisherAttemptTelemetry): Metric[] {
 }
 
 function viewerMetrics(a: ViewerFastAttemptTelemetry): Metric[] {
-  return [['publisherWait', elapsed(a.publisherWaitMs)], ['pullToFirstFrame', elapsed(a.pullToFirstFrameMs)]]
+  const metrics: Metric[] = [['publisherWait', elapsed(a.publisherWaitMs)], ['pullToFirstFrame', elapsed(a.pullToFirstFrameMs)]]
+  if (a.gatherMs != null) metrics.push(['gather', elapsed(a.gatherMs)])
+  if (a.localCandidateType || a.remoteCandidateType) metrics.push(['selectedPath', selectedPath(a)])
+  return metrics
 }
+
+const agentDesktop = computed(() => props.session.agent?.desktop)
+const viewerDesktop = computed(() => props.session.viewer?.desktop)
+const connection = computed(() => props.session.agent?.connection)
+const seconds = (n: number | null | undefined) => n == null ? label('unmeasured') : `${value(n)} s`
+const agentDesktopMetrics = computed<Metric[]>(() => {
+  const d = agentDesktop.value
+  return [
+    ['normal', seconds(d?.normalSeconds)], ['lockScreen', seconds(d?.lockScreenSeconds)],
+    ['securePrompt', seconds(d?.securePromptSeconds)], ['signIn', seconds(d?.signInSeconds)],
+    ['unknownDesktop', seconds(d?.unknownSeconds)], ['transitions', value(d?.transitions)],
+    ['captureDenied', value(d?.captureDeniedCount)], ['wakeAttempts', value(d?.displayWakeAttempts)],
+    ['inputDropped', value(d?.inputDroppedCount)],
+  ]
+})
+const viewerDesktopMetrics = computed<Metric[]>(() => {
+  const d = viewerDesktop.value
+  return [['pauseCount', value(d?.pauseCount)], ['pausedTime', elapsed(d?.pausedMs)],
+    ['lockScreen', seconds(d?.lockScreenSeconds)], ['securePrompt', seconds(d?.securePromptSeconds)]]
+})
 
 const quality = computed<Metric[]>(() => {
   const { agent, viewer } = props.session
@@ -84,6 +119,42 @@ const relayPlayback = computed<Metric[]>(() => [
 
 <template>
   <div class="media-diagnostics">
+    <section v-if="agentDesktop || viewerDesktop" data-testid="diagnostics-desktop">
+      <h4>{{ label('desktop') }}</h4>
+      <template v-if="agentDesktop">
+        <h5>{{ label('agentSide') }}</h5>
+        <dl class="metrics"><div v-for="[key, reading] in agentDesktopMetrics" :key="key"><dt>{{ label(key) }}</dt><dd>{{ reading }}</dd></div></dl>
+        <dl class="details">
+          <div v-if="agentDesktop.pauseReasons?.length"><dt>{{ label('pauseReasons') }}</dt><dd v-for="note in agentDesktop.pauseReasons" :key="note">{{ note }}</dd></div>
+          <div v-if="agentDesktop.unknownCauses?.length"><dt>{{ label('unknownCauses') }}</dt><dd v-for="note in agentDesktop.unknownCauses" :key="note">{{ note }}</dd></div>
+          <div v-if="agentDesktop.lastCaptureProblem"><dt>{{ label('lastCaptureProblem') }}</dt><dd>{{ agentDesktop.lastCaptureProblem }}</dd></div>
+        </dl>
+      </template>
+      <template v-if="viewerDesktop">
+        <h5>{{ label('viewerSide') }}</h5>
+        <dl class="metrics"><div v-for="[key, reading] in viewerDesktopMetrics" :key="key"><dt>{{ label(key) }}</dt><dd>{{ reading }}</dd></div></dl>
+        <dl v-if="viewerDesktop.pauseReasons?.length" class="details">
+          <div><dt>{{ label('pauseReasons') }}</dt><dd v-for="note in viewerDesktop.pauseReasons" :key="note">{{ note }}</dd></div>
+        </dl>
+      </template>
+      <p class="muted metric-note">{{ label('desktopMetricNote') }}</p>
+    </section>
+    <section v-if="connection || session.viewer?.relayReconnects != null || session.viewer?.audioSeconds != null" data-testid="diagnostics-connection">
+      <h4>{{ label('connection') }}</h4>
+      <dl class="metrics">
+        <template v-if="connection">
+          <div><dt>{{ label('agentMode') }}</dt><dd>{{ agentModeText(connection.agentMode) }}</dd></div>
+          <div><dt>{{ label('tlsMode') }}</dt><dd>{{ tlsModeText(connection.tlsMode) }}</dd></div>
+          <div><dt>{{ label('wsReconnects') }}</dt><dd>{{ value(connection.wsReconnects) }}</dd></div>
+          <div><dt>{{ label('sentAudio') }}</dt><dd>{{ seconds(connection.audioSeconds) }}</dd></div>
+          <div><dt>{{ label('firstSentFrame') }}</dt><dd>{{ elapsed(connection.firstFrameMs) }}</dd></div>
+        </template>
+        <div v-if="session.viewer?.relayReconnects != null"><dt>{{ label('relayReconnects') }}</dt><dd>{{ value(session.viewer.relayReconnects) }}</dd></div>
+        <div v-if="session.viewer?.audioSeconds != null"><dt>{{ label('playedAudio') }}</dt><dd>{{ seconds(session.viewer.audioSeconds) }}</dd></div>
+      </dl>
+      <p v-if="connection?.audioSeconds != null || session.viewer?.audioSeconds != null" class="muted metric-note">{{ label('audioMetricNote') }}</p>
+    </section>
+
     <section data-testid="diagnostics-startup">
       <h4>{{ label('firstFrame') }}</h4>
       <dl v-if="startup" class="metrics first-frame">
@@ -103,6 +174,7 @@ const relayPlayback = computed<Metric[]>(() => [
           <div class="attempt-heading"><strong>{{ t('remote.diagnostics.media.attempt', { n: value(a.attempt) }) }}</strong><span>{{ outcomeText(a.outcome) }} · {{ elapsed(a.totalMs) }}</span></div>
           <div class="route"><span>{{ label('strategy') }} · {{ label(a.strategy === 'all' || a.strategy === 'relay' ? a.strategy : 'unknown') }}</span><span>{{ label('selectedPath') }} · {{ selectedPath(a) }}</span></div>
           <dl class="metrics"><div v-for="[key, reading] in publisherMetrics(a)" :key="key"><dt>{{ label(key) }}</dt><dd>{{ reading }}</dd></div></dl>
+          <p v-if="a.failureStage || a.error" class="problem">{{ label('failure') }} · {{ [a.failureStage && label(a.failureStage), a.error].filter(Boolean).join(' · ') }}</p>
         </li>
       </ol>
       <h5>{{ label('viewer') }}</h5>
@@ -111,6 +183,7 @@ const relayPlayback = computed<Metric[]>(() => [
         <li v-for="a in startup.attempts" :key="a.attempt">
           <div class="attempt-heading"><strong>{{ t('remote.diagnostics.media.attempt', { n: value(a.attempt) }) }}</strong><span>{{ outcomeText(a.outcome) }} · {{ elapsed(a.totalMs) }}</span></div>
           <dl class="metrics"><div v-for="[key, reading] in viewerMetrics(a)" :key="key"><dt>{{ label(key) }}</dt><dd>{{ reading }}</dd></div></dl>
+          <p v-if="a.failureReason" class="problem">{{ label('failure') }} · {{ a.failureReason }}</p>
         </li>
       </ol>
     </section>
@@ -135,7 +208,11 @@ h4, h5, strong { font-weight: 600; }
 h4 { margin: 0 0 0.4rem; font-size: 0.9375rem; }
 h5 { margin: 0.65rem 0 0.25rem; font-size: inherit; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: 0.35rem 1rem; margin: 0; }
-.metrics dt, .muted { color: var(--pc-text-muted); }
+.metrics dt, .details dt, .muted { color: var(--pc-text-muted); }
+.details { margin: 0; }
+.details > div, .problem { margin: 0.4rem 0 0; }
+.details dd { margin: 0; }
+.details dd, .problem { overflow-wrap: anywhere; }
 .metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
 .first-frame dd { font-size: 0.9375rem; font-weight: 600; }
 .muted { margin: 0.25rem 0; }

@@ -1,5 +1,76 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SilenceWatch, StallWatch, StuckWatch, gatherAnswer, withStereo } from './RemoteRealtime'
+import { RemoteRealtime, SilenceWatch, StallWatch, StuckWatch, candidateTypeOf, gatherAnswer, nominatedTypes, withStereo } from './RemoteRealtime'
+import { ViewerStartup } from './viewerStartup'
+
+it('回退到已提名且成功的候选对，仅上传类型', () => {
+  const report = new Map<string, object>([
+    ['pending', { type: 'candidate-pair', nominated: true, localCandidateId: 'remote' }],
+    ['failed', { type: 'candidate-pair', nominated: true, state: 'failed', localCandidateId: 'remote' }],
+    ['old', { type: 'candidate-pair', state: 'succeeded', nominated: false, localCandidateId: 'ip' }],
+    ['selected', { type: 'candidate-pair', state: 'succeeded', nominated: true, localCandidateId: 'local', remoteCandidateId: 'remote' }],
+    ['local', { candidateType: 'srflx', address: '192.0.2.1' }], ['remote', { candidateType: 'relay' }],
+  ])
+  expect(nominatedTypes(report as RTCStatsReport)).toEqual({ local: 'srflx', remote: 'relay' })
+  report.set('local', { candidateType: 'private.txt' })
+  expect(nominatedTypes(report as RTCStatsReport)).toEqual({ local: null, remote: 'relay' })
+  report.delete('selected')
+  expect(nominatedTypes(report as RTCStatsReport)).toBeNull()
+})
+
+describe('实际选中的 ICE 候选对', () => {
+  function routes() {
+    return new Map<string, object>([
+      ['direct', { type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'local', remoteCandidateId: 'remote', currentRoundTripTime: 0.02 }],
+      ['turn', { type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'turnLocal', remoteCandidateId: 'turnRemote', currentRoundTripTime: 0.08 }],
+      ['local', { candidateType: 'host' }], ['remote', { candidateType: 'srflx' }],
+      ['turnLocal', { candidateType: 'relay' }], ['turnRemote', { candidateType: 'host' }],
+    ])
+  }
+
+  it('两对都已提名，transport 指向的第二对优先于旧的 selected 标志', () => {
+    const stats = routes()
+    stats.set('direct', { ...stats.get('direct'), selected: true })
+    stats.set('transport', { type: 'transport', selectedCandidatePairId: 'turn' })
+    expect(nominatedTypes(stats as RTCStatsReport)).toEqual({ local: 'relay', remote: 'host' })
+  })
+
+  it('transport 未上报选中的候选对时，旧浏览器的 selected 优先于 nominated', () => {
+    const stats = routes()
+    stats.set('transport', { type: 'transport' })
+    stats.set('turn', { ...stats.get('turn'), selected: true, nominated: false })
+    expect(nominatedTypes(stats as RTCStatsReport)).toEqual({ local: 'relay', remote: 'host' })
+  })
+
+  it('首帧后从直连切到 TURN，更新当前尝试；临时缺测保留上次读数', async () => {
+    const startup = new ViewerStartup(vi.fn())
+    const attempt = startup.pulling(0)
+    startup.painted(10, 'realtime')
+    const candidates = vi.fn((localCandidateType, remoteCandidateType) => startup.details(attempt, { localCandidateType, remoteCandidateType }))
+    const realtime = new RemoteRealtime('session', vi.fn(), { first: vi.fn(), failed: vi.fn(), audio: vi.fn(), stuck: vi.fn(), candidates })
+    const stats = routes()
+    const getStats = vi.fn().mockResolvedValue(stats)
+    Object.assign(realtime, { pc: { getStats }, started: true })
+
+    stats.set('transport', { type: 'transport', selectedCandidatePairId: 'direct' })
+    expect((await realtime.report())?.rttMs).toBe(20)
+    expect(candidates.mock.calls).toEqual([['host', 'srflx']])
+    getStats.mockResolvedValueOnce(new Map())
+    await realtime.report()
+    await realtime.report()
+    expect(candidates).toHaveBeenCalledTimes(1)
+
+    stats.set('transport', { type: 'transport', selectedCandidatePairId: 'turn' })
+    stats.delete('turnRemote')
+    expect((await realtime.report())?.rttMs).toBe(80)
+    expect(startup.snapshot(20)?.attempts[0]).toMatchObject({ localCandidateType: 'relay', remoteCandidateType: null })
+    stats.set('turnRemote', { candidateType: 'host' })
+    await realtime.report()
+    stats.delete('turnLocal')
+    await realtime.report()
+    expect(candidates.mock.calls).toEqual([['host', 'srflx'], ['relay', null], ['relay', 'host']])
+    expect(startup.snapshot(30)?.attempts[0]).toMatchObject({ localCandidateType: 'relay', remoteCandidateType: 'host' })
+  })
+})
 
 describe('快速线路：很久没有新画面才算断', () => {
   /** 从 from 到 to 每秒查一次，返回第一次判定"断了"的时刻（没有就是 null） */
@@ -173,6 +244,10 @@ describe('快速线路：什么都收不到了就算断，不等 7 秒', () => {
     expect(firstSilent(() => 0, 60_000)).toBeNull()
   })
 
+  it('首次采样已有正包数、之后彻底停流：满 4.5 秒同样判定断了', () => {
+    expect(firstSilent(() => 20, 10_000)).toBe(4_600)
+  })
+
   it('页面在后台 / 定时器停过：那段时间不算', () => {
     const watch = new SilenceWatch()
     // 前 5 秒有包，之后包数不变；5.0–5.2 秒查过，然后 20 秒没人来查（页面在后台），回来再接着查
@@ -200,16 +275,65 @@ describe('快速线路：answer ICE 收集不再死等满 1 秒', () => {
     expect(resolved).toBe(true)
   })
 
-  it('拿到第一个候选后再宽限 200 ms 即返回，不等满 1 秒', async () => {
+  function candidate(pc: RTCPeerConnection, type: RTCIceCandidateType, sdpOnly = false) {
+    pc.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate: {
+      type: sdpOnly ? null : type,
+      candidate: `candidate:1 1 UDP 1 192.0.2.1 12345 typ ${type}`,
+    } }))
+  }
+
+  it.each(['srflx', 'prflx', 'relay'] as const)('先收到 host，等到跨境 %s 候选才开始宽限', async (type) => {
     vi.useFakeTimers()
     const pc = fakePc('gathering')
     let resolved = false
-    const p = gatherAnswer(pc, 200, 1000).then(() => { resolved = true })
-    vi.advanceTimersByTime(50)
+    const p = gatherAnswer(pc).then(() => { resolved = true })
+    candidate(pc, 'host')
+    await vi.advanceTimersByTimeAsync(700)
     expect(resolved).toBe(false)
-    pc.dispatchEvent(Object.assign(new Event('icecandidate'), { candidate: { candidate: 'candidate:1' } }))
-    vi.advanceTimersByTime(199)
-    await Promise.resolve()
+    candidate(pc, type, type === 'relay')
+    await vi.advanceTimersByTimeAsync(199)
+    expect(resolved).toBe(false)
+    candidate(pc, type)
+    vi.advanceTimersByTime(1)
+    await p
+    expect(resolved).toBe(true)
+  })
+
+  it('只有 host 时等到 1200 ms 上限', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc()
+    let resolved = false
+    const p = gatherAnswer(pc).then(() => { resolved = true })
+    candidate(pc, 'host', true)
+    await vi.advanceTimersByTimeAsync(1199)
+    expect(resolved).toBe(false)
+    vi.advanceTimersByTime(1)
+    await p
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('只有 host 但收集已完成时立刻返回', async () => {
+    vi.useFakeTimers()
+    const pc = fakePc()
+    const p = gatherAnswer(pc)
+    candidate(pc, 'host')
+    Object.assign(pc, { iceGatheringState: 'complete' })
+    pc.dispatchEvent(new Event('icegatheringstatechange'))
+    await p
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('SDP 回退兼容空字符串 type、大写 TYP RELAY，且不被 foundation="typ" 误导', async () => {
+    expect(candidateTypeOf({ type: '' as RTCIceCandidateType, candidate: 'candidate:typ 1 UDP 1 192.0.2.1 12345 TYP RELAY' })).toBe('relay')
+    expect(candidateTypeOf({ type: null, candidate: 'candidate:typ 1 UDP 1 192.0.2.1 12345 typ host' })).toBe('host')
+    vi.useFakeTimers()
+    const pc = fakePc('gathering')
+    let resolved = false
+    const p = gatherAnswer(pc).then(() => { resolved = true })
+    pc.dispatchEvent(Object.assign(new Event('icecandidate'), {
+      candidate: { type: '', candidate: 'candidate:typ 1 UDP 1 192.0.2.1 12345 TYP RELAY' },
+    }))
+    await vi.advanceTimersByTimeAsync(199)
     expect(resolved).toBe(false)
     vi.advanceTimersByTime(1)
     await p

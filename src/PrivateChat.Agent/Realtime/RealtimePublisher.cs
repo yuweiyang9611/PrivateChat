@@ -61,7 +61,8 @@ public sealed class RealtimePublisher : IDisposable
     /// <summary>排查用：连每一帧发了哪些包也记（一秒最多三十行，只在要对包的时候开）。</summary>
     public bool TraceFrames { get; set; }
 
-    public RealtimePublisher(IReadOnlyList<RemoteIceServer> iceServers, bool relayOnly = false)
+    public RealtimePublisher(IReadOnlyList<RemoteIceServer> iceServers, bool relayOnly = false,
+        Action<System.Net.Sockets.SocketError>? onKeepaliveError = null)
     {
         _relayOnly = relayOnly;
         _hasTurn = PublisherIceRetry.HasTurn(iceServers);
@@ -85,7 +86,7 @@ public sealed class RealtimePublisher : IDisposable
             new SIPSorceryMedia.Abstractions.AudioFormat(AudioCodecsEnum.OPUS, AudioPayloadType, Audio.AudioFormat.SampleRate, Audio.AudioFormat.Channels, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"),
             MediaStreamStatusEnum.SendOnly));
         _video = _pc.VideoStream;
-        _path = new IcePathKeeper(_pc.GetRtpChannel()) { Trace = s => Trace?.Invoke(s) };
+        _path = new IcePathKeeper(_pc.GetRtpChannel(), onKeepaliveError) { Trace = s => Trace?.Invoke(s) };
 
         _pc.onconnectionstatechange += OnState;
         _pc.OnReceiveReport += OnReport;
@@ -126,13 +127,14 @@ public sealed class RealtimePublisher : IDisposable
     public bool IceChecksPending => _pc.iceConnectionState is RTCIceConnectionState.@new or RTCIceConnectionState.checking;
 
     /// <summary>只取这次 ICE 真正提名的两端类型。没有提名时两边都是 null。</summary>
-    internal (string? Local, string? Remote) NominatedCandidateTypes
+    internal (string? Local, string? Remote) GetNominatedCandidateTypes()
     {
-        get
+        try
         {
             var pair = _pc.GetRtpChannel()?.NominatedEntry;
             return pair is null ? default : (pair.LocalCandidate.type.ToString(), pair.RemoteCandidate.type.ToString());
         }
+        catch (Exception) { return (null, null); }
     }
 
     /// <summary>只统计候选类型；不含地址或服务凭据。</summary>

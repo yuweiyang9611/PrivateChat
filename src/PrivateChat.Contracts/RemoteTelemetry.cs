@@ -88,7 +88,15 @@ public sealed record AgentSessionTelemetry(
     int LineConnects, int LineFailures, IReadOnlyList<string> LineProblems,
     TelemetryStat? LossPermille, TelemetryStat? ReceivedKbps, TelemetryStat? JitterBufferMs, TelemetryStat? ViewerFps,
     IReadOnlyList<string> Errors, IReadOnlyList<PublisherAttemptTelemetry>? PublisherAttempts = null,
-    SecureDesktopSummary? Secure = null);
+    SecureDesktopSummary? Secure = null, AgentDesktopTelemetry? Desktop = null, AgentConnectionTelemetry? Connection = null);
+
+public sealed record AgentDesktopTelemetry(int? NormalSeconds = null, int? SecurePromptSeconds = null,
+    int? LockScreenSeconds = null, int? SignInSeconds = null, int? UnknownSeconds = null, int? Transitions = null,
+    IReadOnlyList<string>? PauseReasons = null, IReadOnlyList<string>? UnknownCauses = null, int? CaptureDeniedCount = null,
+    string? LastCaptureProblem = null, int? DisplayWakeAttempts = null, int? InputDroppedCount = null);
+
+public sealed record AgentConnectionTelemetry(string? AgentMode = null, string? TlsMode = null,
+    int? WsReconnects = null, int? AudioSeconds = null, int? FirstFrameMs = null);
 
 /// <summary>被控端上报的安全桌面使用情况，供会话记录参考。</summary>
 public sealed record SecureDesktopSummary(int UacSeeSeconds, int UacOperateSeconds, int LockSeconds, int SasPresses,
@@ -96,7 +104,8 @@ public sealed record SecureDesktopSummary(int UacSeeSeconds, int UacOperateSecon
 
 public sealed record PublisherAttemptTelemetry(
     int Attempt, string Outcome, string Strategy, int TotalMs, int? IceConfigMs, int? GatherMs,
-    int? PublishMs, int? HandshakeMs, string? LocalCandidateType, string? RemoteCandidateType);
+    int? PublishMs, int? HandshakeMs, string? LocalCandidateType, string? RemoteCandidateType,
+    string? FailureStage = null, string? Error = null);
 
 /// <summary>每秒一个样本的统计（Samples=0 时其余都是 0）。</summary>
 public sealed record TelemetryStat(int Samples, double Mean, double Min, double P10, double P50, double P90, double Max);
@@ -119,13 +128,18 @@ public sealed record ViewerSessionTelemetry(
     int KeyFrameRequests, int MaxFpsCaps, int MinMaxFps,
     int RealtimeReconnects, IReadOnlyList<string> LineProblems,
     TelemetryStat? JitterBufferMs, TelemetryStat? LossPermille,
-    IReadOnlyList<string> Errors, ViewerStartupTelemetry? Startup = null, ViewerPlaybackTelemetry? Playback = null);
+    IReadOnlyList<string> Errors, ViewerStartupTelemetry? Startup = null, ViewerPlaybackTelemetry? Playback = null,
+    ViewerDesktopTelemetry? Desktop = null, int? RelayReconnects = null, int? AudioSeconds = null);
+
+public sealed record ViewerDesktopTelemetry(int? PauseCount = null, int? PausedMs = null, IReadOnlyList<string>? PauseReasons = null,
+    int? LockScreenSeconds = null, int? SecurePromptSeconds = null);
 
 public sealed record ViewerStartupTelemetry(int? RequestToFirstFrameMs, int? ConnectToFirstFrameMs,
     string? FirstFrameLine, IReadOnlyList<ViewerFastAttemptTelemetry> Attempts);
 
 public sealed record ViewerFastAttemptTelemetry(int Attempt, string Outcome, int TotalMs,
-    int? PublisherWaitMs, int? PullToFirstFrameMs);
+    int? PublisherWaitMs, int? PullToFirstFrameMs, int? GatherMs = null, string? LocalCandidateType = null,
+    string? RemoteCandidateType = null, string? FailureReason = null);
 
 public sealed record ViewerPlaybackTelemetry(int? FastFramesDecoded, int? FastFramesDropped, int? FastNackRequests,
     int? FastRetransmittedPackets, TelemetryStat? FastDecodeMs, TelemetryStat? RelayDecodeQueue, int? RelaySkippedUntilKey);

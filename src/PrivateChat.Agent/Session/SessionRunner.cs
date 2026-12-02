@@ -115,8 +115,6 @@ public sealed partial class SessionRunner : ISessionHost
     private const int TelemetryCheckpointTimeoutMs = 15_000;
     /// <summary>遥测：结束时那一份（含一次重试）最多等这么久，到点就算了——不拖住会话的收尾。</summary>
     private const int TelemetryFinalBudgetMs = 3000;
-    /// <summary>系统没在锁屏、桌面复制却一直说被拒（安全桌面）超过这么久：记一笔（那就不是锁屏，是这台电脑上桌面复制有问题）。</summary>
-    private const int SourceSecureWarnMs = 10_000;
     /// <summary>后台关出错的硬件编码器超过这么久还没关完：记一笔。</summary>
     private const int DisposeSlowMs = 5000;
     /// <summary>
@@ -173,6 +171,11 @@ public sealed partial class SessionRunner : ISessionHost
     private Thread? _video;
     private Thread? _audio;
     private Task? _main;
+    private volatile SessionDisplayPowerHost? _displayPower;
+    private long _lastViewerInputAt = long.MinValue;
+
+    private bool HasRecentViewerInput() =>
+        SessionDisplayPower.HasRecentViewerInput(Volatile.Read(ref _lastViewerInputAt), Environment.TickCount64);
 
     private volatile Connection? _connection;
     private volatile bool _peer;
@@ -231,7 +234,8 @@ public sealed partial class SessionRunner : ISessionHost
     private string _lastLinePath = "";
 
     /// <summary>这次远程的遥测汇总；环境变量 PRIVATECHAT_AGENT_TELEMETRY=off 时是 null（不收集、不上报）。</summary>
-    private readonly SessionTelemetry? _telemetry = SessionTelemetry.Disabled ? null : new SessionTelemetry(AgentService.Version);
+    private readonly SessionTelemetry? _telemetry;
+    private (int Epoch, RemoteDesktopKind Kind, RemoteDesktopReason Reason)? _telemetryDesktop;
     /// <summary>每 60 秒报一次的那个循环（会话收尾时随 _cts 取消；最后一份要等它收掉再报）。</summary>
     private Task _telemetryLoop = Task.CompletedTask;
     /// <summary>服务器不收（老版本服务器、这次会话已经不收了）：这次远程里不再报。</summary>
@@ -240,16 +244,6 @@ public sealed partial class SessionRunner : ISessionHost
     private int _telemetrySent = -1;
     private int _telemetryFailureLogged;
     private int _telemetryFinalStarted;
-
-    private sealed class PublisherOpening(SessionTelemetry.PublisherAttempt? telemetry)
-    {
-        public CancellationTokenSource Cancellation { get; } = new();
-        public SessionTelemetry.PublisherAttempt? Telemetry { get; } = telemetry;
-        public volatile RealtimePublisher? Publisher;
-
-        public void Finish(SessionTelemetry.PublisherOutcome outcome)
-            => Telemetry?.Finish(outcome, Publisher?.NominatedCandidateTypes ?? default);
-    }
 
     private sealed class Line(RealtimePublisher publisher, RealtimeRateController rate, long readyAt)
     {
@@ -284,6 +278,8 @@ public sealed partial class SessionRunner : ISessionHost
         _input = input;
         _ui = ui;
         _service = service;
+        _telemetry = SessionTelemetry.Disabled ? null : new SessionTelemetry(AgentService.Version,
+            agentMode: _service is null ? "user" : "service", tlsMode: _invoker is null ? "system" : "managed");
         if (service is not null)
         {
             service.Filter.Blocked += OnElevatedBlocked;
@@ -329,6 +325,7 @@ public sealed partial class SessionRunner : ISessionHost
         var delay = 500;
         // 一开始就问服务器这次能不能走快速线路，和连数据通道同时进行：采集线程要等这个结果才发第一份 VideoConfig
         _ = ProbeRealtimeAsync(ct);
+        var connectedBefore = false;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -364,6 +361,8 @@ public sealed partial class SessionRunner : ISessionHost
                     continue;
                 }
 
+                if (connectedBefore) _telemetry?.OnWsReconnect();
+                connectedBefore = true;
                 delay = 500;
                 AgentLog.Info($"远程数据通道已连接：{Id}");
                 var connection = new Connection(socket);
@@ -417,6 +416,12 @@ public sealed partial class SessionRunner : ISessionHost
                 if (_gate is null) await c.Socket.SendAsync(frame, WebSocketMessageType.Binary, true, ct);
                 // 服务模式：画面、声音出队时再对一次段号（收紧之前排进去的扔掉，见 HandOff）
                 else if (HandOff(c.Socket, frame, ct) is { } send) await send;
+                else continue;
+                if (frame.Length > 0)
+                {
+                    if (frame[0] == (byte)RemoteFrameType.VideoFrame) _telemetry?.VideoSent();
+                    else if (frame[0] == (byte)RemoteFrameType.Audio) NoteAudioSent();
+                }
             }
         }
         catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException or ObjectDisposedException)
@@ -458,6 +463,9 @@ public sealed partial class SessionRunner : ISessionHost
                 continue;
             }
             var frame = RemoteFrames.ParseControl(buffer.AsSpan(0, count));
+            // 在等待剪贴板和判断桌面能否接收输入之前记时，显示器睡着时第一下键鼠也能请求唤醒。
+            if (_peer && SessionDisplayPower.IsViewerInput(_request.Mode, frame))
+                Volatile.Write(ref _lastViewerInputAt, Environment.TickCount64);
             // 服务模式：打的字（可能是密码）、剪贴板的内容解出来以后就把收数据的缓冲清掉，不留在内存里
             if (_gate is not null && frame is ControlFrame.Text or ControlFrame.Clipboard) Array.Clear(buffer, 0, count);
             // 收到时桌面状态的样子（服务模式还有段号、围栏）：在等剪贴板写完之前取，之后来的 DesktopSeen 不会放过这之前的点击
@@ -488,6 +496,12 @@ public sealed partial class SessionRunner : ISessionHost
         lock (_desktop)
         {
             _desktop.ResetPeer();
+            if (connected) _telemetry?.PeerConnected();
+            if (_gate is null && _telemetryDesktop.HasValue)
+            {
+                _telemetry?.DesktopSegment(null, RemoteDesktopReason.None, false);
+                _telemetryDesktop = null;
+            }
             if (_gate is { } gate)
             {
                 // 服务模式：新来的控制端还没说过 ViewerHello、什么都没看过
@@ -498,6 +512,8 @@ public sealed partial class SessionRunner : ISessionHost
                 _clipboardText = null;
             }
             _peer = false;
+            Volatile.Write(ref _lastViewerInputAt, long.MinValue);
+            _displayPower?.Clear();
             if (_pump is null) _input.ReleaseAll();
         }
         // 服务模式：全部松开交给键鼠线程（在锁外说：它注入时也拿这把锁）
@@ -652,6 +668,8 @@ public sealed partial class SessionRunner : ISessionHost
         {
             if (frame is ControlFrame.ReleaseAll) _input.ReleaseAll();
             else if (_peer && !_cts.IsCancellationRequested && _desktop.CanControl(generation)) HandleInput(frame, generation);
+            else if (frame is ControlFrame.MouseMove or ControlFrame.MouseButton or ControlFrame.Wheel or ControlFrame.Key
+                or ControlFrame.Text or ControlFrame.SpecialKey) _telemetry?.OnInputDropped();
         }
     }
 
@@ -678,6 +696,11 @@ public sealed partial class SessionRunner : ISessionHost
     /// <summary>服务模式：有变化就报给控制端（拿着 _desktop 锁调；Send 只往发送队列里放）。</summary>
     private void ReportDesktop(DesktopGate gate)
     {
+        if (!_peer)
+        {
+            TrackTelemetryDesktop(gate);
+            return;
+        }
         TrackDesktop(gate);
         gate.Report(
             f => Send(RemoteFrames.Desktop(f)),
@@ -694,9 +717,10 @@ public sealed partial class SessionRunner : ISessionHost
         {
             lock (_desktop)
             {
-                if (_gate!.Generation != stamp.Generation) return;
+                if (_gate!.Generation != stamp.Generation) { _telemetry?.OnInputDropped(); return; }
                 if (_gate.TextTooLong(text.Value))
                 {
+                    _telemetry?.OnInputDropped();
                     Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "这个界面上一次最多输入 256 个字"));
                     return;
                 }
@@ -738,7 +762,7 @@ public sealed partial class SessionRunner : ISessionHost
                     if (before != RemoteDesktopKind.Normal && after == RemoteDesktopKind.Normal) _clipboardSeq = _ui.ClipboardSequence;
                     if (before != after) _clipboardText = null;
                 }
-                if (_peer) ReportDesktop(gate);
+                ReportDesktop(gate);
             },
             // 排着的键鼠代数对不上了，都会丢掉；按着的松开（只在允许的桌面上发，不在就等回到那里）；交到一半的画面、声音交完
             () =>
@@ -759,6 +783,11 @@ public sealed partial class SessionRunner : ISessionHost
                 });
             });
         watch.Note += note => AgentLog.Info(note);
+        if (_telemetry is { } telemetry)
+        {
+            watch.UnknownCause += telemetry.OnUnknownDesktop;
+            watch.UnknownCauseEntered += telemetry.OnUnknownCause;
+        }
         watch.BeforeObserve = ObserveLockScreen;
         watch.Error += ex =>
         {
@@ -792,6 +821,7 @@ public sealed partial class SessionRunner : ISessionHost
             BeforeApply = PrepareInput,
             ReleaseAllowed = ReleaseAllowedHere,
         };
+        if (_telemetry is not null) pump.Dropped += _telemetry.OnInputDropped;
         pump.Overflowed += () =>
         {
             AgentLog.Warn("键鼠排队满了（这台电脑处理不过来），丢掉了一段文字");
@@ -823,17 +853,19 @@ public sealed partial class SessionRunner : ISessionHost
     private InputApplied ApplyInput(ControlFrame frame)
     {
         RefreshElevatedFilter();
-        var before = _input.Delivered;
-        // 文字被挡掉了要告诉键鼠线程：剩下的段不发了。电脑前开着要先回答的问题时一律丢掉（和普通方式一样，见 InputController.ApplyRemote）
+        // InputController 把权限过滤和零滚动等空操作都视为已处理。应送到系统的操作查实际投递数，每次被挡都记一笔。
         var result = InputApplied.Blocked;
+        var delivered = false;
         _input.ApplyRemote(() =>
         {
-            if (frame is ControlFrame.Text t)
-                result = !_input.Text(t.Value, out var blocked) ? InputApplied.Failed : blocked ? InputApplied.Blocked : InputApplied.Sent;
-            else result = Inject(frame) ? InputApplied.Sent : InputApplied.Failed;
+            var before = _input.Delivered;
+            var ok = frame is ControlFrame.Text t ? _input.Text(t.Value) : Inject(frame);
+            delivered = _input.Delivered > before;
+            if (!ok) result = InputApplied.Failed;
+            else if (delivered || !IsOperation(frame) || frame is ControlFrame.Wheel { Dx: 0, Dy: 0 } or ControlFrame.Key { ScanCode: 0 }
+                     or ControlFrame.Text { Value.Length: 0 }) result = InputApplied.Sent;
         });
-        // 真往系统里送了的才算"送进去了"（挡掉的、零滚动的不算）
-        if (result == InputApplied.Sent) NoteDelivered(frame, _input.Delivered > before);
+        if (result == InputApplied.Sent) NoteDelivered(frame, delivered);
         return result;
     }
 
@@ -930,33 +962,17 @@ public sealed partial class SessionRunner : ISessionHost
         });
     }
 
-    private void HandleInput(ControlFrame frame, int generation) => _ = _input.ApplyRemote(() =>
+    private void HandleInput(ControlFrame frame, int generation)
     {
-        switch (frame)
+        if (frame is ControlFrame.Clipboard c)
         {
-            case ControlFrame.MouseMove m when _current is { } screen:
-                _input.MouseMove(screen.Bounds, m.X, m.Y);
-                break;
-            case ControlFrame.MouseButton b:
-                _input.MouseButton(b.Button, b.Down);
-                break;
-            case ControlFrame.Wheel w:
-                _input.Wheel(w.Dx, w.Dy);
-                break;
-            case ControlFrame.Key k:
-                _input.Key(k.ScanCode, k.Down);
-                break;
-            case ControlFrame.Text t:
-                _input.Text(t.Value);
-                break;
-            case ControlFrame.SpecialKey s:
-                if (!_input.Special(s.Id)) Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "Ctrl+Alt+Del 只能在那台电脑上按"));
-                break;
-            case ControlFrame.Clipboard c:
-                _clipboardWrite = WriteClipboardAsync(c.Value, generation);
-                break;
+            _input.ApplyRemote(() => _clipboardWrite = WriteClipboardAsync(c.Value, generation));
+            return;
         }
-    });
+        var sent = false;
+        if (!_input.ApplyRemote(() => sent = frame is ControlFrame.Text t ? _input.Text(t.Value) : Inject(frame)) || !sent)
+            _telemetry?.OnInputDropped();
+    }
 
     /// <summary>
     /// 服务模式：管理员权限的窗口（任务管理器、提权的命令行、PromptOnSecureDesktop=0 时平常桌面上的 UAC 提示）挡掉了一个输入。
@@ -1013,18 +1029,16 @@ public sealed partial class SessionRunner : ISessionHost
         if (Environment.GetEnvironmentVariable(RealtimeSwitchVariable)?.Trim().ToLowerInvariant() is "off" or "0" or "false")
         {
             AgentLog.Info($"快速线路已用环境变量 {RealtimeSwitchVariable} 关闭，画面只走中继");
-            bool rejectPending;
             lock (_lineGate)
             {
                 _realtimeProbed = true;
-                rejectPending = _realtimePending;
+                if (_realtimePending && _peer && !_cts.IsCancellationRequested)
+                    Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
                 _realtimePending = false;
             }
-            if (rejectPending && _peer && !_cts.IsCancellationRequested)
-                Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
             return;
         }
-        var shouldStart = false;
+        PublisherOpening? pendingAttempt = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1041,7 +1055,8 @@ public sealed partial class SessionRunner : ISessionHost
             {
                 _realtimeProbed = true;
                 _realtimeIcePrefetch = (_clock.ElapsedMilliseconds, PrefetchRealtimeIceAsync(ct));
-                shouldStart = _realtimePending;
+                if (_realtimePending && _peer && !_cts.IsCancellationRequested && _line is null && _openingLine is null)
+                    _openingLine = pendingAttempt = new PublisherOpening(_telemetry?.BeginPublisherAttempt());
                 _realtimePending = false;
             }
         }
@@ -1051,17 +1066,19 @@ public sealed partial class SessionRunner : ISessionHost
         }
         finally
         {
-            bool rejectPending;
             lock (_lineGate)
             {
                 _realtimeProbed = true;
-                rejectPending = !_realtimeOffered && _realtimePending;
+                if (!_realtimeOffered && _realtimePending && _peer && !_cts.IsCancellationRequested)
+                    Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
                 _realtimePending = false;
             }
-            if (rejectPending && _peer && !_cts.IsCancellationRequested)
-                Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, "服务器没有开快速线路"));
         }
-        if (shouldStart) StartRealtime();
+        if (pendingAttempt is not null)
+        {
+            AgentLog.Info("控制端要走快速线路，开始接通");
+            _ = Task.Run(() => OpenRealtimeAsync(pendingAttempt));
+        }
     }
 
     private async Task<RemoteRealtimeInfo?> PrefetchRealtimeIceAsync(CancellationToken ct)
@@ -1131,7 +1148,7 @@ public sealed partial class SessionRunner : ISessionHost
         RealtimePublisher? publisher = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(attempt.Cancellation.Token, deadline.Token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(attempt.Token, deadline.Token);
         IReadOnlyList<RemoteIceServer> servers = [];
         var stage = "ICE 配置";
         const string connecting = "ICE/DTLS 接通";
@@ -1151,8 +1168,13 @@ public sealed partial class SessionRunner : ISessionHost
             }
             stage = "收集本地候选";
             if (VerboseLine) LibraryLog.EnableIfAsked();
-            publisher = new RealtimePublisher(servers, relayOnly);
-            if (attempt.Telemetry is not null) attempt.Publisher = publisher;
+            publisher = new RealtimePublisher(servers, relayOnly, error =>
+            {
+                var problem = $"快速线路保活发送失败：{error}";
+                AgentLog.Warn(problem);
+                _telemetry?.OnLineProblem(problem);
+            });
+            if (attempt.Telemetry is not null) attempt.CandidateTypes = publisher.GetNominatedCandidateTypes;
             if (TestDropRate() is > 0 and var drop) publisher.DropForTest = _ => Random.Shared.NextDouble() < drop;
             if (TestLoseEveryMs() is > 0 and var every)
             {
@@ -1227,7 +1249,6 @@ public sealed partial class SessionRunner : ISessionHost
             lock (_lineGate)
             {
                 if (_openingLine != attempt || _cts.IsCancellationRequested) return;
-                attempt.Finish(SessionTelemetry.PublisherOutcome.Failed);
                 _openingLine = null;
                 _realtimeIcePrefetch = null;
                 var timedOut = ex is TimeoutException || ex is OperationCanceledException && deadline.IsCancellationRequested;
@@ -1242,6 +1263,7 @@ public sealed partial class SessionRunner : ISessionHost
                 };
                 reason = $"{stage}：{detail}";
                 if (publisher is not null) reason += $"；{publisher.CandidateSummary}";
+                attempt.Finish(SessionTelemetry.PublisherOutcome.Failed, reason);
                 Send(RemoteFrames.Transport(RemoteTransportState.RealtimeFailed, _lineGeneration, reason));
             }
             AgentLog.Warn($"快速线路没接通，画面继续走中继：{reason}");
@@ -1256,8 +1278,8 @@ public sealed partial class SessionRunner : ISessionHost
                     attempt.Finish(SessionTelemetry.PublisherOutcome.Cancelled);
                     _openingLine = null;
                 }
-                attempt.Cancellation.Dispose();
             }
+            attempt.Release();
             publisher?.Dispose();
         }
     }
@@ -1288,22 +1310,21 @@ public sealed partial class SessionRunner : ISessionHost
     private bool StopRealtime(RemoteTransportState? state, string reason = "", Line? only = null)
     {
         Line? line;
-        int generation;
+        PublisherOpening? opening;
         lock (_lineGate)
         {
             if (only is not null && !ReferenceEquals(_line, only)) return false;
-            _openingLine?.Finish(SessionTelemetry.PublisherOutcome.Cancelled);
-            _openingLine?.Cancellation.Cancel();
-            _openingLine = null;
+            opening = PublisherOpening.DetachForCancellation(ref _openingLine);
             _realtimePending = false;
             _iceRetry.Reset();
             line = _line;
             _line = null;
-            generation = _lineGeneration;
+            if (state is { } s) Send(RemoteFrames.Transport(s, _lineGeneration, reason));
         }
+        try { opening?.CancelDetached(); }
+        catch (AggregateException ex) { AgentLog.Error("取消快速线路时回调出错", ex); }
         // 关连接要一点时间，而且可能就是在它自己的回调里走到这儿的：换个线程关
         if (line is not null) _ = Task.Run(line.Publisher.Dispose);
-        if (state is { } s) Send(RemoteFrames.Transport(s, generation, reason));
         return line is not null;
     }
 
@@ -1495,6 +1516,7 @@ public sealed partial class SessionRunner : ISessionHost
     private void VideoLoop()
     {
         IFrameSource? source = null;
+        SessionDisplayPowerHost? displayPower = null;
         IDesktopAttacher? videoDesktop = null;
         var sourceEpoch = -1;
         var epochKind = RemoteDesktopKind.Unknown;
@@ -1521,6 +1543,7 @@ public sealed partial class SessionRunner : ISessionHost
         double nextDue = 0;
         long lastDesktopCheck = -10_000;
         var lastCheckedPeer = -1;
+        var trayPowerActive = false;
         long lastChangeAt = -10_000;
         long lastSentAt = -10_000;
         uint lastTimestamp = 0;
@@ -1539,10 +1562,9 @@ public sealed partial class SessionRunner : ISessionHost
         var lastQuality = 0;
         var nv12Valid = false;
         IReadOnlyList<ScreenInfo> announced = [];
-        // 最近一次采到的画面和它的屏幕（画面是来源的缓冲区，下一次采集前有效）：进锁屏时留作保活的那一帧；桌面复制被拒时拿来重试
+        // 最近一次收下的画面（来源的缓冲区，下一次采集前有效）：进锁屏时留作保活的那一帧。
         CapturedFrame? lastFrame = null;
-        ScreenInfo? lastScreen = null;
-        // 服务模式：最近一次采的是哪块屏幕、多大，这一帧要没要都记（第一帧就被拒时也有东西可以再试，不然一直停着）
+        // 最近一次采的是哪块屏幕、多大，这一帧要没要都记，第一帧被拒时也能重试。
         (ScreenInfo Screen, int Width, int Height)? lastTarget = null;
         // 服务模式：最后要了的那一帧之后又采过没要的。桌面复制每次交出的是同一块缓冲区，lastFrame 里已经是没要的那一帧了
         // （可能就是刚换上来的安全界面）：暂停时快速线路保活不能拿它，发黑的
@@ -1554,9 +1576,7 @@ public sealed partial class SessionRunner : ISessionHost
         string? encoderNote = null;
         // 日志、遥测里记的截屏方式（来源最近一次采集实际用的；同一块显示器上中途变了——桌面复制出错退回 GDI——再记一笔）
         var pipelineCapture = "";
-        // 系统没在锁屏、桌面复制却说是安全桌面：从什么时候起（-1 = 不是这样），记过没有
-        long sourceSecureSince = -1;
-        var sourceSecureWarned = false;
+        var denialWarning = new CaptureDenialWarning();
         // 服务模式：这一帧开始采之前是第几段（采完还是这一段、还能看，才编、才发）
         var captureEpoch = -1;
         // 服务模式：desktop-watch 卡死了，已经说过要结束这次远程了
@@ -1564,6 +1584,33 @@ public sealed partial class SessionRunner : ISessionHost
         var fullTokenOutputs = _service?.FullTokenValidatedOutputs;
         var workerDdaFailed = false;
         var workerEncoderFailed = false;
+        var denials = 0;
+        string? lastProblem = null;
+
+        void ObserveCapture(IFrameSource current)
+        {
+            if (_telemetry is null) return;
+            var problem = current.LastProblem;
+            var count = current.CaptureDeniedCount;
+            if (problem is not null && (problem != lastProblem || count != denials))
+                _telemetry.CaptureProblem(problem, count - denials);
+            (lastProblem, denials) = (problem, count);
+        }
+
+        CapturedFrame Capture(IFrameSource current, ScreenInfo target, int width, int height)
+        {
+            try
+            {
+                var frame = current.Capture(target, width, height);
+                ObserveCapture(current);
+                return frame;
+            }
+            catch (Exception ex)
+            {
+                _telemetry?.CaptureProblem(current.LastProblem ?? $"{ex.GetType().Name}：{Telemetry.HResults.Explain(ex)}", current.CaptureDeniedCount - denials);
+                throw;
+            }
+        }
 
         void NoteWorkerDdaFailure(ScreenInfo screen)
         {
@@ -1639,22 +1686,15 @@ public sealed partial class SessionRunner : ISessionHost
             }
         }
 
-        // 系统没在锁屏、桌面复制却一直说被拒（安全桌面）超过 10 秒：记一笔（那就不是锁屏，是这台电脑上桌面复制有问题）
+        // 只在普通桌面连续被拒时重建，仍被拒就退避；同一场远程里遥测只提醒一次。
         void WarnIfSourceStaysDenied(bool deniedWhileUnlocked, long now)
         {
-            if (!deniedWhileUnlocked)
-            {
-                sourceSecureSince = -1;
-                return;
-            }
-            if (sourceSecureSince < 0) sourceSecureSince = now;
-            else if (!sourceSecureWarned && now - sourceSecureSince >= SourceSecureWarnMs)
-            {
-                sourceSecureWarned = true;
-                AgentLog.Warn($"系统没在锁屏，截屏（{source!.Name}）却一直说在安全桌面、被拒：控制端那边一直显示锁屏");
-                _telemetry?.OnError("系统没在锁屏，桌面复制却一直被拒");
-                if (lastTarget is { } target) NoteWorkerDdaFailure(target.Screen);
-            }
+            var action = denialWarning.Observe(deniedWhileUnlocked, now);
+            if (!action.Retry) return;
+            AgentLog.Warn($"系统没在锁屏，截屏（{source!.Name}）仍被拒，已等待 {action.DelaySeconds} 秒，第 {action.RetryAttempt} 次重新枚举显卡输出");
+            if (action.Warn) _telemetry?.OnError("系统没在锁屏，桌面复制却一直被拒");
+            if (lastTarget is { } target) NoteWorkerDdaFailure(target.Screen);
+            source.RetryAfterDenial();
         }
 
         // 服务模式：这一帧采完了还能发吗（采之前是第 captureEpoch 段）。桌面复制说被拒了（安全桌面）、段变了、看不了了：不编不发，
@@ -1738,18 +1778,21 @@ public sealed partial class SessionRunner : ISessionHost
             // 抓的是真屏幕（GDI、桌面复制）才查锁屏；测试画面不查。
             // 服务模式不在这里查：desktop-watch 线程每 50 ms 看一次（控制台换了会话也在那里看），这里只读 _gate
             var realScreen = source.IsRealScreen;
+            displayPower = _displayPower = SessionDisplayPowerHost.ForScreen(realScreen, _telemetry is { } t ? t.OnDisplayWakeAttempt : null);
+            var traySession = realScreen && _service is null ? ConsoleSession.CurrentProcessSession() : ConsoleSession.None;
             if (realScreen && _service is { } session)
                 videoProbe = session.Probe is SystemDesktopProbe ? new SystemDesktopProbe(session.OwnSession) : session.Probe;
             while (!_cts.IsCancellationRequested)
             {
                 if (!_peer || _connection is null)
                 {
+                    displayPower?.Clear();
                     videoDesktop?.ReturnToOriginal();
                     DisposeQuietly(encoder, "编码器");
                     encoder = null;
                     Interlocked.Exchange(ref _encodedSize, 0);
                     hasPrevious = false;
-                    sourceSecureSince = -1;
+                    denialWarning.ResetInterval();
                     Thread.Sleep(50);
                     continue;
                 }
@@ -1788,6 +1831,12 @@ public sealed partial class SessionRunner : ISessionHost
 
                 // 锁屏 / UAC 提示：截不到桌面（GDI 截到黑屏，桌面复制被拒），告诉控制端原因
                 var peer = _desktop.PeerGeneration;
+                var peerChanged = lastCheckedPeer != peer;
+                if (peerChanged)
+                {
+                    lastCheckedPeer = peer;
+                    denialWarning.ResetInterval();
+                }
                 if (_gate is { } gate)
                 {
                     // 服务模式：能不能看由 desktop-watch 定（DesktopGate），这里只读（它太久没看时也不能看）。暂停着时等"能看了"那条状态先发出去再出画面
@@ -1799,6 +1848,7 @@ public sealed partial class SessionRunner : ISessionHost
                     {
                         (see, allowed, reporting, stuck) = (gate.CanTryCapture(), gate.Access.See, gate.ReportPending, gate.WatchStuck());
                         (captureEpoch, name, kind) = (gate.Epoch, gate.Name, gate.Kind);
+                        displayPower?.Update(_peer && HasRecentViewerInput(), !_quiesced && _watch!.NormalForDisplayPower(see), _sourceDenied, now);
                     }
                     if (sourceEpoch != captureEpoch)
                     {
@@ -1870,17 +1920,24 @@ public sealed partial class SessionRunner : ISessionHost
                     }
                     // 本来能看，只是 desktop-watch 太久没看：这一轮不采不发（画面停在上一帧），也不当成暂停——控制端那边没盖上"已暂停"，
                     // 快速线路保活的那一帧（可能是黑的，见 lastFrameOverwritten）发出去它会看到；它再看一次就接着采，不用从关键帧重来
-                    if (stale) continue;
+                    if (stale)
+                    {
+                        denialWarning.ResetInterval();
+                        continue;
+                    }
                     var s = !see || (secure && reporting);
                     // 系统说是平常的桌面、桌面复制还说被拒（被拒时先暂停，见 FrameStillShown）：它得再采一次才知道现在能不能用了
                     // （每秒一次；采到的不要，恢复后从整幅比较重新开始）
-                    var deniedOnly = s && _sourceDenied && _watch!.ProbeSaysNormal && string.Equals(videoDesktop!.Current, InputDesktop.Default, StringComparison.OrdinalIgnoreCase);
+                    bool deniedOnly;
+                    lock (_desktop)
+                        deniedOnly = s && _sourceDenied && !_quiesced && !gate.LockHeld && _watch!.ProbeSaysNormal &&
+                            string.Equals(videoDesktop!.Current, InputDesktop.Default, StringComparison.OrdinalIgnoreCase);
                     if (deniedOnly && now - lastDesktopCheck >= 1000 && lastTarget is { } retry)
                     {
                         lastDesktopCheck = now;
                         // 按最近一次采的那样再采（被拒的那一帧也算：第一帧就被拒时还没有要了的帧）；来源的缓冲区换成了这一次的
                         lastFrameOverwritten = true;
-                        source.Capture(retry.Screen, retry.Width, retry.Height);
+                        Capture(source, retry.Screen, retry.Width, retry.Height);
                         if (fullTokenOutputs is not null && source.Name.StartsWith(DdaFallbackPrefix, StringComparison.Ordinal))
                             NoteWorkerDdaFailure(retry.Screen);
                         if (!source.SecureDesktop)
@@ -1889,20 +1946,44 @@ public sealed partial class SessionRunner : ISessionHost
                             _watch!.RequestRecheck();
                         }
                     }
-                    WarnIfSourceStaysDenied(deniedOnly, now);
+                    WarnIfSourceStaysDenied(deniedOnly && _sourceDenied, now);
                     if (s != secure) SetSecure(s);
                 }
-                else if (peer != lastCheckedPeer || now - lastDesktopCheck >= 1000)
+                else if (peerChanged || now - lastDesktopCheck >= 1000 || (displayPower is not null && trayPowerActive != HasRecentViewerInput()))
                 {
                     lastDesktopCheck = now;
-                    lastCheckedPeer = peer;
-                    // 输入桌面不是普通桌面（UAC、Ctrl+Alt+Del），或者这个会话锁着屏（Windows 11 的锁屏有时输入桌面还是 Default，
-                    // 见 HardwareInfo.SessionLocked）；再加上截屏自己知道的：桌面复制被拒（E_ACCESSDENIED），它比这个每秒一次的检查先知道
-                    var locked = realScreen && HardwareInfo.ScreenLocked();
+                    // 输入桌面不是普通桌面（UAC、Ctrl+Alt+Del）、锁屏标志不是明确解锁（Windows 11 锁屏幕布有时桌面仍叫 Default），
+                    // 或 PromptOnSecureDesktop=0 时前台是 consent.exe，都按安全界面暂停（关着失效）；再加上桌面复制被拒（E_ACCESSDENIED）
+                    var lockState = realScreen ? ConsoleSession.Lock(traySession) : ConsoleSession.LockState.Unknown;
+                    bool? unlocked = lockState switch
+                    {
+                        ConsoleSession.LockState.Unlocked => true,
+                        ConsoleSession.LockState.Locked => false,
+                        _ => null,
+                    };
+                    var desktopName = realScreen ? InputDesktop.Name() : null;
+                    var consentState = string.Equals(desktopName, InputDesktop.Default, StringComparison.OrdinalIgnoreCase)
+                        ? SystemDesktopProbe.ProbeForegroundConsent(traySession) : ForegroundConsentState.Unknown;
+                    TrayDesktopDecision Evaluate(bool denied) => TrayDesktopPolicy.Evaluate(realScreen, desktopName, unlocked, consentState, denied);
+                    var decision = Evaluate(false);
+                    // 读取 SecureDesktop 可能触发 DuplicateOutput，只在明确允许的桌面上问。
+                    if (realScreen && decision.Allowed && source.SecureDesktop) decision = Evaluate(true);
+                    lock (_desktop)
+                    {
+                        if (!_peer || peer != _desktop.PeerGeneration) continue;
+                        trayPowerActive = HasRecentViewerInput();
+                        displayPower?.Update(trayPowerActive, !decision.Locked, decision.Denied, now);
+                    }
                     // 系统已经不锁屏了、桌面复制还说被拒：它得再采一次才知道现在能不能用了（采到的不要；解锁后从整幅比较重新开始）
-                    if (realScreen && !locked && secure && source.SecureDesktop && lastScreen is { } retry && lastFrame is { } last)
-                        source.Capture(retry, last.Width, last.Height);
-                    var s = realScreen && (locked || source.SecureDesktop);
+                    if (secure && decision.Denied && lastTarget is { } retry)
+                    {
+                        lastFrameOverwritten = true;
+                        Capture(source, retry.Screen, retry.Width, retry.Height);
+                        decision = Evaluate(source.SecureDesktop);
+                    }
+                    // 普通模式里读取 SecureDesktop 也可能触发一次 DuplicateOutput 重试。
+                    ObserveCapture(source);
+                    var s = !decision.Allowed;
                     lock (_desktop)
                     {
                         if (!_peer || peer != _desktop.PeerGeneration) continue;
@@ -1913,11 +1994,12 @@ public sealed partial class SessionRunner : ISessionHost
                             else _clipboardSeq = _ui.ClipboardSequence;
                             _clipboardText = null;
                         }
+                        TrackTelemetryDesktop(_desktop.Generation, decision.Kind, decision.Reason);
                         _secureDesktop = s;
                         _desktop.Report(blocked => Send(RemoteFrames.Status(
                             blocked ? RemoteStatusCode.SecureDesktop : RemoteStatusCode.Ok, blocked ? "对方电脑在锁屏或系统安全提示界面" : "")));
                     }
-                    WarnIfSourceStaysDenied(s && !locked, now);
+                    WarnIfSourceStaysDenied(decision.Denied, now);
                     if (s != secure) SetSecure(s);
                 }
                 if (secure)
@@ -1944,6 +2026,7 @@ public sealed partial class SessionRunner : ISessionHost
                                     lastTimestamp = again;
                                     if (_gate is not null && same.CaptureTicks != TimeSpan.FromMilliseconds(again).Ticks) continue;
                                     held.Publisher.SendVideo(again, same.Data);
+                                    lastSentAt = now;
                                 }
                             }
                             catch (Exception ex) when (encoder.IsHardware)
@@ -1956,7 +2039,6 @@ public sealed partial class SessionRunner : ISessionHost
                                 Interlocked.Exchange(ref _encodedSize, ((long)heldWidth << 32) | (uint)heldHeight);
                                 rebuildWanted = true;
                             }
-                            lastSentAt = now;
                         }
                     }
                     continue;
@@ -2020,7 +2102,7 @@ public sealed partial class SessionRunner : ISessionHost
                 // 先采集、再（需要时）重建编码器：桌面复制第一次采集时才知道这块显示器接在哪张卡上（编码器挑同一张卡上的），
                 // 日志里也要写这一帧实际是怎么截的（桌面复制建不起来、这一帧已经退回 GDI 的话写的是 GDI）
                 var captureStart = Stopwatch.GetTimestamp();
-                var frame = source.Capture(screen, width, height);
+                var frame = Capture(source, screen, width, height);
                 // 测试钩子：截屏慢，截多大都一样慢
                 if (captureDelayMs > 0) Thread.Sleep(captureDelayMs);
                 var captureTicks = Stopwatch.GetTimestamp() - captureStart;
@@ -2034,7 +2116,7 @@ public sealed partial class SessionRunner : ISessionHost
                     lastFrameOverwritten = true;
                     continue;
                 }
-                (lastFrame, lastScreen) = (frame, screen);
+                lastFrame = frame;
                 lastFrameOverwritten = false;
                 var captureName = source.Name;
                 if (pipelineCapture.Length > 0 && captureName != pipelineCapture && screen == _current)
@@ -2289,6 +2371,7 @@ public sealed partial class SessionRunner : ISessionHost
         }
         finally
         {
+            displayPower?.Dispose();
             if (fineTimer) timeEndPeriod(1);
             // 这里抛出去就是整个程序崩掉（线程上没人接）：显卡驱动关的时候出错也只记一笔
             DisposeQuietly(encoder, "编码器");
@@ -2330,6 +2413,8 @@ public sealed partial class SessionRunner : ISessionHost
 
     // ---- 声音（独立线程：采集是同步调用，10 ms 取一次）----
 
+    private void NoteAudioSent() => _telemetry?.OnAudioSent(AudioFormat.FrameSamples * 1000 / AudioFormat.SampleRate);
+
     private void AudioLoop()
     {
         long lastLineAudioAt = -10_000;
@@ -2353,6 +2438,7 @@ public sealed partial class SessionRunner : ISessionHost
         var audioEpoch = -1;
         var probe = _service?.Probe is SystemDesktopProbe ? new SystemDesktopProbe(_service.OwnSession) : _service?.Probe;
         long timestamp = 0;
+        long retryAudioAt = 0;
         var failures = 0;
         var complained = false;
         // 服务模式下声音和画面走同一道门（AudioDesktop：门里现在能看、还是同一段、同一种界面；别的账户登录还没答应时门是关着的），
@@ -2381,6 +2467,11 @@ public sealed partial class SessionRunner : ISessionHost
                     Thread.Sleep(100);
                     continue;
                 }
+                if (source is null && _clock.ElapsedMilliseconds < retryAudioAt)
+                {
+                    Thread.Sleep(100);
+                    continue;
+                }
                 try
                 {
                     if (source is null)
@@ -2394,6 +2485,7 @@ public sealed partial class SessionRunner : ISessionHost
                 catch (Exception ex)
                 {
                     // 没有播放设备、设备被拔掉、默认设备换了：过一会儿重新打开；一直不行就告诉控制端一次
+                    // 不长睡，保证快速线路的 2 秒静音保活照常发出
                     source?.Dispose();
                     source = null;
                     filled = 0;
@@ -2407,7 +2499,8 @@ public sealed partial class SessionRunner : ISessionHost
                         complained = true;
                         Send(RemoteFrames.Status(RemoteStatusCode.Unsupported, "对方电脑上没有可用的播放设备，传不了声音"));
                     }
-                    Thread.Sleep(failures < 3 ? 500 : 3000);
+                    retryAudioAt = _clock.ElapsedMilliseconds + (failures < 3 ? 500 : 3000);
+                    Thread.Sleep(100);
                     continue;
                 }
 
@@ -2549,10 +2642,8 @@ public sealed partial class SessionRunner : ISessionHost
     public async ValueTask DisposeAsync()
     {
         await _cts.CancelAsync();
+        _displayPower?.Dispose();
         StopRealtime(null); // 最后一份遥测要包含刚才取消的接通尝试。
-        // 遥测的最后一份：换个线程报（这里可能是界面线程），和下面关连接、等线程同时进行，自己最多 3 秒
-        var telemetry = _telemetry is not null && Interlocked.Exchange(ref _telemetryFinalStarted, 1) == 0
-            ? Task.Run(ReportFinalAsync) : Task.CompletedTask;
         if (_pump is { } pump)
         {
             // 服务模式：键鼠线程先把按着的都松开再退出；最多等 1 秒（SendInput 卡住了就不等它了）。在线程池上等，不占调用的线程
@@ -2561,6 +2652,9 @@ public sealed partial class SessionRunner : ISessionHost
                 AgentLog.Warn($"键鼠线程（{InputPump.ThreadName}）1 秒内没退出，不等它了");
         }
         else _input.ReleaseAll();
+        // 键鼠队列收尾丢掉的输入也进最后一份。上报和后面的清理并行，最多 3 秒。
+        var telemetry = _telemetry is not null && Interlocked.Exchange(ref _telemetryFinalStarted, 1) == 0
+            ? Task.Run(ReportFinalAsync) : Task.CompletedTask;
         if (_watch is { } watch)
         {
             if (!await Task.Run(() => watch.Stop(TimeSpan.FromSeconds(1))))

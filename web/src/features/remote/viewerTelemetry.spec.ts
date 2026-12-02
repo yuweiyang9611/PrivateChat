@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { DesktopKind, DesktopReason } from './protocol'
 import { describeBrowser, MAX_KEPT_SAMPLES, MAX_NOTE_LENGTH, MAX_NOTES, Notes, Series, ViewerTelemetry, type ViewerEnvironment, type ViewerState } from './viewerTelemetry'
 
 const RELAY: ViewerState = { visible: true, connected: true, line: 'relay' }
@@ -14,6 +15,32 @@ function started(now = 0, state: ViewerState = RELAY): ViewerTelemetry {
   t.update(now, state)
   return t
 }
+
+it('暂停遮罩按显示次数计数，切换原因、后台和刷新时正确结算', () => {
+  const t = started()
+  t.desktopChanged(100, true, DesktopReason.Unknown, null)
+  t.desktopChanged(300, true, DesktopReason.Unknown, null)
+  t.desktopChanged(400, true, DesktopReason.CannotFollow, null)
+  t.update(500, HIDDEN)
+  t.update(1500, RELAY)
+  t.desktopChanged(2000, false, undefined, DesktopKind.LockScreen)
+  t.desktopChanged(3300, true, DesktopReason.Unknown, null)
+  t.desktopChanged(3400, false, undefined, DesktopKind.SecurePrompt)
+  t.relayReconnected()
+  t.audioPlayed(1050)
+  const snapshot = t.snapshot(4600, ENV, false)
+  expect(snapshot.desktop).toEqual({ pauseCount: 2, pausedMs: 1000, pauseReasons: ['Unknown（2 次）', 'CannotFollow'], lockScreenSeconds: 1, securePromptSeconds: 1 })
+  expect(snapshot.audioSeconds).toBe(1)
+  expect(snapshot.relayReconnects).toBe(1)
+  const saved = t.save(4600)
+  const restored = ViewerTelemetry.restore(saved)!
+  restored.update(0, RELAY)
+  expect(restored.snapshot(60_000, ENV, true).desktop).toEqual(snapshot.desktop)
+  delete saved.desktop
+  delete saved.audioMs
+  delete saved.relayReconnects
+  expect(ViewerTelemetry.restore(saved)!.snapshot(0, ENV, false)).toMatchObject({ desktop: { pauseCount: 0 }, relayReconnects: 0, audioSeconds: 0 })
+})
 
 interface Play { interval?: number; offset?: number; state?: ViewerState; sent?: number }
 

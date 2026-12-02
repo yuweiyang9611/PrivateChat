@@ -26,6 +26,7 @@ export class RemoteAudio {
   private closed = false
   /** 已经排上去播放的采样点数（测试、排查用） */
   scheduled = 0
+  onPlayed?: (ms: number) => void
   /** 最近一块的峰值（0..1；测试用：确认解出来的不是静音） */
   peak = 0
   /** AudioContext 开始 / 停止出声时通知页面 */
@@ -116,6 +117,7 @@ export class RemoteAudio {
       const source = this.ctx.createBufferSource()
       source.buffer = buffer
       source.connect(this.gain)
+      if (this.onPlayed) source.onended = () => { if (!this.closed) this.onPlayed?.(buffer.duration * 1000) }
       source.start(this.nextTime)
       this.nextTime += buffer.duration
       this.scheduled += frames

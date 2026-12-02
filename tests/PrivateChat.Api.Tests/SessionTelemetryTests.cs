@@ -16,6 +16,46 @@ public class SessionTelemetryTests
 
     private static readonly TelemetryStat Empty = new(0, 0, 0, 0, 0, 0, 0);
 
+    [Theory]
+    [InlineData("来自 ::1 的连接")]
+    [InlineData("来自 fe80::1 的连接")]
+    [InlineData("来自 fe80::1%12 的连接")]
+    [InlineData("地址:fe80::1")]
+    [InlineData("fe80::1: 连接失败")]
+    [InlineData("来自 FE80::1 的连接")]
+    [InlineData("来自 2001:db8::1 的连接")]
+    [InlineData("来自 2001:db8:: 的连接")]
+    [InlineData("来自 ::1:2:3:4:5:6:7 的连接")]
+    [InlineData("来自 1:2:3:4:5:6:7:: 的连接")]
+    [InlineData("来自 [::] 的连接")]
+    [InlineData("来自 [2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443 的连接")]
+    [InlineData("来自 ::ffff:192.0.2.1 的连接")]
+    [InlineData("来自 0:0:0:0:0:ffff:192.0.2.1 的连接")]
+    [InlineData("来自 192.0.2.1 的连接")]
+    [InlineData("来自192.0.2.1的连接")]
+    [InlineData("线路 CANDIDATE:1")]
+    [InlineData("线路\nA=sendrecv")]
+    [InlineData("文件 C:secret")]
+    [InlineData("文件 secret.文档")]
+    [InlineData(@"文件 C:\Users\someone\secret")]
+    [InlineData("文件 /home/someone/secret")]
+    [InlineData("ICE/DTLS /home/someone/secret")]
+    public void Private_diagnostic_details_redact_the_whole_message(string diagnostic)
+        => Assert.Equal("<已脱敏>", TelemetryPrivacy.ScrubDiagnostic(diagnostic));
+
+    [Theory]
+    [InlineData("找不到显示器输出 DISPLAY1")]
+    [InlineData("ICE/DTLS 握手超时")]
+    [InlineData("HRESULT 0x80070005")]
+    [InlineData("HRESULT: 0x80070005")]
+    [InlineData("DuplicateOutput1：DXGI_ERROR_ACCESS_LOST（0x887A0026）")]
+    [InlineData("版本 0.8.7，耗时 12.5 ms")]
+    [InlineData("阶段: 1，时间 12:34:56")]
+    [InlineData("12:34:56.789")]
+    [InlineData("Foo::Bar")]
+    public void Public_diagnostic_details_survive_scrubbing(string diagnostic)
+        => Assert.Equal(diagnostic, TelemetryPrivacy.ScrubDiagnostic(diagnostic));
+
     [Fact]
     public void Publisher_checkpoints_and_failure_include_elapsed_time_in_the_unfinished_stage()
     {
@@ -30,11 +70,49 @@ public class SessionTelemetryTests
         var pending = Assert.Single(telemetry.Build(false).PublisherAttempts!);
         Assert.Equal(new PublisherAttemptTelemetry(1, "pending", "all", 20, 6, 11, null, null, null, null), pending);
         now = 130;
-        attempt.Finish(SessionTelemetry.PublisherOutcome.Failed);
+        attempt.Finish(SessionTelemetry.PublisherOutcome.Failed, error: "超时");
         now = 200;
         var failed = Assert.Single(telemetry.Build(true).PublisherAttempts!);
-        Assert.Equal(new PublisherAttemptTelemetry(1, "failed", "all", 30, 6, 21, null, null, null, null), failed);
+        Assert.Equal(new PublisherAttemptTelemetry(1, "failed", "all", 30, 6, 21, null, null, null, null, "gather", "超时"), failed);
         Assert.Equal(11, pending.GatherMs);
+    }
+
+    [Fact]
+    public void Desktop_and_connection_checkpoints_count_elapsed_segments_and_delivered_media()
+    {
+        long now = 0;
+        var t = new SessionTelemetry("test", () => now, "service", "managed");
+        t.DesktopSegment(RemoteDesktopKind.Normal, RemoteDesktopReason.None, false);
+        t.VideoSent();
+        Assert.Null(t.Build(false).Connection!.FirstFrameMs);
+        now = 250;
+        t.PeerConnected();
+        now = 400;
+        t.VideoSent();
+        now = 2_000;
+        t.DesktopSegment(RemoteDesktopKind.Unknown, RemoteDesktopReason.Unknown, true);
+        t.OnUnknownCause("打不开输入桌面");
+        t.OnUnknownCause("没见过的输入桌面 secret.txt");
+        t.CaptureProblem("DuplicateOutput1：E_ACCESSDENIED (0x80070005)", 2);
+        t.OnInputDropped();
+        t.OnDisplayWakeAttempt();
+        t.OnWsReconnect();
+        t.OnAudioSent(920);
+        now = 3_000;
+        t.DesktopSegment(RemoteDesktopKind.Unknown, RemoteDesktopReason.Unknown, true);
+        var partial = t.Build(false);
+        Assert.Equal(1, partial.Desktop!.UnknownSeconds);
+        t.OnAudioSent(80);
+        t.PeerConnected();
+        t.VideoSent();
+        now = 4_200;
+        var final = t.Build(true);
+        Assert.Equal(new AgentConnectionTelemetry("service", "managed", 1, 1, 150), final.Connection);
+        var d = final.Desktop!;
+        Assert.Equal((2, 2, 2, 2, 1, 1), (d.NormalSeconds, d.UnknownSeconds, d.Transitions, d.CaptureDeniedCount, d.DisplayWakeAttempts, d.InputDroppedCount));
+        Assert.Equal(["Unknown（2 次）"], d.PauseReasons);
+        Assert.Equal(["打不开输入桌面"], d.UnknownCauses);
+        Assert.Equal("DuplicateOutput1：E_ACCESSDENIED (0x80070005)", d.LastCaptureProblem);
     }
 
     [Fact]
@@ -376,11 +454,15 @@ public class SessionTelemetryTests
             attempt.Enter(SessionTelemetry.PublisherStage.Gather, relayOnly: true);
             attempt.Enter(SessionTelemetry.PublisherStage.Publish);
             attempt.Enter(SessionTelemetry.PublisherStage.Handshake);
-            attempt.Finish(SessionTelemetry.PublisherOutcome.Connected, ("relay", "srflx"));
+            attempt.Finish(SessionTelemetry.PublisherOutcome.Failed, ("relay", "srflx"), new string('错', 400));
         }
+        foreach (var reason in Enum.GetValues<RemoteDesktopReason>())
+            t.DesktopSegment(RemoteDesktopKind.Unknown, reason, true);
+        for (var i = 0; i < 20; i++) t.OnUnknownCause($"问不到会话的锁屏标志和连接状态（WTSSessionInfoEx），单独问到的连接状态是 {i}");
+        t.CaptureProblem(new string('错', 400), 9);
         var json = JsonSerializer.SerializeToUtf8Bytes(t.Build(final: true), Json);
-        // 服务器收 64 KB 以内；汉字在 JSON 里写成 \uXXXX
-        Assert.True(json.Length < 56 * 1024, $"{json.Length} 字节");
+        // 汉字在 JSON 里写成 \uXXXX；给服务器的 64 KiB 上限留出 4 KiB。
+        Assert.True(json.Length < 60 * 1024, $"{json.Length} 字节");
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;

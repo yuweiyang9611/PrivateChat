@@ -246,9 +246,13 @@ public partial class RemoteTelemetryTests
         var session = await ActiveSessionAsync(agent, x.Admin); // 管理员控制 Bob 的电脑
 
         var publisherAttempt = new PublisherAttemptTelemetry(2, "connected", "relay", 820, 20, 100, 200, 500, "relay", "host");
-        var viewerAttempt = new ViewerFastAttemptTelemetry(1, "firstFrame", 1830, 1000, 830);
-        var agentReport = TelemetrySamples.Agent() with { PublisherAttempts = [publisherAttempt] };
+        var viewerAttempt = new ViewerFastAttemptTelemetry(1, "firstFrame", 1830, 1000, 830, 205, "srflx", "relay");
+        var agentReport = TelemetrySamples.Agent() with {
+            PublisherAttempts = [publisherAttempt], Desktop = new(Transitions: 3, LastCaptureProblem: "DuplicateOutput1：E_ACCESSDENIED (0x80070005)"),
+            Connection = new("service", "managed", 0, 45, 312)
+        };
         var viewerReport = TelemetrySamples.Viewer() with {
+            Desktop = new(2, 1500, ["Unknown（2 次）"], 8, 0), RelayReconnects = 1, AudioSeconds = 41,
             Startup = new(3000, 2100, "realtime", [viewerAttempt]),
             Playback = new(120, 3, 2, 5, TelemetrySamples.Stat(4), null, null)
         };
@@ -274,6 +278,10 @@ public partial class RemoteTelemetryTests
         var seen = Assert.Single((await DiagnosticsAsync(x.Admin, agent.DeviceId)).Sessions);
         Assert.Equal(publisherAttempt, Assert.Single(seen.Agent!.PublisherAttempts!));
         Assert.Equal(viewerAttempt, Assert.Single(seen.Viewer!.Startup!.Attempts));
+        Assert.Equal(agentReport.Connection, seen.Agent.Connection);
+        Assert.Equal(agentReport.Desktop, seen.Agent.Desktop);
+        Assert.Equal(["Unknown（2 次）"], seen.Viewer.Desktop!.PauseReasons);
+        Assert.Equal((1500, 1, 41), (seen.Viewer.Desktop.PausedMs, seen.Viewer.RelayReconnects, seen.Viewer.AudioSeconds));
         Assert.Equal(3000, seen.Viewer.Startup.RequestToFirstFrameMs);
         Assert.Equal(3, seen.Viewer.Playback!.FastFramesDropped);
         Assert.Equal((60, "Edge 131"), (seen.Agent!.VideoSeconds, seen.Viewer!.Browser));
@@ -597,6 +605,51 @@ public partial class RemoteTelemetryTests
 /// <summary>遥测进库前的清理、请求体的读法：纯函数，不要数据库。</summary>
 public class TelemetrySanitizerTests
 {
+    [Fact]
+    public void New_session_fields_are_optional_and_sanitized_before_storage()
+    {
+        var legacyAgent = TelemetrySanitizer.AgentSession(JsonSerializer.Deserialize<AgentSessionTelemetry>("{}")!);
+        var legacyViewer = TelemetrySanitizer.Viewer(JsonSerializer.Deserialize<ViewerSessionTelemetry>("{}")!);
+        Assert.Null(legacyAgent.Desktop);
+        Assert.Null(legacyAgent.Connection);
+        Assert.Null(legacyViewer.Desktop);
+        Assert.Null(legacyViewer.AudioSeconds);
+        Assert.Null(legacyViewer.RelayReconnects);
+
+        var causes = Enumerable.Range(0, 32).Select(i => $"问不到会话的锁屏标志和连接状态（WTSSessionInfoEx），单独问到的连接状态是 {i}").ToList();
+        causes.Insert(0, @"没见过的输入桌面 C:\Users\person\secret.txt");
+        var a = TelemetrySanitizer.AgentSession(TelemetrySamples.Agent() with
+        {
+            Desktop = new(-3, int.MaxValue, 42, 0, null, int.MaxValue, ["Unknown", "Unknown（2 次）", "not private", "LocalUser"],
+                causes, -1, @"failed C:\Users\Jane Doe\secret.txt", int.MaxValue, -9),
+            Connection = new("untrusted", "tls text", -3, int.MaxValue, int.MaxValue),
+            PublisherAttempts = [new(1, "failed", "all", 0, null, null, null, null, null, null, "C:\\Users", "error\0" + new string('x', 400))]
+        });
+        var d = a.Desktop!;
+        Assert.Equal((0, 604_800, 42, 0, null, 100_000_000), (d.NormalSeconds, d.SecurePromptSeconds, d.LockScreenSeconds, d.SignInSeconds, d.UnknownSeconds, d.Transitions));
+        Assert.Equal((0, 100_000_000, 0), (d.CaptureDeniedCount, d.DisplayWakeAttempts, d.InputDroppedCount));
+        Assert.Equal(["Unknown（3 次）", "LocalUser"], d.PauseReasons);
+        Assert.Equal(TelemetrySanitizer.MaxMessages, d.UnknownCauses!.Count);
+        Assert.DoesNotContain(d.UnknownCauses, x => x.Contains("person"));
+        Assert.Equal("<已脱敏>", d.LastCaptureProblem);
+        Assert.Equal(new AgentConnectionTelemetry(null, null, 0, 604_800, 86_400_000), a.Connection);
+        var attempt = Assert.Single(a.PublisherAttempts!);
+        Assert.Null(attempt.FailureStage);
+        Assert.StartsWith("error ", attempt.Error);
+        Assert.Equal(TelemetrySanitizer.MaxText, attempt.Error!.Length);
+
+        var v = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with
+        {
+            Desktop = new(-10, int.MaxValue, ["NotYet", "CannotFollow", "None", "12"], int.MaxValue, -4),
+            RelayReconnects = int.MaxValue, AudioSeconds = -1,
+            Startup = new(null, null, null, [new(1, "failed", 10, 1, 9, -6, "host", "192.0.2.1", "failed /home/jane/docs/file")])
+        });
+        Assert.Equal((0, 604_800_000, 604_800, 0), (v.Desktop!.PauseCount, v.Desktop.PausedMs, v.Desktop.LockScreenSeconds, v.Desktop.SecurePromptSeconds));
+        Assert.Equal(["NotYet", "CannotFollow"], v.Desktop.PauseReasons);
+        Assert.Equal((100_000_000, 0), (v.RelayReconnects, v.AudioSeconds));
+        Assert.Equal(new ViewerFastAttemptTelemetry(1, "failed", 10, 1, 9, 0, "host", null, "<已脱敏>"), Assert.Single(v.Startup!.Attempts));
+    }
+
     [Fact]
     public void Connection_history_is_bounded_and_only_includes_known_categories()
     {

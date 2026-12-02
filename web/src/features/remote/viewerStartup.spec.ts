@@ -1,6 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import { ViewerTelemetry } from './viewerTelemetry'
-import { requestedSessionRoute, requestTimeInDocument } from './viewerStartup'
+import { diagnosticNote, requestedSessionRoute, requestTimeInDocument } from './viewerStartup'
+
+describe('控制端诊断说明脱敏', () => {
+  it.each([
+    'peer 2001:0DB8:1234:5678:abcd:0000:0000:0001', '12:34:56 peer fe80::42',
+    'peer [::1]:443', 'peer fe80::1%12', 'peer 2001:db8::1', 'peer 2001:db8::',
+    'peer ::ffff:192.0.2.12', 'peer ::ffff:c000:020c', 'peer ::',
+    'CANDIDATE:123 UDP', 'SDP A=sendrecv', 'open C:secret', 'open z:秘密',
+    'open record.日志', 'open record.данные', 'ICE/DTLS /home/someone/secret',
+  ])('整条隐藏 %s', note => {
+    expect(diagnosticNote(note)).toBe('<已脱敏>')
+  })
+
+  it.each([
+    'ICE/DTLS 握手超时', 'DISPLAY1 DuplicateOutput1', 'HRESULT: 0x80070005',
+    '12:34:56 时耗 1.5 ms', '2026-12-02T12:34:56.123Z', 'Agent 0.8.7', 'Foo::Bar', 'A::Widget',
+  ])('保留 %s', note => {
+    expect(diagnosticNote(note)).toBe(note)
+  })
+})
 
 describe('控制端起播计时', () => {
   it('从点击和首次连接计时，失败重试的时间计入总等待，实际画出首帧才算成功', () => {
@@ -63,6 +82,20 @@ describe('控制端起播计时', () => {
     expect(requestTimeInDocument(route.state, 'demo', performance.timeOrigin + 1)).toBeNull()
     expect(requestTimeInDocument(route.state, 'other', performance.timeOrigin)).toBeNull()
     expect(requestTimeInDocument(null, 'demo', performance.timeOrigin)).toBeNull()
+  })
+
+  it('候选统计晚于首帧时仍归原尝试，刷新和失败只保留安全摘要', () => {
+    const t = new ViewerTelemetry()
+    const first = t.startup.pulling(100)
+    t.startup.details(first, { gatherMs: 21 })
+    t.startup.painted(150, 'realtime')
+    t.startup.pulling(200)
+    t.startup.details(first, { localCandidateType: 'relay', remoteCandidateType: 'host' })
+    t.startup.finish(240, 'failed', 'error C:\\Users\\Jane Doe\\record.txt')
+    const attempts = ViewerTelemetry.restore(t.save(240))!.startup.snapshot(0)!.attempts
+    expect(attempts[0]).toMatchObject({ outcome: 'firstFrame', gatherMs: 21, localCandidateType: 'relay', remoteCandidateType: 'host' })
+    expect(attempts[1]).toMatchObject({ outcome: 'failed', failureReason: '<已脱敏>' })
+    expect(attempts[1]?.localCandidateType).toBeUndefined()
   })
 
   it('只留最近八次，刷新后序号仍然接续', () => {

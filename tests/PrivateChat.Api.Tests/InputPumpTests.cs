@@ -104,6 +104,8 @@ public class InputPumpTests
     {
         using var h = new Harness();
         var generation = 1;
+        var dropped = 0;
+        h.Pump.Dropped += () => Interlocked.Increment(ref dropped);
         h.CanApply = item => item.Generation == Volatile.Read(ref generation);
         lock (h.Gate)
         {
@@ -116,6 +118,7 @@ public class InputPumpTests
         Assert.True(Eventually(() => h.Applied().Length == 1));
         Thread.Sleep(100);
         Assert.Equal([Down(0x2E)], h.Applied());
+        Assert.Equal(2, Volatile.Read(ref dropped));
     }
 
     [Fact]
@@ -150,6 +153,8 @@ public class InputPumpTests
     {
         using var h = new Harness();
         var overflowed = 0;
+        var dropped = 0;
+        h.Pump.Dropped += () => Interlocked.Increment(ref dropped);
         h.Pump.Overflowed += () => Interlocked.Increment(ref overflowed);
         lock (h.Gate)
         {
@@ -159,6 +164,7 @@ public class InputPumpTests
             Assert.Equal(InputPump.Capacity, h.Pump.Pending);
 
             Assert.True(h.Post(Move(0.9f))); // 换掉队尾那个移动
+            Assert.Equal(0, dropped);
             Assert.True(h.Post(Up(0x1E))); // 变成"排着的处理完以后全部松开"
             Assert.True(h.Post(new ControlFrame.MouseButton(RemoteMouseButton.Left, false)));
             Assert.False(h.Post(Down(0x30)));
@@ -167,6 +173,7 @@ public class InputPumpTests
             Assert.False(h.Post(new ControlFrame.SpecialKey(RemoteSpecialKey.Win)));
             Assert.False(h.Post(new ControlFrame.Text("丢掉的字")));
             Assert.False(h.Post(new ControlFrame.Text("又一段")));
+            Assert.Equal(6, dropped);
             Assert.Equal(1, overflowed); // 满着的这一阵只说一次
         }
         Assert.True(Eventually(() => h.Applied() is { Length: > 0 } a && a[^1] is ControlFrame.ReleaseAll));
@@ -222,6 +229,8 @@ public class InputPumpTests
         Assert.Equal(Enumerable.Range(0, 20).Select(i => Move(i / 100f)), h.Applied().Skip(1));
 
         using var deep = new Harness();
+        var dropped = 0;
+        deep.Pump.Dropped += () => Interlocked.Increment(ref dropped);
         lock (deep.Gate)
         {
             deep.BlockOn(Down(0x1E));
@@ -234,6 +243,7 @@ public class InputPumpTests
         Assert.True(moves.Length >= InputPump.CoalesceDepth - 1, $"合并得太多了：{moves.Length} 个移动");
         Assert.Equal(199 / 1000f, moves[^1]); // 最后一个移动一定在
         Assert.Equal(moves.Order(), moves); // 顺序不变
+        Assert.Equal(0, Volatile.Read(ref dropped));
     }
 
     [Fact]
@@ -533,6 +543,43 @@ public class InputPumpTests
             lock (errors) return errors.Count == 1;
         }));
         Assert.True(h.Pump.Running);
+    }
+
+    [Fact]
+    public void A_throwing_drop_listener_is_reported_once_and_the_next_input_runs()
+    {
+        using var h = new Harness();
+        var drops = 0;
+        var errors = 0;
+        h.Pump.Dropped += () => { Interlocked.Increment(ref drops); throw new InvalidOperationException(); };
+        h.Pump.Error += _ => Interlocked.Increment(ref errors);
+        h.Result = f => f == Down(1) ? InputApplied.Blocked : InputApplied.Sent;
+        h.Post(Down(1));
+        h.Post(Down(2));
+        Assert.True(Eventually(() => h.Applied().Length == 2));
+        Assert.Equal(1, Volatile.Read(ref drops));
+        Assert.Equal(1, Volatile.Read(ref errors));
+        Assert.True(h.Pump.Running);
+    }
+
+    [Fact]
+    public void Teardown_counts_queued_discards_and_late_posts()
+    {
+        using var h = new Harness();
+        var dropped = 0;
+        h.Pump.Dropped += () => Interlocked.Increment(ref dropped);
+        lock (h.Gate)
+        {
+            h.BlockOn(Down(1)); // 已经出队，等 Gate 放开后处理。
+            h.Post(Down(2));
+            h.Post(new ControlFrame.Text("字"));
+            Assert.False(h.Pump.Complete(TimeSpan.Zero));
+            Assert.False(h.Post(Down(3)));
+        }
+        Assert.True(h.Pump.Complete(TimeSpan.FromSeconds(2)));
+        Assert.Equal([Down(1)], h.Applied());
+        Assert.Equal(0, h.Pump.Pending);
+        Assert.Equal(3, Volatile.Read(ref dropped));
     }
 }
 

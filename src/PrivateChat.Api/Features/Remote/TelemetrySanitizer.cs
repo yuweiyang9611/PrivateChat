@@ -58,9 +58,17 @@ public static class TelemetrySanitizer
             .TakeLast(8).Select(a => new PublisherAttemptTelemetry(
                 a.Attempt, a.Outcome, a.Strategy is "all" or "relay" ? a.Strategy : "unknown", Duration(a.TotalMs),
                 DurationOrNull(a.IceConfigMs), DurationOrNull(a.GatherMs), DurationOrNull(a.PublishMs), DurationOrNull(a.HandshakeMs),
-                Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType))).ToArray(),
+                Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType),
+                a.Outcome == "failed" && a.FailureStage is "iceConfig" or "gather" or "publish" or "handshake" ? a.FailureStage : null,
+                a.Outcome == "failed" ? Diagnostic(a.Error) : null)).ToArray(),
         t.Secure is { } secure ? new SecureDesktopSummary(Count(secure.UacSeeSeconds), Count(secure.UacOperateSeconds),
-            Count(secure.LockSeconds), Count(secure.SasPresses), secure.UnlockedByRemote, secure.Relocked) : null);
+            Count(secure.LockSeconds), Count(secure.SasPresses), secure.UnlockedByRemote, secure.Relocked) : null,
+        t.Desktop is { } d ? new AgentDesktopTelemetry(Seconds(d.NormalSeconds), Seconds(d.SecurePromptSeconds),
+            Seconds(d.LockScreenSeconds), Seconds(d.SignInSeconds), Seconds(d.UnknownSeconds), Events(d.Transitions),
+            Reasons(d.PauseReasons), Reasons(d.UnknownCauses, unknown: true), Events(d.CaptureDeniedCount),
+            Diagnostic(d.LastCaptureProblem), Events(d.DisplayWakeAttempts), Events(d.InputDroppedCount)) : null,
+        t.Connection is { } c ? new AgentConnectionTelemetry(c.AgentMode is "service" or "user" ? c.AgentMode : null,
+            c.TlsMode is "managed" or "system" ? c.TlsMode : null, Events(c.WsReconnects), Seconds(c.AudioSeconds), Clamp(c.FirstFrameMs, 86_400_000)) : null);
 
     public static ViewerSessionTelemetry Viewer(ViewerSessionTelemetry v) => new(
         v.Final, Text(v.Browser, MaxBrowser), Text(v.Platform, MaxBrowser),
@@ -77,12 +85,47 @@ public static class TelemetrySanitizer
             start.FirstFrameLine is "relay" or "realtime" ? start.FirstFrameLine : null,
             (start.Attempts ?? []).Where(a => a is { Attempt: > 0, Outcome: "firstFrame" or "failed" or "cancelled" or "pending" })
                 .TakeLast(8).Select(a => new ViewerFastAttemptTelemetry(a.Attempt, a.Outcome, Duration(a.TotalMs),
-                    DurationOrNull(a.PublisherWaitMs), DurationOrNull(a.PullToFirstFrameMs))).ToArray()) : null,
+                    DurationOrNull(a.PublisherWaitMs), DurationOrNull(a.PullToFirstFrameMs), Clamp(a.GatherMs, 86_400_000),
+                    Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType), a.Outcome == "failed" ? Diagnostic(a.FailureReason) : null)).ToArray()) : null,
         v.Playback is { } p ? new ViewerPlaybackTelemetry(
             NonnegativeOrNull(p.FastFramesDecoded), NonnegativeOrNull(p.FastFramesDropped), NonnegativeOrNull(p.FastNackRequests),
             NonnegativeOrNull(p.FastRetransmittedPackets), p.FastDecodeMs is { Samples: > 0 } ? Stat(p.FastDecodeMs) : null,
-            p.RelayDecodeQueue is { Samples: > 0 } ? Stat(p.RelayDecodeQueue) : null, NonnegativeOrNull(p.RelaySkippedUntilKey)) : null);
+            p.RelayDecodeQueue is { Samples: > 0 } ? Stat(p.RelayDecodeQueue) : null, NonnegativeOrNull(p.RelaySkippedUntilKey)) : null,
+        v.Desktop is { } d ? new ViewerDesktopTelemetry(Events(d.PauseCount), Clamp(d.PausedMs, 604_800_000), Reasons(d.PauseReasons),
+            Seconds(d.LockScreenSeconds), Seconds(d.SecurePromptSeconds)) : null, Events(v.RelayReconnects), Seconds(v.AudioSeconds));
 
+    private static int? Clamp(int? value, int max) => value.HasValue ? Range(value.Value, max) : null;
+    private static int? Seconds(int? value) => Clamp(value, 604_800);
+    private static int? Events(int? value) => Clamp(value, 100_000_000);
+    private static string? Diagnostic(string? message)
+    {
+        if (message is null) return null;
+        var clean = Text(TelemetryPrivacy.ScrubDiagnostic(message), MaxText);
+        return clean.Length > 0 ? clean : null;
+    }
+
+    private static List<string>? Reasons(IReadOnlyList<string>? list, bool unknown = false)
+    {
+        if (list is null) return null;
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var item in list)
+        {
+            var name = Text(item, MaxText);
+            var count = 1;
+            var suffix = name.LastIndexOf('（');
+            if (suffix >= 0 && name.EndsWith(" 次）", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(name.AsSpan(suffix + 1, name.Length - suffix - 4), out count) || count < 1) continue;
+                name = name[..suffix];
+            }
+            if (unknown ? !TelemetryPrivacy.IsUnknownCause(name) : !PauseReasonNames.Contains(name)) continue;
+            if (result.Count < MaxMessages || result.ContainsKey(name))
+                result[name] = (int)Math.Min(100_000_000, (long)result.GetValueOrDefault(name) + count);
+        }
+        return [.. result.Select(r => r.Value == 1 ? r.Key : $"{r.Key}（{r.Value} 次）")];
+    }
+
+    private static readonly HashSet<string> PauseReasonNames = [.. Enum.GetNames<RemoteDesktopReason>().Where(n => n != "None")];
     private static string? Candidate(string? kind) => kind is "host" or "srflx" or "prflx" or "relay" ? kind : null;
     private static int Duration(int milliseconds) => Math.Clamp(milliseconds, 0, 86_400_000);
     private static int? DurationOrNull(int? milliseconds) => milliseconds is >= 0 ? Duration(milliseconds.Value) : null;

@@ -70,6 +70,37 @@ export interface TelemetryDuplication {
 
 export type IceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
 
+export interface AgentDesktopTelemetry {
+  normalSeconds?: number | null
+  securePromptSeconds?: number | null
+  lockScreenSeconds?: number | null
+  signInSeconds?: number | null
+  unknownSeconds?: number | null
+  transitions?: number | null
+  pauseReasons?: string[] | null
+  unknownCauses?: string[] | null
+  captureDeniedCount?: number | null
+  lastCaptureProblem?: string | null
+  displayWakeAttempts?: number | null
+  inputDroppedCount?: number | null
+}
+
+export interface AgentConnectionTelemetry {
+  agentMode?: 'service' | 'user' | null
+  tlsMode?: 'system' | 'managed' | null
+  wsReconnects?: number | null
+  audioSeconds?: number | null
+  firstFrameMs?: number | null
+}
+
+export interface ViewerDesktopTelemetry {
+  pauseCount?: number | null
+  pausedMs?: number | null
+  pauseReasons?: string[] | null
+  lockScreenSeconds?: number | null
+  securePromptSeconds?: number | null
+}
+
 export interface PublisherAttemptTelemetry {
   attempt: number
   outcome: 'connected' | 'failed' | 'cancelled' | 'pending'
@@ -81,6 +112,8 @@ export interface PublisherAttemptTelemetry {
   handshakeMs: number | null
   localCandidateType: IceCandidateType | null
   remoteCandidateType: IceCandidateType | null
+  failureStage?: 'iceConfig' | 'gather' | 'publish' | 'handshake' | null
+  error?: string | null
 }
 
 export interface ViewerFastAttemptTelemetry {
@@ -89,6 +122,10 @@ export interface ViewerFastAttemptTelemetry {
   totalMs: number
   publisherWaitMs: number | null
   pullToFirstFrameMs: number | null
+  gatherMs?: number | null
+  localCandidateType?: IceCandidateType | null
+  remoteCandidateType?: IceCandidateType | null
+  failureReason?: string | null
 }
 
 export interface ViewerStartupTelemetry {
@@ -141,6 +178,8 @@ export interface AgentSessionTelemetry {
   lineConnects: number
   lineFailures: number
   lineProblems: string[]
+  desktop?: AgentDesktopTelemetry | null
+  connection?: AgentConnectionTelemetry | null
   publisherAttempts?: PublisherAttemptTelemetry[] | null
   /** 快速线路上控制端每秒的回报；没走快速线路时是 null */
   lossPermille: TelemetryStat | null
@@ -175,6 +214,9 @@ export interface ViewerSessionTelemetry {
   minMaxFps: number
   realtimeReconnects: number
   lineProblems: string[]
+  desktop?: ViewerDesktopTelemetry | null
+  relayReconnects?: number | null
+  audioSeconds?: number | null
   startup?: ViewerStartupTelemetry | null
   playback?: ViewerPlaybackTelemetry | null
   jitterBufferMs: TelemetryStat | null

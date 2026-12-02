@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -40,6 +41,10 @@ internal sealed class IcePathKeeper : IDisposable
     private int _started;
     private int _disposed;
     private long _sent;
+    private int _consecutiveErrors;
+    private SocketError _lastError;
+    private readonly Action<SocketError>? _onSendError;
+    private long? _lastSendErrorAt;
 
     /// <summary>排查用：第一次发、出错时各说一句（平时是 null）</summary>
     public Action<string>? Trace { get; set; }
@@ -47,9 +52,10 @@ internal sealed class IcePathKeeper : IDisposable
     /// <summary>发出去多少个</summary>
     public long Sent => Interlocked.Read(ref _sent);
 
-    public IcePathKeeper(RtpIceChannel ice)
+    public IcePathKeeper(RtpIceChannel ice, Action<SocketError>? onSendError = null)
     {
         _ice = ice;
+        _onSendError = onSendError;
         // 用库自己的 tiebreaker（ICE-lite 的对端不比这个，取不到时随便一个固定值也行）
         _tiebreaker = TiebreakerField?.GetValue(ice) is ulong t ? t : BinaryPrimitives.ReadUInt64BigEndian(RandomNumberGenerator.GetBytes(8));
         _timer = new System.Threading.Timer(_ => Tick(), null, Timeout.Infinite, Timeout.Infinite);
@@ -70,9 +76,28 @@ internal sealed class IcePathKeeper : IDisposable
             var entry = _ice.NominatedEntry;
             if (entry is not null && _ice.IceConnectionState is RTCIceConnectionState.connected or RTCIceConnectionState.disconnected)
             {
-                Send(entry);
-                if (Interlocked.Increment(ref _sent) == 1)
-                    Trace?.Invoke($"开始定期在选定的那对上发 USE-CANDIDATE（{entry.LocalCandidate.ToShortString()} → {entry.RemoteCandidate.ToShortString()}）");
+                var error = Send(entry);
+                if (error == SocketError.Success)
+                {
+                    _consecutiveErrors = 0;
+                    if (Interlocked.Increment(ref _sent) == 1)
+                        Trace?.Invoke($"开始定期在选定的那对上发 USE-CANDIDATE（{entry.LocalCandidate.ToShortString()} → {entry.RemoteCandidate.ToShortString()}）");
+                }
+                else
+                {
+                    var count = ++_consecutiveErrors;
+                    var now = Environment.TickCount64;
+                    if (_lastSendErrorAt is not { } last || now - last >= 30_000)
+                    {
+                        _lastSendErrorAt = now;
+                        _onSendError?.Invoke(error);
+                    }
+                    if (count == 1 || error != _lastError || count % 10 == 0)
+                    {
+                        _lastError = error;
+                        Trace?.Invoke($"发 USE-CANDIDATE 失败（{error}，第 {count} 次，协议 {entry.LocalCandidate.protocol}）：{entry.LocalCandidate.ToShortString()} → {entry.RemoteCandidate.ToShortString()}");
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -90,7 +115,7 @@ internal sealed class IcePathKeeper : IDisposable
         }
     }
 
-    private void Send(ChecklistEntry entry)
+    private SocketError Send(ChecklistEntry entry)
     {
         var request = new STUNMessage(STUNMessageTypesEnum.BindingRequest);
         request.Header.TransactionId = Encoding.ASCII.GetBytes(Crypto.GetRandomString(STUNHeader.TRANSACTION_ID_LENGTH));
@@ -101,7 +126,7 @@ internal sealed class IcePathKeeper : IDisposable
         request.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.IceControlling, NetConvert.GetBytes(_tiebreaker)));
         request.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.UseCandidate, null));
         var bytes = request.ToByteBufferStringKey(_ice.RemoteIcePassword, true);
-        _ice.Send(RTPChannelSocketsEnum.RTP, entry.RemoteCandidate.DestinationEndPoint, bytes);
+        return _ice.Send(RTPChannelSocketsEnum.RTP, entry.RemoteCandidate.DestinationEndPoint, bytes);
     }
 
     public void Dispose()

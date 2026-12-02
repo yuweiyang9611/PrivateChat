@@ -4,6 +4,7 @@ import {
 } from './protocol'
 import { DesktopSeenTracker } from './desktopSeen'
 import { RemoteAudio } from './RemoteAudio'
+import { diagnosticNote } from './viewerStartup'
 import { RemoteRealtime, pageVisible, realtimeSupported, type RealtimeInfo } from './RemoteRealtime'
 import { FrameRateGovernor } from './FrameRateGovernor'
 import type { ViewerState, ViewerTelemetry } from './viewerTelemetry'
@@ -78,6 +79,7 @@ export class RemoteClient {
   private lastKeyRequest = 0
   private closed = false
   private retry = 0
+  private openedBefore = false
   private retryTimer: number | undefined
   private statsTimer: number | undefined
   /** 中继线路上这边解码跟不上时，请被控端少发几帧（见 FrameRateGovernor） */
@@ -164,6 +166,9 @@ export class RemoteClient {
     this.ws = ws
     this.on.state?.(this.retry === 0 ? 'connecting' : 'reconnecting')
     ws.onopen = () => {
+      if (this.ws !== ws || this.closed) return
+      if (this.openedBefore) this.telemetry?.relayReconnected()
+      this.openedBefore = true
       this.retry = 0
     }
     ws.onmessage = (e: MessageEvent) => {
@@ -289,6 +294,7 @@ export class RemoteClient {
       this.on.audio?.('off')
     } else if (!this.audio && !this.closed) {
       const audio = new RemoteAudio()
+      if (this.telemetry) audio.onPlayed = ms => this.telemetry?.audioPlayed(ms)
       audio.onState = (blocked) => {
         if (this.audio === audio) this.on.audio?.(blocked ? 'blocked' : 'playing')
       }
@@ -436,7 +442,7 @@ export class RemoteClient {
     }
     if (this.realtime && this.realtimeGeneration === generation) return
     this.dropRealtime(null)
-    this.telemetry?.startup.pulling(performance.now())
+    const attempt = this.telemetry?.startup.pulling(performance.now())
     this.realtimeGeneration = generation
     const cached = this.realtimeInfoPrefetch && performance.now() - this.realtimeInfoPrefetch.at < 5 * 60_000
       ? this.realtimeInfoPrefetch.promise
@@ -453,8 +459,15 @@ export class RemoteClient {
         this.sendReport(realtime)
         this.reportTimer = window.setInterval(() => this.sendReport(realtime), 1000)
       },
-      failed: (reason) => {
-        if (this.realtime === realtime) this.failRealtime(reason)
+      gathered: ms => {
+        if (attempt !== undefined) this.telemetry?.startup.details(attempt, { gatherMs: ms })
+      },
+      candidates: (local, remote) => {
+        if (attempt !== undefined) this.telemetry?.startup.details(attempt, { localCandidateType: local, remoteCandidateType: remote })
+      },
+      audioPlayed: ms => this.telemetry?.audioPlayed(ms),
+      failed: (reason, diagnostic) => {
+        if (this.realtime === realtime) this.failRealtime(reason, true, diagnostic)
       },
       audio: (state) => {
         if (this.realtime === realtime && realtime.active) this.on.audio?.(state)
@@ -486,10 +499,11 @@ export class RemoteClient {
    * 快速线路没接上，或者接上以后断了：不换到标准线路。收掉这次的连接，把原因告诉页面，过一会儿重新接这条线路；
    * 连着几次都不行就停下来，等用户点"重试"或者自己切到标准线路。
    */
-  private failRealtime(reason: string, tellAgent = true): void {
+  private failRealtime(reason: string, tellAgent = true, diagnostic = reason): void {
     // 用户已经切走了；或者这次失败已经算过了（两边各报一次）
     if (!this.wantRealtime || (!this.realtime && !this.realtimeAsked)) return
-    this.dropRealtime('failed')
+    const safe = diagnosticNote(diagnostic) ?? '快速线路失败'
+    this.dropRealtime('failed', safe)
     this.realtimeInfoPrefetch = null
     if (tellAgent) this.send(encode.setTransport(Transport.Relay))
     this.realtimeFailures++
@@ -500,13 +514,13 @@ export class RemoteClient {
         this.requestRealtime()
       }, delay)
     }
-    this.telemetry?.realtimeFailed(reason, delay !== undefined)
+    this.telemetry?.realtimeFailed(safe, delay !== undefined)
     if (this.onFastLine) this.setLine('connecting', { reason, retrying: delay !== undefined })
   }
 
   /** 收掉快速线路这边正在接 / 已经接上的连接 */
-  private dropRealtime(outcome: 'failed' | 'cancelled' | null = 'cancelled'): void {
-    if (outcome) this.telemetry?.startup.finish(performance.now(), outcome)
+  private dropRealtime(outcome: 'failed' | 'cancelled' | null = 'cancelled', reason?: string): void {
+    if (outcome) this.telemetry?.startup.finish(performance.now(), outcome, reason)
     window.clearTimeout(this.realtimeTimer)
     this.realtimeTimer = undefined
     window.clearInterval(this.reportTimer)

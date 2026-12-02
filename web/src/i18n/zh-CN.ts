@@ -1,4 +1,3 @@
-// 全部界面文案集中在这里，后续加英文只需新增一个文件
 export default {
   app: {
     name: 'PrivateChat',
@@ -725,6 +724,16 @@ export default {
       noAgentData: '被控端没报（程序是旧版，或者设了不报）',
       noViewerData: '控制端没报（网页是旧版，或者没连上过）',
       media: {
+        audioMetricNote: '口径说明：被控端按实际发包统计（静音约 200 ms 后停发）；控制端快速线路按播放器播放时长统计（含静音），中继线路按实际缓冲音频统计。',
+        desktopMetricNote: '口径说明：托盘模式仅在控制端连接期间计时；服务模式按桌面监控全程计时。托盘模式受权限限制，部分安全界面可能记为未识别。',
+        agentModeService: '系统服务', agentModeUser: '用户托盘', tlsModeSystem: '系统 TLS', tlsModeManaged: '内置 TLS',
+        desktop: '桌面状态', agentSide: '被控端', viewerSide: '控制端', normal: '普通桌面', lockScreen: '锁屏',
+        securePrompt: '安全提示', signIn: '登录界面', unknownDesktop: '未识别桌面', transitions: '桌面切段次数',
+        pauseReasons: '暂停原因', unknownCauses: '无法识别桌面的原因', captureDenied: '抓屏被拒次数',
+        lastCaptureProblem: '最近一次抓屏问题', wakeAttempts: '显示器唤醒尝试', inputDropped: '未送达的输入事件',
+        pauseCount: '暂停遮罩次数', pausedTime: '累计暂停时长', connection: '连接与声音', agentMode: '程序运行模式',
+        tlsMode: 'TLS 模式', wsReconnects: '被控端 WS 重连', relayReconnects: '控制端中继 WS 重连',
+        sentAudio: '发出的声音', playedAudio: '播放的声音', firstSentFrame: '控制端连上到发出首帧', failure: '失败详情',
         firstFrame: '首帧', requestToFrame: '发起请求到首帧', connectToFrame: '开始连接到首帧', firstLine: '首帧线路',
         fastLine: '快速线路', relayLine: '标准线路',
         noStartup: '控制端未上报首帧计时', unmeasured: '未记录', unreported: '未上报尝试记录', noAttempts: '没有快速线路尝试',

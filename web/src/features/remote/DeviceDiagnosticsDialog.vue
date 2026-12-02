@@ -208,9 +208,11 @@ function valueText(v: unknown): string {
   return String(v)
 }
 
+const mediaFields = new Set(['startup', 'publisherAttempts', 'playback', 'desktop', 'connection', 'relayReconnects', 'audioSeconds'])
+
 function sides(s: SessionTelemetryDto): { key: string; label: string; empty: string; fields: { key: string; value: string }[] }[] {
   const fields = (o: object | null) => Object.entries(o ?? {})
-    .filter(([key]) => key !== 'startup' && key !== 'publisherAttempts' && key !== 'playback')
+    .filter(([key]) => !mediaFields.has(key))
     .map(([key, v]) => ({ key, value: valueText(v) }))
   return [
     { key: 'agent', label: t('remote.diagnostics.agentSide'), empty: t('remote.diagnostics.noAgentData'), fields: fields(s.agent) },

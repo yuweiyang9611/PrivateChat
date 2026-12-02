@@ -1,6 +1,7 @@
 using PrivateChat.Agent.Input;
 using PrivateChat.Agent.Platform;
 using PrivateChat.Agent.Session;
+using PrivateChat.Agent.Video;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Tests;
@@ -136,9 +137,19 @@ public class DesktopWatchTests
     }
 
     [Fact]
-    public void Each_unknown_cause_is_logged_once()
+    public void Each_unknown_cause_is_logged_and_reported_once_even_if_the_reporter_throws()
     {
         var rig = new Rig().Started();
+        var reported = new List<string>();
+        var entered = new List<string>();
+        var telemetry = new SessionTelemetry("test");
+        rig.Watch.UnknownCause += telemetry.OnUnknownDesktop;
+        rig.Watch.UnknownCauseEntered += entered.Add;
+        rig.Watch.UnknownCause += cause =>
+        {
+            reported.Add(cause);
+            throw new InvalidOperationException("telemetry unavailable");
+        };
         foreach (var next in new[]
                  {
                      Normal with { Locked = null }, Normal with { Name = null }, Normal with { Locked = null },
@@ -152,7 +163,66 @@ public class DesktopWatchTests
             [$"{CausePrefix}问不到锁屏标志（输入桌面 Default）；同样的原因不再记）", $"{CausePrefix}打不开输入桌面；同样的原因不再记）",
                 $"{CausePrefix}没见过的输入桌面 Disconnect；同样的原因不再记）"],
             rig.Causes);
+        Assert.Equal(["问不到锁屏标志（输入桌面 Default）", "打不开输入桌面", "没见过的输入桌面 Disconnect"], reported);
+        Assert.Equal(["问不到锁屏标志（输入桌面 Default）", "打不开输入桌面", "问不到锁屏标志（输入桌面 Default）",
+            "没见过的输入桌面 Disconnect", "打不开输入桌面"], entered);
+        Assert.Equal(reported.Select(c => $"桌面暂停（认不出来）：{c}"), telemetry.Build(true).Errors);
+        Assert.Equal(reported.Count, rig.Errors.Count);
+        rig.Probe.Next = Normal with { Name = "Private window title.docx" };
+        rig.Look();
+        Assert.Equal("没见过的输入桌面 其他", entered[^1]);
         Assert.Empty(rig.Lost);
+    }
+
+    [Fact]
+    public void Repeated_denial_on_the_unlocked_desktop_stays_paused_and_warns_once_after_ten_seconds()
+    {
+        var rig = new Rig().Started();
+        var screen = new ScreenInfo(0, new(0, 0, 2, 2), true, "DISPLAY1");
+        using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Dxgi, new HashSet<string>());
+        source.DesktopChanged(rig.Gate.Epoch, rig.Gate.Kind);
+        source.Capture(screen, 2, 2);
+        rig.Denied = source.SecureDesktop;
+        rig.Look();
+        Assert.Equal(RemoteDesktopKind.Unknown, rig.Gate.Kind);
+        var epoch = rig.Gate.Epoch;
+        source.DesktopChanged(epoch, rig.Gate.Kind);
+        var warning = new CaptureDenialWarning();
+        for (var second = 0; second <= 12; second++)
+        {
+            source.Capture(screen, 2, 2);
+            rig.Denied = source.SecureDesktop;
+            Assert.Equal(second == 10, warning.Due(rig.Denied && rig.Watch.ProbeSaysNormal, rig.Now));
+            rig.LookUntil(rig.Now + 1000);
+            Assert.Equal((RemoteDesktopKind.Unknown, epoch, false), (rig.Gate.Kind, rig.Gate.Epoch, rig.Gate.Access.See));
+        }
+    }
+
+    [Fact]
+    public void Power_requires_a_fresh_unlocked_default_desktop_including_when_only_capture_is_denied()
+    {
+        var rig = new Rig();
+        bool CanPower() => rig.Watch.NormalForDisplayPower(rig.Gate.CanTryCapture());
+        Assert.False(CanPower());
+        rig.Started();
+        Assert.True(CanPower());
+        rig.Denied = true;
+        rig.Look();
+        Assert.Equal(RemoteDesktopKind.Unknown, rig.Gate.Kind);
+        Assert.True(CanPower());
+        rig.Now += DesktopGate.FreshMs + 1;
+        Assert.False(CanPower());
+        rig.Look();
+        rig.Gate.HoldLock(true);
+        Assert.False(CanPower());
+        rig.Gate.HoldLock(false);
+        foreach (var snapshot in new[] { Normal with { Locked = true }, Normal with { Locked = null },
+                     Normal with { Name = "Winlogon" }, Normal with { LoggedOn = false } })
+        {
+            rig.Probe.Next = snapshot;
+            rig.Look();
+            Assert.False(CanPower());
+        }
     }
 
     [Fact]

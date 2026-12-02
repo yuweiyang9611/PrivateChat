@@ -3676,6 +3676,39 @@ export interface components {
             added: number;
             album: components["schemas"]["AlbumDto"];
         };
+        AgentConnectionTelemetry: {
+            agentMode?: null | string;
+            tlsMode?: null | string;
+            /** Format: int32 */
+            wsReconnects?: null | number;
+            /** Format: int32 */
+            audioSeconds?: null | number;
+            /** Format: int32 */
+            firstFrameMs?: null | number;
+        };
+        AgentDesktopTelemetry: {
+            /** Format: int32 */
+            normalSeconds?: null | number;
+            /** Format: int32 */
+            securePromptSeconds?: null | number;
+            /** Format: int32 */
+            lockScreenSeconds?: null | number;
+            /** Format: int32 */
+            signInSeconds?: null | number;
+            /** Format: int32 */
+            unknownSeconds?: null | number;
+            /** Format: int32 */
+            transitions?: null | number;
+            pauseReasons?: null | string[];
+            unknownCauses?: null | string[];
+            /** Format: int32 */
+            captureDeniedCount?: null | number;
+            lastCaptureProblem?: null | string;
+            /** Format: int32 */
+            displayWakeAttempts?: null | number;
+            /** Format: int32 */
+            inputDroppedCount?: null | number;
+        };
         AgentSessionTelemetry: {
             agentVersion: string;
             final: boolean;
@@ -3729,6 +3762,8 @@ export interface components {
             errors: string[];
             publisherAttempts?: null | components["schemas"]["PublisherAttemptTelemetry"][];
             secure?: null | components["schemas"]["SecureDesktopSummary"];
+            desktop?: null | components["schemas"]["AgentDesktopTelemetry"];
+            connection?: null | components["schemas"]["AgentConnectionTelemetry"];
         };
         AgentSetupDto: {
             serverUrl: string;
@@ -4385,6 +4420,8 @@ export interface components {
             handshakeMs: null | number;
             localCandidateType: null | string;
             remoteCandidateType: null | string;
+            failureStage?: null | string;
+            error?: null | string;
         };
         PublishRequest: {
             offer: components["schemas"]["SessionDescription"];
@@ -4862,6 +4899,17 @@ export interface components {
         VapidPublicKeyResponse: {
             publicKey: string;
         };
+        ViewerDesktopTelemetry: {
+            /** Format: int32 */
+            pauseCount?: null | number;
+            /** Format: int32 */
+            pausedMs?: null | number;
+            pauseReasons?: null | string[];
+            /** Format: int32 */
+            lockScreenSeconds?: null | number;
+            /** Format: int32 */
+            securePromptSeconds?: null | number;
+        };
         ViewerFastAttemptTelemetry: {
             /** Format: int32 */
             attempt: number;
@@ -4872,6 +4920,11 @@ export interface components {
             publisherWaitMs: null | number;
             /** Format: int32 */
             pullToFirstFrameMs: null | number;
+            /** Format: int32 */
+            gatherMs?: null | number;
+            localCandidateType?: null | string;
+            remoteCandidateType?: null | string;
+            failureReason?: null | string;
         };
         ViewerPlaybackTelemetry: {
             /** Format: int32 */
@@ -4926,6 +4979,11 @@ export interface components {
             errors: string[];
             startup?: null | components["schemas"]["ViewerStartupTelemetry"];
             playback?: null | components["schemas"]["ViewerPlaybackTelemetry"];
+            desktop?: null | components["schemas"]["ViewerDesktopTelemetry"];
+            /** Format: int32 */
+            relayReconnects?: null | number;
+            /** Format: int32 */
+            audioSeconds?: null | number;
         };
         ViewerStartupTelemetry: {
             /** Format: int32 */
