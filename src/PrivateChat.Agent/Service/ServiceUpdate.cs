@@ -198,11 +198,14 @@ internal static class ServiceUpdate
     /// <summary>
     /// 换版本的进程跑的就是马上要被改名成 .old 的那个 exe。单文件程序之后第一次用到的程序集要按原来的路径去读，改了名就找不到
     /// （0.8.12.2 在虚拟机里换回旧版本时就是这样：ServiceControl.Stop 要用的 System.Threading.Thread 装不进来，没换回去）。
-    /// 所以改名之前先把这个程序直接引用的程序集都装进来。
+    /// 所以改名之前先把 Agent 和 Agent.Core 直接引用的程序集都装进来。
     /// </summary>
     private static void PreloadReferences()
     {
-        foreach (var name in typeof(ServiceUpdate).Assembly.GetReferencedAssemblies())
+        var references = typeof(ServiceUpdate).Assembly.GetReferencedAssemblies()
+            .Concat(typeof(HandoverException).Assembly.GetReferencedAssemblies())
+            .DistinctBy(name => name.FullName, StringComparer.OrdinalIgnoreCase);
+        foreach (var name in references)
         {
             try { System.Reflection.Assembly.Load(name); }
             catch (Exception ex) { AgentLog.Warn($"预先装入 {name.Name} 失败：{ex.Message}"); }

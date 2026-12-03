@@ -73,7 +73,13 @@ export const callsApi = {
   /** 离开：keepalive 让请求在页面关闭 / 跳转后也能发完 */
   async leave(id: string, participantId?: string): Promise<void> {
     try {
-      await fetch(leaveUrl(id, participantId), { method: 'POST', credentials: 'include', keepalive: true })
+      const url = leaveUrl(id, participantId)
+      const post = () => fetch(url, { method: 'POST', credentials: 'include', keepalive: true })
+      const response = await post()
+      if (response.status >= 500) {
+        await new Promise(resolve => setTimeout(resolve, 200))
+        await post()
+      }
     } catch {
       // 发不出去也没关系：心跳停了，服务器 35 秒后按掉线处理
     }

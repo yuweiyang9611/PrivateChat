@@ -1,11 +1,16 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Calls;
 using PrivateChat.Api.Features.Chat;
+using PrivateChat.Api.Infrastructure;
+using PrivateChat.Api.Infrastructure.Realtime;
 
 namespace PrivateChat.Api.Tests.Integration;
 
@@ -32,9 +37,9 @@ public class CallTests
             => App.WithDbAsync(db => db.CallSessions.Include(c => c.Participants).ThenInclude(p => p.Tracks).AsNoTracking().FirstAsync(c => c.Id == id));
     }
 
-    private static async Task<Ctx> SetupAsync(bool realtimeConfigured = true, bool turnConfigured = true)
+    private static async Task<Ctx> SetupAsync(bool realtimeConfigured = true, bool turnConfigured = true, IInterceptor? interceptor = null)
     {
-        var app = new ApiFactory(realtimeConfigured, turnConfigured);
+        var app = new ApiFactory(realtimeConfigured, turnConfigured, interceptor);
         var admin = await app.LoginAsync("admin@example.com");
         var adminId = (await (await admin.GetAsync("/api/auth/me")).ReadAsync<Features.Auth.UserDto>()).Id;
         var bob = await app.AddUserAsync("bob", UserRole.Member);
@@ -313,6 +318,109 @@ public class CallTests
         // 已结束的通话不会再被清理一次
         Assert.Equal(0, await x.SweepAsync(TimeSpan.FromSeconds(120)));
         Assert.Single(await MessagesAsync(x.Admin, conv));
+    }
+
+    private sealed class CancelAtCommit(CancellationTokenSource request) : DbTransactionInterceptor
+    {
+        public DbContext? Target { get; set; }
+        public bool CommitTokenCanBeCanceled { get; private set; }
+
+        public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction, TransactionEventData eventData,
+            InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (Target is not null && ReferenceEquals(eventData.Context, Target))
+            {
+                CommitTokenCanBeCanceled = cancellationToken.CanBeCanceled;
+                request.Cancel();
+            }
+            return base.TransactionCommittingAsync(transaction, eventData, result, cancellationToken);
+        }
+    }
+
+    [PgFact]
+    public async Task Cancellation_at_commit_preserves_the_record_read_receipt_cleanup_and_missed_push()
+    {
+        using var request = new CancellationTokenSource();
+        var cancelAtCommit = new CancelAtCommit(request);
+        await using var x = await SetupAsync(interceptor: cancelAtCommit);
+        var conv = await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id);
+        await using var adminHub = await x.App.ConnectHubAsync("admin@example.com");
+        await adminHub.Connection.InvokeAsync<SyncResultDto>("Sync", new Dictionary<Guid, long>()).WaitAsync(TimeSpan.FromSeconds(10));
+        await x.App.AddPushSubscriptionAsync(x.Bob.Id, "bob-phone");
+        var call = await StartAsync(x.Admin, conv);
+        await JoinAsync(x.Admin, call.Id);
+        await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio));
+        await EventuallyAsync(() => x.App.Push.Requests.Count == 1, "来电推送");
+
+        using (var scope = x.App.Services.CreateScope())
+        {
+            cancelAtCommit.Target = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await scope.ServiceProvider.GetRequiredService<CallService>().EndAsync(x.AdminId, UserRole.Admin, call.Id, request.Token);
+        }
+        Assert.False(cancelAtCommit.CommitTokenCanBeCanceled);
+        Assert.True(request.IsCancellationRequested);
+        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.PostAsync($"/api/calls/{call.Id}/end", null)).StatusCode);
+
+        var ended = await x.CallAsync(call.Id);
+        Assert.NotNull(ended.EndedAt);
+        Assert.Equal(CallEndReason.Cancelled, ended.EndReason);
+        var participant = Assert.Single(ended.Participants);
+        Assert.Equal(ended.EndedAt, participant.LeftAt);
+        Assert.Equal(ended.EndedAt, Assert.Single(participant.Tracks).UnpublishedAt);
+        var message = Assert.Single(await MessagesAsync(x.Admin, conv));
+        Assert.Equal((MessageType.Call, call.Id, 1L), (message.Type, message.ClientMessageId, message.Seq));
+        Assert.Equal(ended.EndReason, (await adminHub.WaitAsync<CallDto>(ChatEvents.CallUpdated, 2)).EndReason);
+        Assert.Equal(message.Id, (await adminHub.WaitAsync<MessageDto>(ChatEvents.MessageReceived)).Id);
+        Assert.Equal(new ReadReceiptDto(conv, x.AdminId, message.Seq), await adminHub.WaitAsync<ReadReceiptDto>(ChatEvents.ReadReceipt));
+        await x.App.WithDbAsync(async db =>
+        {
+            var members = await db.ConversationMembers.Where(m => m.ConversationId == conv).ToDictionaryAsync(m => m.UserId);
+            Assert.Equal(message.Seq, members[x.AdminId].LastReadSeq);
+            Assert.Equal(0, members[x.Bob.Id].LastReadSeq);
+        });
+        var closes = $"/sessions/{participant.CfSessionId}/tracks/close";
+        await EventuallyAsync(() => x.App.Realtime.CallsTo(closes).Count > 0, "Cloudflare 关闭轨道");
+        Assert.Equal("0", Assert.Single(x.App.Realtime.CallsTo(closes)).Body!["tracks"]![0]!["mid"]!.GetValue<string>());
+        await EventuallyAsync(() => x.App.Push.Requests.Count == 2, "未接来电推送");
+        Assert.Equal("86400", x.App.Push.Requests.Last().Ttl);
+    }
+
+    private sealed class RejectCallRecord : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<Message>().Any(e => e.State == EntityState.Added && e.Entity.Type == MessageType.Call))
+                throw new InvalidOperationException("call record write rejected");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    [PgFact]
+    public async Task Failed_call_record_rolls_back_the_end_participants_and_sequence_without_enqueuing_cleanup()
+    {
+        await using var x = await SetupAsync(interceptor: new RejectCallRecord());
+        var conv = await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id);
+        var call = await StartAsync(x.Admin, conv);
+        await JoinAsync(x.Admin, call.Id);
+        await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio));
+
+        using (var scope = x.App.Services.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<CallService>();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.LeaveAsync(x.AdminId, call.Id, default));
+            Assert.Equal("call record write rejected", error.Message);
+        }
+        var active = await x.CallAsync(call.Id);
+        Assert.Null(active.EndedAt);
+        Assert.Null(active.EndReason);
+        var participant = Assert.Single(active.Participants);
+        Assert.Null(participant.LeftAt);
+        Assert.Null(Assert.Single(participant.Tracks).UnpublishedAt);
+        Assert.Empty(await MessagesAsync(x.Admin, conv));
+        Assert.Equal(0, await x.App.WithDbAsync(db => db.Conversations.Where(c => c.Id == conv).Select(c => c.LastSeq).SingleAsync()));
+        Assert.Equal(0, x.App.Services.GetRequiredService<CallCleanupQueue>().Pending);
+        Assert.Empty(x.App.Realtime.CallsTo("/tracks/close"));
     }
 
     [PgFact]

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using PrivateChat.Agent.Platform;
 
@@ -51,10 +52,13 @@ internal static class InstallerFailure
     /// <summary>异常是这个程序自己的代码抛的（话是我们写的）。</summary>
     private static bool Ours(Exception ex)
     {
-        var self = typeof(InstallerFailure).Assembly;
-        if (ex.GetType().Assembly == self) return true; // ProductRegistryException、HandoverException 这些
+        static bool IsAgentAssembly(Assembly? assembly) =>
+            assembly == typeof(InstallerFailure).Assembly || assembly == typeof(HandoverException).Assembly;
+
+        var type = ex.GetType();
+        if (IsAgentAssembly(type.Assembly)) return true; // ProductRegistryException、HandoverException 这些
         // 我们自己 throw new IOException("……") 的：抛出它的方法在本程序里（框架方法抛的，TargetSite 是框架的方法）
-        return ex.TargetSite?.DeclaringType?.Assembly == self && ex.GetType() is var type
+        return IsAgentAssembly(ex.TargetSite?.DeclaringType?.Assembly)
             && (type == typeof(IOException) || type == typeof(InvalidOperationException) || type == typeof(InvalidDataException) || type == typeof(TimeoutException));
     }
 

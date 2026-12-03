@@ -8,14 +8,16 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Blobs;
-using PrivateChat.Api.Features.Calls;
 using PrivateChat.Api.Features.Notifications;
 using PrivateChat.Api.Infrastructure;
 using PrivateChat.Api.Infrastructure.Blobs;
+using PrivateChat.Api.Infrastructure.Realtime;
 
 namespace PrivateChat.Api.Tests.Integration;
 
@@ -63,16 +65,18 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     private readonly string _connection;
     private readonly bool _realtimeConfigured;
     private readonly bool _turnConfigured;
+    private readonly IInterceptor? _interceptor;
 
     /// <summary>假的 Cloudflare Realtime：记录请求、按官方形状应答。</summary>
     public FakeRealtime Realtime { get; } = new();
     /// <summary>发往推送服务的请求。</summary>
     public CapturingPush Push { get; } = new();
 
-    public ApiFactory(bool realtimeConfigured = true, bool turnConfigured = true)
+    public ApiFactory(bool realtimeConfigured = true, bool turnConfigured = true, IInterceptor? interceptor = null)
     {
         _realtimeConfigured = realtimeConfigured;
         _turnConfigured = turnConfigured;
+        _interceptor = interceptor;
         DataRoot = Path.Combine(Path.GetTempPath(), DbName);
         _connection = new NpgsqlConnectionStringBuilder(TestDatabase.AdminConnection) { Database = DbName, Timeout = 15 }.ConnectionString;
         using var c = new NpgsqlConnection(TestDatabase.AdminConnection);
@@ -98,6 +102,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("CloudflareRealtime:TurnApiToken", _turnConfigured ? FakeRealtime.TurnToken : "");
         builder.ConfigureTestServices(services =>
         {
+            if (_interceptor is not null)
+                services.ConfigureDbContext<AppDbContext>(options => options.AddInterceptors(_interceptor));
             services.AddHttpClient<CloudflareRealtimeClient>().ConfigurePrimaryHttpMessageHandler(() => Realtime);
             services.AddHttpClient(nameof(PushService)).ConfigurePrimaryHttpMessageHandler(() => Push);
         });

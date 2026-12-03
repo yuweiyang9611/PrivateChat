@@ -156,6 +156,10 @@ public sealed class EncoderSizeFailures
     /// <summary>这个名字在这个尺寸上记过建不起来（why = 当时的原因）。</summary>
     public bool TryGet(string name, int width, int height, [MaybeNullWhen(false)] out string why) => _failed.TryGetValue((name, width, height), out why);
 
+    internal void MarkFailed(string name, int width, int height, string reason) => _failed[(name, width, height)] = reason;
+
+    internal void Clear() => _failed.Clear();
+
     /// <summary>
     /// 按顺序试同名的几个实例（start 建一个，建不起来抛异常）：第一个起来的就返回，以前记过的这一条去掉；
     /// 每个起不来的原因（explain 换成文字）交给 failed。一个都没起来（至少试了一个）才记下来（原因用最后那个的），返回 null。

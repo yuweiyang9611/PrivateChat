@@ -1,5 +1,5 @@
 import { api } from '@/api/client'
-import { RemoteApiError, unwrap } from '@/stores/remote'
+import { RemoteApiError, unwrap } from './api'
 import type { ReceiverReport } from './protocol'
 import { candidateType } from './viewerStartup'
 import type { IceCandidateType } from './telemetry'

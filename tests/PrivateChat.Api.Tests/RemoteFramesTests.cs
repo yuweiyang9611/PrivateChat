@@ -1,9 +1,195 @@
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Tests;
 
 public class RemoteFramesTests
 {
+    private static readonly JsonSerializerOptions WireJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    public static TheoryData<string, string> SharedVectors(string direction)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(VectorsPath()));
+        var cases = new TheoryData<string, string>();
+        foreach (var vector in doc.RootElement.GetProperty(direction).EnumerateArray())
+            cases.Add(vector.GetProperty("name").GetString()!, vector.GetRawText());
+        return cases;
+    }
+
+    // 构建时复制到输出目录的那份优先；没有时往上找源码树里的。
+    private static string VectorsPath()
+    {
+        var copied = Path.Combine(AppContext.BaseDirectory, "protocol-vectors", "remote-frames.json");
+        if (File.Exists(copied)) return copied;
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var path = Path.Combine(dir.FullName, "tests", "protocol-vectors", "remote-frames.json");
+            if (File.Exists(path)) return path;
+        }
+        throw new FileNotFoundException($"Missing protocol-vectors/remote-frames.json in or above {AppContext.BaseDirectory}");
+    }
+
+    [Theory]
+    [MemberData(nameof(SharedVectors), "agentToController")]
+    public void Agent_vector_encodes_and_decodes(string name, string json)
+    {
+        var vector = JsonNode.Parse(json)!;
+        var frame = vector["frame"]!;
+        var wire = Convert.FromHexString((string)vector["hex"]!);
+        var encoded = EncodeAgent(frame);
+        // 旧版未发送的扩展字段解码为零；新版编码器总是写出完整帧。
+        if ((int?)vector["legacyLength"] is { } length)
+        {
+            Assert.All(encoded[length..], b => Assert.Equal((byte)0, b));
+            encoded = encoded[..length];
+        }
+        Assert.Equal(wire, encoded);
+        AssertFields(name, frame, JsonSerializer.SerializeToNode(ReadAgent(wire), WireJson)!);
+    }
+
+    [Theory]
+    [MemberData(nameof(SharedVectors), "controllerToAgent")]
+    public void Controller_vector_encodes_and_decodes(string name, string json)
+    {
+        var vector = JsonNode.Parse(json)!;
+        var frame = vector["frame"]!;
+        var wire = Convert.FromHexString((string)vector["hex"]!);
+        var decoded = Assert.IsAssignableFrom<ControlFrame>(RemoteFrames.ParseControl(wire));
+        var controlType = decoded.GetType();
+        var fields = JsonSerializer.SerializeToNode(decoded, controlType, WireJson)!.AsObject();
+        fields["type"] = JsonNamingPolicy.CamelCase.ConvertName(controlType.Name);
+        // 网页发送修饰键字节；Agent 只保留扫描码和按下状态，因此要在线格式上校验修饰键。
+        if (decoded is ControlFrame.Key)
+        {
+            Assert.Equal(5, wire.Length);
+            Assert.Equal((byte)frame["modifiers"]!, wire[4]);
+            frame.AsObject().Remove("modifiers");
+        }
+        AssertFields(name, frame, fields);
+
+        var input = (ControlFrame)frame.Deserialize(controlType, WireJson)!;
+        var expected = (string?)vector["agentReencodedHex"] is { } hex ? Convert.FromHexString(hex) : wire;
+        Assert.Equal(expected, EncodeControl(input));
+    }
+
+    private static void AssertFields(string name, JsonNode expected, JsonNode actual) =>
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"{name}\nExpected {expected}\nActual {actual}");
+
+    private static byte[] EncodeAgent(JsonNode f)
+    {
+        int Number(string key) => (int)f[key]!;
+        uint Timestamp(string key) => (uint)f[key]!;
+        byte[] Payload() => f["data"]!.AsArray().Select(b => (byte)b!).ToArray();
+        RemoteDesktopFlags Flag(string key, RemoteDesktopFlags flag) => (bool)f[key]! ? flag : RemoteDesktopFlags.None;
+
+        return (string?)f["type"] switch
+        {
+            "config" => RemoteFrames.VideoConfig(new((RemoteVideoCodec)Number("codec"), Number("width"), Number("height"),
+                Number("fps"), Number("monitor"), (RemoteFeatures)Number("features"))),
+            "video" => RemoteFrames.VideoFrame(Timestamp("timestamp"), (bool)f["key"]!, Payload()),
+            "monitors" => RemoteFrames.Monitors(f["monitors"]!.AsArray().Select(m =>
+                new MonitorInfo((int)m!["index"]!, (int)m["width"]!, (int)m["height"]!, (bool)m["primary"]!)).ToArray()),
+            "clipboard" => RemoteFrames.Clipboard((string)f["text"]!),
+            "stats" => RemoteFrames.Stats(new(Number("fps"), Number("kbps"), Number("cpu"), Number("rtt"),
+                Number("target"), Number("max"), (int)((decimal)f["captureMs"]! * 10), (int)((decimal)f["encodeMs"]! * 10),
+                (RemoteStatsFlags)Number("flags"))),
+            "status" => RemoteFrames.Status((RemoteStatusCode)Number("code"), (string)f["message"]!),
+            "audio" => RemoteFrames.Audio(Timestamp("timestamp"), (RemoteAudioCodec)Number("codec"), Number("channels"), Payload()),
+            "ping" => RemoteFrames.Ping(Timestamp("sequence")),
+            "transport" => RemoteFrames.Transport((RemoteTransportState)Number("state"), Number("generation"), (string)f["detail"]!),
+            "desktop" => RemoteFrames.Desktop(new(Number("epoch"), (RemoteDesktopKind)Number("kind"),
+                Flag("see", RemoteDesktopFlags.See) | Flag("operate", RemoteDesktopFlags.Operate) | Flag("sas", RemoteDesktopFlags.Sas)
+                | Flag("fresh", RemoteDesktopFlags.Fresh) | Flag("uac", RemoteDesktopFlags.UacPrompt),
+                (RemoteDesktopReason)Number("reason"), Timestamp("fromTimestamp"))),
+            _ => throw new InvalidDataException($"Unknown Agent frame: {f}"),
+        };
+    }
+
+    // 大部分 Agent 帧只有网页负责解析。按小端线格式读出字段，与同一份金样本比较。
+    private static object ReadAgent(byte[] wire)
+    {
+        using var reader = new BinaryReader(new MemoryStream(wire));
+        byte U8() => reader.ReadByte();
+        ushort U16() => reader.ReadUInt16();
+        uint U32() => reader.ReadUInt32();
+        byte[] Rest() => reader.ReadBytes((int)(reader.BaseStream.Length - reader.BaseStream.Position));
+        int[] Payload() => Array.ConvertAll(Rest(), b => (int)b);
+        string Text() => Encoding.UTF8.GetString(Rest());
+
+        switch ((RemoteFrameType)U8())
+        {
+            case RemoteFrameType.VideoConfig:
+                return new { type = "config", codec = U8(), width = U16(), height = U16(), fps = U8(), monitor = U8(),
+                    features = wire.Length >= 9 ? U8() : 0 };
+            case RemoteFrameType.VideoFrame:
+                return new { type = "video", timestamp = U32(), key = reader.ReadBoolean(), data = Payload() };
+            case RemoteFrameType.Monitors:
+                var monitors = Enumerable.Range(0, U8()).Select(_ =>
+                    new { index = U8(), width = U16(), height = U16(), primary = reader.ReadBoolean() }).ToArray();
+                return new { type = "monitors", monitors };
+            case RemoteFrameType.Clipboard:
+                return new { type = "clipboard", text = Text() };
+            case RemoteFrameType.Stats:
+                return new { type = "stats", fps = U8(), kbps = U16(), cpu = U8(), rtt = U16(),
+                    target = wire.Length >= 11 ? U16() : 0, max = wire.Length >= 11 ? U16() : 0,
+                    captureMs = wire.Length >= 13 ? U16() / 10m : 0, encodeMs = wire.Length >= 15 ? U16() / 10m : 0,
+                    flags = wire.Length >= 16 ? U8() : 0 };
+            case RemoteFrameType.Status:
+                return new { type = "status", code = U8(), message = Text() };
+            case RemoteFrameType.Audio:
+                return new { type = "audio", timestamp = U32(), codec = U8(), channels = U8(), data = Payload() };
+            case RemoteFrameType.Ping:
+                return new { type = "ping", sequence = U32() };
+            case RemoteFrameType.Transport:
+                return new { type = "transport", state = U8(), generation = U8(), detail = Text() };
+            case RemoteFrameType.Desktop:
+                var d = Assert.IsType<DesktopFrame>(RemoteFrames.ParseDesktop(wire));
+                return new { type = "desktop", d.Epoch, d.Kind, see = d.Flags.HasFlag(RemoteDesktopFlags.See),
+                    operate = d.Flags.HasFlag(RemoteDesktopFlags.Operate), sas = d.Flags.HasFlag(RemoteDesktopFlags.Sas),
+                    fresh = d.Flags.HasFlag(RemoteDesktopFlags.Fresh), uac = d.Flags.HasFlag(RemoteDesktopFlags.UacPrompt),
+                    d.Reason, d.FromTimestamp };
+            default: throw new InvalidDataException($"Unknown Agent opcode {wire[0]:X2}");
+        }
+    }
+
+    // 只有浏览器发送的几种控制命令在 RemoteFrames 里没有编码器。
+    private static byte[] EncodeControl(ControlFrame frame) => frame switch
+    {
+        ControlFrame.MouseMove f => RemoteFrames.MouseMove(f.X, f.Y),
+        ControlFrame.MouseButton f => [(byte)RemoteFrameType.MouseButton, (byte)f.Button, Convert.ToByte(f.Down)],
+        ControlFrame.Wheel f => WheelBytes(f),
+        ControlFrame.Key f => RemoteFrames.Key(f.ScanCode, f.Down),
+        ControlFrame.SelectMonitor f => [(byte)RemoteFrameType.SelectMonitor, (byte)f.Index],
+        ControlFrame.SetQuality f => [(byte)RemoteFrameType.SetQuality, (byte)f.Preset],
+        ControlFrame.RequestKeyFrame => [(byte)RemoteFrameType.RequestKeyFrame],
+        ControlFrame.SpecialKey f => [(byte)RemoteFrameType.SpecialKey, (byte)f.Id],
+        ControlFrame.Text f => [(byte)RemoteFrameType.Text, .. Encoding.UTF8.GetBytes(f.Value)],
+        ControlFrame.Clipboard f => RemoteFrames.Clipboard(f.Value),
+        ControlFrame.FrameAck f => RemoteFrames.FrameAck(f.TimestampMs),
+        ControlFrame.ReleaseAll => [(byte)RemoteFrameType.ReleaseAll],
+        ControlFrame.SetAudio f => RemoteFrames.SetAudio(f.On),
+        ControlFrame.Pong f => RemoteFrames.Pong(f.Sequence),
+        ControlFrame.SetTransport f => RemoteFrames.SetTransport(f.Transport),
+        ControlFrame.ReceiverReport f => RemoteFrames.ReceiverReport(f.LossPermille, f.ReceivedKbps, f.JitterBufferMs, f.Fps, f.RttMs),
+        ControlFrame.MaxFps f => RemoteFrames.MaxFps(f.Fps),
+        ControlFrame.SetVideo f => RemoteFrames.SetVideo(f.Mode, f.MaxWidth, f.MaxHeight, f.Fps, f.MaxKbps),
+        ControlFrame.ViewerHello f => RemoteFrames.ViewerHello(f.Features),
+        ControlFrame.DesktopSeen f => RemoteFrames.DesktopSeen(f.Epoch),
+        _ => throw new InvalidDataException($"Unknown control frame: {frame}"),
+    };
+
+    private static byte[] WheelBytes(ControlFrame.Wheel f)
+    {
+        var bytes = new byte[5];
+        bytes[0] = (byte)RemoteFrameType.Wheel;
+        BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(1), f.Dx);
+        BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(3), f.Dy);
+        return bytes;
+    }
+
     // 起始码有三字节、四字节两种；SPS(7) PPS(8) IDR(5)
     private static readonly byte[] KeyFrame =
     [

@@ -8,7 +8,7 @@ import { DesktopKind, DesktopReason, desktopReasonName } from './protocol'
 // 要过几次关键帧、请对方少发过几次、快速线路断过几次……RemoteClient 在事情发生的地方各记一笔，每秒给一次状态；
 // 远程页面每 60 秒、结束 / 离开 / 关页面时把汇总（ViewerSessionTelemetry）报给服务器。服务器按会话覆盖，所以每份都是从头到现在的汇总。
 // 纯计算：不碰网络、不碰 DOM（浏览器和屏幕的信息由 viewerEnvironment 另外取），时间都由调用方传进来（performance.now()）。
-// 每秒的数、出错的说明和被控端那边（src/PrivateChat.Agent/Session/SessionTelemetry.cs）的算法一样：
+// 每秒的数、出错的说明和被控端那边（src/PrivateChat.Agent.Core/Session/SessionTelemetry.cs）的算法一样：
 // 百分位取排好序后的第 ceil(p×n) 个，保留一位小数；每个数最多留 2 小时的样本，满了隔一个扔一个；相同的说明只留一条、后面写次数。
 
 /** 画面这么久没出新的一帧，算卡住 */

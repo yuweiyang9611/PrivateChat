@@ -11,6 +11,7 @@ FROM mcr.microsoft.com/dotnet/sdk:11.0 AS agent
 WORKDIR /src
 COPY Directory.Build.props Directory.Packages.props ./
 COPY src/PrivateChat.Contracts/ src/PrivateChat.Contracts/
+COPY src/PrivateChat.Agent.Core/ src/PrivateChat.Agent.Core/
 COPY src/PrivateChat.Agent/ src/PrivateChat.Agent/
 # 开发者笔记本上构建、签过名的发布版（tools/build-agent-release.mjs → deploy/agent-release/PrivateChat.Agent.exe，不进仓库，部署时拷过来）有就用它：
 # 装成系统服务的电脑只装签名有效的版本（docs/DESIGN.md"远程协助：UAC、锁屏"），签名的私钥不在服务器上。

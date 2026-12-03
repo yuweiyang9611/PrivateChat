@@ -1,11 +1,10 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Chat;
 using PrivateChat.Api.Features.Notifications;
 using PrivateChat.Api.Infrastructure;
+using PrivateChat.Api.Infrastructure.Realtime;
 
 namespace PrivateChat.Api.Features.Calls;
 
@@ -43,7 +42,7 @@ public sealed class CallService(
     AppDbContext db,
     CloudflareRealtimeClient realtime,
     IHubContext<ChatHub> hub,
-    MessageService messages,
+    CallCompletion completion,
     PushService push,
     CallLocks locks,
     CallCleanupQueue cleanupQueue,
@@ -58,8 +57,6 @@ public sealed class CallService(
     private const int MaxSdpLength = 200_000;
     /// <summary>410 的 detail：同一个人在别的设备上还在这通通话里。客户端应就地收场，不要重新加入把那台设备顶掉。</summary>
     public const string ReplacedDetail = "replaced";
-
-    private static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
     public bool Enabled => realtime.IsConfigured;
 
@@ -159,16 +156,24 @@ public sealed class CallService(
         var dto = CallDto.From(call);
         var others = conv.Members.Where(m => m.UserId != me).ToList();
         if (others.Count > 0)
-            await hub.Clients.Groups(others.Select(m => ChatEvents.UserGroup(m.UserId)).ToList()).SendAsync(ChatEvents.IncomingCall, dto, ct);
+            await SendCommittedAsync(() => hub.Clients.Groups(others.Select(m => ChatEvents.UserGroup(m.UserId)).ToList()),
+                call.Id, ChatEvents.IncomingCall, dto);
         // 发起人的其它设备也知道这通通话
-        await hub.Clients.Group(ChatEvents.UserGroup(me)).SendAsync(ChatEvents.CallUpdated, dto, ct);
+        await SendCommittedAsync(() => hub.Clients.Group(ChatEvents.UserGroup(me)), call.Id, ChatEvents.CallUpdated, dto);
 
         var now = DateTimeOffset.UtcNow;
         var ring = others.Where(m => m.MutedUntil == null || m.MutedUntil < now).Select(m => m.UserId).ToList();
         if (ring.Count > 0)
         {
-            var caller = await db.Users.AsNoTracking().FirstAsync(u => u.Id == me, ct);
-            push.SendToUsersInBackground(ring, CallPush.Ringing(call, conv, caller.DisplayName), CallPush.RingTtlSeconds);
+            try
+            {
+                var callerName = await db.Users.Where(u => u.Id == me).Select(u => u.DisplayName).FirstAsync(CancellationToken.None);
+                push.SendToUsersInBackground(ring, CallPush.Ringing(call, conv, callerName), CallPush.RingTtlSeconds);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "发送通话 {CallId} 的响铃通知失败", call.Id);
+            }
         }
         return (dto, true);
     }
@@ -199,28 +204,39 @@ public sealed class CallService(
         var cleanup = new List<CallCleanup>();
         var firstTime = call.Participants.All(p => p.UserId != me);
         var replaced = call.Participants.Where(p => p.UserId == me && p.LeftAt == null).ToList();
-        foreach (var old in replaced) MarkLeft(call, old, now, cleanup);
+        foreach (var old in replaced) CallParticipantDeparture.MarkLeft(call, old, now, cleanup);
 
         // 主键是客户端生成的：必须显式 Add，只挂到导航属性上会被 EF 当成已存在的行去 UPDATE
         var participant = new CallParticipant { CallId = call.Id, UserId = me, JoinedAt = now, LastSeenAt = now, ReplacesId = replacing };
         db.CallParticipants.Add(participant);
         if (!call.Participants.Contains(participant)) call.Participants.Add(participant);
-        var answeredNow = call.RoomSlug is null && call.AnsweredAt is null && ActiveUsers(call) >= 2;
+        var answeredNow = call.RoomSlug is null && call.AnsweredAt is null && ActiveUsers(call.Participants) >= 2;
         if (answeredNow) call.AnsweredAt = now;
         await db.SaveChangesAsync(ct);
-
-        var audience = await AudienceAsync(call, ct);
-        foreach (var old in replaced)
-            await audience.SendAsync(ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, old.Id, old.UserId, "replaced"), ct);
-        await audience.SendAsync(ChatEvents.ParticipantJoined, new ParticipantEventDto(call.Id, ParticipantDto.From(participant)), ct);
-        if (answeredNow) await audience.SendAsync(ChatEvents.CallUpdated, CallDto.From(call), ct);
-
-        // 这个人的其它设备还挂着响铃通知（会一直挂着，直到被替换）：收掉。只在真的响过铃时（会话没静音）
-        if (firstTime && call.RoomSlug is null && call.StartedBy != me && call.ConversationId is { } cid
-            && await db.ConversationMembers.AnyAsync(m => m.ConversationId == cid && m.UserId == me && (m.MutedUntil == null || m.MutedUntil < now), ct))
-            push.SendToUsersInBackground([me], CallPush.Answered(call, cid), CallPush.RingTtlSeconds);
-
+        // 已经提交：Cloudflare 侧的清理先入队，后面请求被取消、广播失败都丢不了它
         Cleanup(cleanup);
+
+        // 提交之后的广播和推送不跟随请求取消，失败只记日志：加入已经成立，不能因此报错或漏掉后面的通知
+        if (await CommittedAudienceAsync(call) is { } audience)
+        {
+            foreach (var old in replaced)
+                await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, old.Id, old.UserId, "replaced"));
+            await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantJoined, new ParticipantEventDto(call.Id, ParticipantDto.From(participant)));
+            if (answeredNow) await SendCommittedAsync(audience, call.Id, ChatEvents.CallUpdated, CallDto.From(call));
+        }
+
+        try
+        {
+            // 这个人的其它设备还挂着响铃通知（会一直挂着，直到被替换）：收掉。只在真的响过铃时（会话没静音）
+            if (firstTime && call.RoomSlug is null && call.StartedBy != me && call.ConversationId is { } cid
+                && await db.ConversationMembers.AnyAsync(m => m.ConversationId == cid && m.UserId == me && (m.MutedUntil == null || m.MutedUntil < now), CancellationToken.None))
+                push.SendToUsersInBackground([me], CallPush.Answered(call, cid), CallPush.RingTtlSeconds);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "收掉通话 {CallId} 的响铃通知失败", call.Id);
+        }
+
         return new JoinResponse(participant.Id, iceServers, CallDto.From(call));
     }
 
@@ -236,7 +252,7 @@ public sealed class CallService(
 
         if (call.AnsweredAt is null && call.StartedBy != me && await IsDirectAsync(call, ct))
         {
-            await EndCoreAsync(call, CallEndReason.Declined, DateTimeOffset.UtcNow, ct);
+            await completion.EndAsync(call, CallEndReason.Declined, DateTimeOffset.UtcNow, ct);
             return;
         }
         if (!call.DeclinedUserIds.Contains(me))
@@ -244,10 +260,20 @@ public sealed class CallService(
             call.DeclinedUserIds.Add(me);
             await db.SaveChangesAsync(ct);
         }
-        await (await AudienceAsync(call, ct)).SendAsync(ChatEvents.CallDeclined, new CallDeclinedDto(call.Id, me), ct);
+        if (await CommittedAudienceAsync(call) is { } audience)
+            await SendCommittedAsync(audience, call.Id, ChatEvents.CallDeclined, new CallDeclinedDto(call.Id, me));
         // 群聊里拒接：自己其它设备上还在响的通知收掉
         if (call.ConversationId is { } cid)
-            push.SendToUsersInBackground([me], CallPush.Closed(call, cid, "已拒绝"), CallPush.RingTtlSeconds);
+        {
+            try
+            {
+                push.SendToUsersInBackground([me], CallPush.Closed(call, cid, "已拒绝"), CallPush.RingTtlSeconds);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "收掉通话 {CallId} 的响铃通知失败", call.Id);
+            }
+        }
     }
 
     /// <summary>离开。带 participantId 时只离开这台设备（别的设备上的同一个人不受影响）；不带时离开这个人的所有设备（旧客户端）。</summary>
@@ -285,7 +311,7 @@ public sealed class CallService(
         }
         if (call.StartedBy != me && role != UserRole.Admin) throw ApiException.Forbidden("只有发起人或管理员可以结束通话");
         if (ifUnanswered && (call.AnsweredAt is not null || call.Participants.Any(p => p.LeftAt == null && p.UserId == me))) return;
-        await EndCoreAsync(call, call.AnsweredAt is null ? CallEndReason.Cancelled : CallEndReason.Completed, now, ct);
+        await completion.EndAsync(call, call.AnsweredAt is null ? CallEndReason.Cancelled : CallEndReason.Completed, now, ct);
     }
 
     // ---------------------------------------------------------------- 媒体：发布 / 取消发布 / 订阅
@@ -333,11 +359,13 @@ public sealed class CallService(
         if (camChanged) current.CamOn = true;
         await db.SaveChangesAsync(ct);
 
-        var audience = await AudienceAsync(call, ct);
-        foreach (var t in ok)
-            await audience.SendAsync(ChatEvents.TrackPublished, new TrackEventDto(call.Id, current.Id, t.Name, t.Input.Kind), ct);
-        // 发布视频即视为开了摄像头：别人在加入快照里看到的可能还是旧状态，要单独广播
-        if (camChanged) await audience.SendAsync(ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)), ct);
+        if (await CommittedAudienceAsync(call) is { } audience)
+        {
+            foreach (var t in ok)
+                await SendCommittedAsync(audience, call.Id, ChatEvents.TrackPublished, new TrackEventDto(call.Id, current.Id, t.Name, t.Input.Kind));
+            // 发布视频即视为开了摄像头：别人在加入快照里看到的可能还是旧状态，要单独广播
+            if (camChanged) await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
+        }
         // 部分失败也把 answer 交回去：浏览器要靠它回到 stable，没成功的轨道由前端决定重试
         return new PublishResponse(cf.SessionDescription, ok.Select(t => new PublishedTrackDto(t.Input.Mid, t.Name, t.Input.Kind)).ToList());
     }
@@ -365,18 +393,17 @@ public sealed class CallService(
             var closed = current.Tracks.Where(t => t.UnpublishedAt == null && names.Contains(t.TrackName)).ToList();
             foreach (var t in closed)
             {
-                AccrueEgress(call, current, t, now);
+                CallParticipantDeparture.AccrueEgress(call, current, t, now);
                 t.UnpublishedAt = now;
             }
             var camChanged = closed.Any(t => t.Kind == TrackKind.Video) && current.CamOn;
             if (camChanged) current.CamOn = false;
             await db.SaveChangesAsync(ct);
-            if (call.EndedAt is null && current.LeftAt is null)
+            if (call.EndedAt is null && current.LeftAt is null && await CommittedAudienceAsync(call) is { } audience)
             {
-                var audience = await AudienceAsync(call, ct);
                 foreach (var t in closed)
-                    await audience.SendAsync(ChatEvents.TrackUnpublished, new TrackEventDto(call.Id, current.Id, t.TrackName, t.Kind), ct);
-                if (camChanged) await audience.SendAsync(ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)), ct);
+                    await SendCommittedAsync(audience, call.Id, ChatEvents.TrackUnpublished, new TrackEventDto(call.Id, current.Id, t.TrackName, t.Kind));
+                if (camChanged) await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
             }
         }
         return new UnpublishResponse(cf.SessionDescription);
@@ -466,8 +493,8 @@ public sealed class CallService(
         p.MicOn = req.MicOn;
         p.CamOn = req.CamOn;
         await db.SaveChangesAsync(ct);
-        var call = await db.CallSessions.AsNoTracking().FirstAsync(c => c.Id == callId, ct);
-        await (await AudienceAsync(call, ct)).SendAsync(ChatEvents.ParticipantUpdated, new ParticipantEventDto(callId, ParticipantDto.From(p)), ct);
+        if (await CommittedAudienceAsync(callId) is { } audience)
+            await SendCommittedAsync(audience, callId, ChatEvents.ParticipantUpdated, new ParticipantEventDto(callId, ParticipantDto.From(p)));
     }
 
     /// <summary>
@@ -513,7 +540,7 @@ public sealed class CallService(
                 if (call is null || call.EndedAt is not null) continue;
                 if (call.RoomSlug is null && call.AnsweredAt is null && call.StartedAt < ringCutoff)
                 {
-                    await EndCoreAsync(call, CallEndReason.Missed, now, ct);
+                    await completion.EndAsync(call, CallEndReason.Missed, now, ct);
                     handled++;
                     continue;
                 }
@@ -550,7 +577,8 @@ public sealed class CallService(
     private static ApiException Gone(string title) => new(410, title);
     private static ApiException NotConfigured() => new(503, "通话服务未配置", "管理员需要在部署配置里填写 Cloudflare Realtime 的 App ID 与 App Secret");
 
-    private static int ActiveUsers(CallSession call) => call.Participants.Where(p => p.LeftAt == null).Select(p => p.UserId).Distinct().Count();
+    private static int ActiveUsers(IEnumerable<CallParticipant> participants)
+        => participants.Where(p => p.LeftAt == null).Select(p => p.UserId).Distinct().Count();
 
     private static void ValidateSdp(SessionDescription? sd, string type)
     {
@@ -567,14 +595,6 @@ public sealed class CallService(
 
     private async Task<bool> IsDirectAsync(CallSession call, CancellationToken ct)
         => call.ConversationId is { } cid && await db.Conversations.AnyAsync(c => c.Id == cid && c.Type == ConversationType.Direct, ct);
-
-    /// <summary>事件发给谁：会话里的通话发给全体会话成员（没进通话的也要看到"通话进行中"）；会议室发给全家。</summary>
-    private async Task<IClientProxy> AudienceAsync(CallSession call, CancellationToken ct)
-    {
-        if (call.ConversationId is not { } cid) return hub.Clients.All;
-        var members = await db.ConversationMembers.Where(m => m.ConversationId == cid).Select(m => m.UserId).ToListAsync(ct);
-        return hub.Clients.Groups(members.Select(ChatEvents.UserGroup).ToList());
-    }
 
     /// <summary>
     /// 这台设备在通话里的身份。带 participantId 时严格按它找（旧设备的迟到请求不会落到新设备的会话上）；
@@ -646,117 +666,64 @@ public sealed class CallService(
     /// </summary>
     private void Cleanup(List<CallCleanup> items) => cleanupQueue.Enqueue(items);
 
-    /// <summary>标记离开：轨道一并下线，用量记账，Cloudflare 侧待关闭的轨道记进 cleanup。</summary>
-    private static void MarkLeft(CallSession call, CallParticipant p, DateTimeOffset now, List<CallCleanup> cleanup)
-    {
-        if (p.LeftAt is not null) return;
-        var open = p.Tracks.Where(t => t.UnpublishedAt == null).ToList();
-        foreach (var t in open)
-        {
-            AccrueEgress(call, p, t, now);
-            t.UnpublishedAt = now;
-        }
-        p.LeftAt = now;
-        if (p.CfSessionId is not null && open.Count > 0) cleanup.Add(new CallCleanup(p.CfSessionId, open.Select(t => t.Mid).ToList()));
-        // 订阅会话里拉着的别人的轨道也要关：被顶掉 / 超时的设备如果还连着，否则会一直收到大家的音视频
-        if (p.CfPullSessionId is not null && p.PulledMids.Count > 0) cleanup.Add(new CallCleanup(p.CfPullSessionId, p.PulledMids.Distinct().ToList()));
-    }
-
-    /// <summary>
-    /// 出站流量估算：一条轨道下线时，按"时长 × 码率 × 当时在场的其他人数"累加。
-    /// 只是量级估计（Cloudflare 按出站字节计费，前 1 TB 免费），实际以 Cloudflare 控制台为准。
-    /// </summary>
-    private static void AccrueEgress(CallSession call, CallParticipant owner, CallTrack track, DateTimeOffset now)
-    {
-        // 同一次操作里一起离开的人（LeftAt == now）在这条轨道的整个时长里都在接收
-        var receivers = call.Participants.Where(p => (p.LeftAt == null || p.LeftAt >= now) && p.UserId != owner.UserId).Select(p => p.UserId).Distinct().Count();
-        var seconds = Math.Max(0, (now - track.PublishedAt).TotalSeconds);
-        var bitsPerSecond = track.Kind switch { TrackKind.Audio => 32_000, TrackKind.Video => 1_000_000, _ => 1_200_000 };
-        call.EgressBytesEstimate += (long)(seconds * bitsPerSecond / 8 * receivers);
-    }
-
     private async Task LeaveCoreAsync(CallSession call, List<CallParticipant> leaving, string reason, DateTimeOffset now, CancellationToken ct)
     {
-        var cleanup = new List<CallCleanup>();
-        foreach (var p in leaving) MarkLeft(call, p, now, cleanup);
-
         if (call.RoomSlug is null)
         {
-            var active = ActiveUsers(call);
+            var active = ActiveUsers(call.Participants.Except(leaving));
             CallEndReason? end = null;
             if (call.AnsweredAt is null) end = active == 0 ? CallEndReason.Cancelled : null;
             // 单聊里一方挂断就结束；群聊等最后一个人离开
             else if (await IsDirectAsync(call, ct) ? active < 2 : active == 0) end = CallEndReason.Completed;
             if (end is { } r)
             {
-                await EndCoreAsync(call, r, now, ct, cleanup);
+                await completion.EndAsync(call, r, now, ct);
                 return;
             }
         }
 
+        var cleanup = new List<CallCleanup>();
+        foreach (var p in leaving) CallParticipantDeparture.MarkLeft(call, p, now, cleanup);
         await db.SaveChangesAsync(ct);
-        var audience = await AudienceAsync(call, ct);
-        foreach (var p in leaving)
-            await audience.SendAsync(ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, p.Id, p.UserId, reason), ct);
+        // 已经提交：清理先入队，再广播（见 JoinAsync）
         Cleanup(cleanup);
+        if (await CommittedAudienceAsync(call) is not { } audience) return;
+        foreach (var p in leaving)
+            await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, p.Id, p.UserId, reason));
     }
 
-    /// <summary>结束通话：所有人离开、写通话记录消息、广播、未接时给没接的人补一条"未接来电"推送。</summary>
-    private async Task EndCoreAsync(CallSession call, CallEndReason reason, DateTimeOffset now, CancellationToken ct, List<CallCleanup>? cleanup = null)
+    private Task<Func<IClientProxy>?> CommittedAudienceAsync(CallSession call) => CommittedAudienceAsync(call.Id, call);
+
+    /// <summary>已提交的通话变更通知全体会话成员，会议室变更通知全家。</summary>
+    private async Task<Func<IClientProxy>?> CommittedAudienceAsync(Guid callId, CallSession? call = null)
     {
-        cleanup ??= [];
-        foreach (var p in call.Participants.Where(p => p.LeftAt == null).ToList()) MarkLeft(call, p, now, cleanup);
-        call.EndedAt = now;
-        call.EndReason = reason;
-        await db.SaveChangesAsync(ct);
-
-        var audience = await AudienceAsync(call, ct);
-        var dto = CallDto.From(call);
-        await audience.SendAsync(ChatEvents.CallUpdated, dto, ct);
-
-        if (call.ConversationId is { } cid)
+        try
         {
-            var joined = dto.JoinedUserIds;
-            var duration = call.AnsweredAt is { } answered ? Math.Max(0, (int)(now - answered).TotalSeconds) : 0;
-            var payload = JsonSerializer.Serialize(new CallMessagePayload(call.Id, call.Type, reason, duration, joined), PayloadJson);
-            var (message, created) = await messages.AddServerMessageAsync(cid, call.StartedBy, call.Id, MessageType.Call, CallPush.Summary(call.Type, reason, duration), payload, ct);
-            if (created)
-            {
-                // 按用户组发（不走会话组）：刚建的单聊里，对方的连接可能还没进会话组
-                await audience.SendAsync(ChatEvents.MessageReceived, MessageDto.From(message), ct);
-                // 参加了通话的人不算未读：之前都读完了的，已读位置顺延到这条记录
-                var caughtUp = await db.ConversationMembers
-                    .Where(m => m.ConversationId == cid && joined.Contains(m.UserId) && m.LastReadSeq == message.Seq - 1)
-                    .Select(m => m.UserId).ToListAsync(ct);
-                if (caughtUp.Count > 0)
-                {
-                    await db.ConversationMembers
-                        .Where(m => m.ConversationId == cid && caughtUp.Contains(m.UserId) && m.LastReadSeq == message.Seq - 1)
-                        .ExecuteUpdateAsync(s => s.SetProperty(m => m.LastReadSeq, message.Seq), ct);
-                    foreach (var userId in caughtUp)
-                        await hub.Clients.Group(ChatEvents.UserGroup(userId)).SendAsync(ChatEvents.ReadReceipt, new ReadReceiptDto(cid, userId, message.Seq), ct);
-                }
-            }
-
-            // 响过铃却没进来的人：未接 / 取消换成"未接来电"；接通后结束、被拒接时把还挂着的响铃通知收掉
-            var rung = await db.ConversationMembers
-                .Where(m => m.ConversationId == cid && m.UserId != call.StartedBy && !joined.Contains(m.UserId) && (m.MutedUntil == null || m.MutedUntil < now))
-                .Select(m => m.UserId).ToListAsync(ct);
-            if (rung.Count > 0)
-            {
-                if (reason is CallEndReason.Missed or CallEndReason.Cancelled)
-                {
-                    var conv = await db.Conversations.AsNoTracking().FirstAsync(c => c.Id == cid, ct);
-                    var caller = await db.Users.AsNoTracking().FirstAsync(u => u.Id == call.StartedBy, ct);
-                    push.SendToUsersInBackground(rung, CallPush.Missed(call, conv, caller.DisplayName), PushSender.DefaultTtlSeconds);
-                }
-                else
-                {
-                    push.SendToUsersInBackground(rung, CallPush.Closed(call, cid, "通话已结束"), CallPush.RingTtlSeconds);
-                }
-            }
+            call ??= await db.CallSessions.AsNoTracking().FirstAsync(c => c.Id == callId, CancellationToken.None);
+            if (call.ConversationId is not { } cid) return () => hub.Clients.All;
+            var members = await db.ConversationMembers.Where(m => m.ConversationId == cid)
+                .Select(m => m.UserId).ToListAsync(CancellationToken.None);
+            var groups = members.Select(ChatEvents.UserGroup).ToList();
+            return () => hub.Clients.Groups(groups);
         }
-        Cleanup(cleanup);
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "通话 {CallId} 查不到广播对象，这次的事件没有发出", callId);
+            return null;
+        }
+    }
+
+    /// <summary>已提交的变更逐条广播：不跟随请求取消，单条失败记日志后继续发其余的。</summary>
+    private async Task SendCommittedAsync(Func<IClientProxy> audience, Guid callId, string eventName, object payload)
+    {
+        try
+        {
+            await audience().SendAsync(eventName, payload, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "通话 {CallId} 广播 {EventName} 失败", callId, eventName);
+        }
     }
 }
 

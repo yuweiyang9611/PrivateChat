@@ -46,6 +46,8 @@ const ctl = vi.hoisted(() => ({
   starts: [] as [string, string][],
   sessions: [] as unknown[],
   publishErrors: [] as number[],
+  /** 建媒体连接时浏览器直接抛错（RTCPeerConnection 构造失败） */
+  sessionError: false,
   micError: null as string | null,
   camError: null as string | null,
   tracks: [] as unknown[],
@@ -55,7 +57,7 @@ const ctl = vi.hoisted(() => ({
   createdConversations: [] as unknown[],
   uploadsUnfinished: 0,
   /** 每个用例建的 store：用例结束时挂断，免得它们还挂在 document / 定时器上影响后面的用例 */
-  stores: [] as { current: unknown; hangup(): Promise<void> }[],
+  stores: [] as { current: unknown; hangup(): Promise<void>; $dispose(): void }[],
 }))
 
 vi.mock('@/realtime/connection', async () => {
@@ -99,6 +101,7 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
     subscriptions: Ref[] = []
     closed = false
     constructor(ice: unknown, _signaling: unknown, handlers: Handlers) {
+      if (ctl.sessionError) throw new Error('RTCPeerConnection failed')
       this.ice = ice
       this.handlers = handlers
       ctl.sessions.push(this)
@@ -234,7 +237,7 @@ function incomingFromDad(id = 'call-1') {
   return c
 }
 
-async function boot() {
+async function setup() {
   vi.resetModules()
   const { createPinia, setActivePinia } = await import('pinia')
   setActivePinia(createPinia())
@@ -246,8 +249,13 @@ async function boot() {
   conversations.items = [{ id: CONV, type: 'Direct', title: null, avatarBlobId: null, lastSeq: 0, lastReadSeq: 0, unread: 0, mutedUntil: null, memberIds: [ME, DAD] }]
   const store = useCallsStore()
   ctl.stores.push(store)
-  await store.init()
   return { store, conversations }
+}
+
+async function boot() {
+  const app = await setup()
+  await app.store.init()
+  return app
 }
 
 const settle = (ms = 0) => new Promise((r) => setTimeout(r, ms))
@@ -260,14 +268,17 @@ beforeEach(() => {
     config: { enabled: true, ringSeconds: 60, heartbeatSeconds: 10 },
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
-    starts: [], sessions: [], publishErrors: [], micError: null, camError: null, tracks: [], ringtone: [], participantSeq: 0, supported: true,
+    starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, tracks: [], ringtone: [], participantSeq: 0, supported: true,
     createdConversations: [], uploadsUnfinished: 0,
   })
   localStorage.clear()
 })
 
 afterEach(async () => {
-  for (const s of ctl.stores.splice(0)) if (s.current) await s.hangup().catch(() => undefined)
+  for (const s of ctl.stores.splice(0)) {
+    if (s.current) await s.hangup().catch(() => undefined)
+    s.$dispose()
+  }
   vi.useRealTimers()
 })
 
@@ -342,6 +353,44 @@ describe('来电', () => {
     ctl.active = [c]
     await store.refresh()
     expect(store.incoming).toBeNull()
+  })
+
+  it('冷启动时先等配置的刷新可以应用后来才请求的通话和会议室快照', async () => {
+    const { store } = await setup()
+    expect(store.config).toBeNull()
+    const { callsApi } = await import('@/features/calls/api')
+    let releaseConfig!: (config: typeof ctl.config) => void
+    vi.spyOn(callsApi, 'config').mockImplementationOnce(() => new Promise(resolve => { releaseConfig = resolve }))
+
+    const waitingForConfig = store.refresh()
+    ctl.active = [call('old', { startedBy: ME })]
+    ctl.rooms = [call('old-room', { roomSlug: 'old-room' })]
+    await store.refresh()
+    expect(Object.keys(store.calls)).toEqual(['old', 'old-room'])
+
+    ctl.active = [call('new', { startedBy: ME })]
+    ctl.rooms = [call('new-room', { roomSlug: 'new-room' })]
+    releaseConfig(ctl.config)
+    await waitingForConfig
+    expect(Object.keys(store.calls)).toEqual(['new', 'new-room'])
+  })
+
+  it('两次刷新重叠、先发的后到：留着后发的那份结果，不被旧的盖回去', async () => {
+    const { store } = await boot()
+    const { callsApi } = await import('@/features/calls/api')
+    let late!: (calls: CallDto[]) => void
+    vi.spyOn(callsApi, 'active').mockImplementationOnce(() => new Promise((resolve) => { late = resolve }))
+    const older = store.refresh()
+    ctl.active = [call('newer', { startedBy: ME })]
+    await store.refresh()
+    expect(Object.keys(store.calls)).toEqual(['newer'])
+
+    // 先发的那次这时才回来：它看到的是更早的情况（有一通响着的来电，后来已经没了）
+    late([incomingFromDad('older')])
+    await older
+    expect(Object.keys(store.calls)).toEqual(['newer'])
+    expect(store.incoming).toBeNull()
+    expect(ctl.ringtone).toEqual([])
   })
 
   it('在另一台设备上接听或拒接了，这边不再响', async () => {
@@ -504,6 +553,43 @@ describe('接听与通话中', () => {
     expect(tracks().every((t) => t.stopped)).toBe(true)
   })
 
+  it('加入之后建不出媒体连接：停采集和心跳、退出通话并告诉服务器离开，之后还能再进', async () => {
+    vi.useFakeTimers()
+    const { store } = await boot()
+    const { callsApi } = await import('@/features/calls/api')
+    const leave = vi.spyOn(callsApi, 'leave')
+    store.onIncomingCall(incomingFromDad())
+    ctl.sessionError = true
+    expect(await store.accept()).toBe(false)
+
+    expect(ctl.joins).toEqual(['call-1'])
+    expect(leave.mock.calls).toEqual([['call-1', 'p-me-1']])
+    expect(store.current).toBeNull()
+    expect(store.entering).toBe(false)
+    expect(store.localVideo).toBeNull()
+    expect(tracks().map((t) => [t.label, t.stopped])).toEqual([['mic', true], ['camera-user', true]])
+    expect(store.notice).toMatchObject({ key: 'calls.startFailed', type: 'error' })
+    expect(ctl.ringtone.at(-1)).toBe('stop')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(ctl.heartbeats).toBe(0)
+
+    ctl.sessionError = false
+    expect(await store.join('call-1')).toBe(true)
+    expect(store.current).toMatchObject({ callId: 'call-1', participantId: 'p-me-2', phase: 'active' })
+  })
+
+  it('这次新建的通话加入后建不出媒体连接：取消掉，对方不会空响', async () => {
+    const { store } = await boot()
+    ctl.sessionError = true
+    expect(await store.startCall(CONV, 'Audio')).toBe(false)
+    await settle()
+    expect(ctl.leaves).toEqual(['call-new'])
+    expect(ctl.ends).toEqual(['call-new?ifUnanswered'])
+    expect(store.current).toBeNull()
+    expect(store.busy).toBe(false)
+    expect(ctl.ringtone.at(-1)).toBe('stop')
+  })
+
   it('不支持（局域网 http）或没配置时不发起', async () => {
     const { store } = await boot()
     ctl.supported = false
@@ -576,6 +662,22 @@ describe('呼出', () => {
     expect(lastSession().closed).toBe(true)
     expect(tracks().every((t) => t.stopped)).toBe(true)
     expect(ctl.ringtone.at(-1)).toBe('stop')
+  })
+
+  it('有未完成上传时等到 pagehide 才离开；往返缓存恢复后可再次发送离开通知', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    ctl.uploadsUnfinished = 1
+    window.dispatchEvent(new Event('beforeunload'))
+    expect(ctl.leaves).toEqual([])
+    window.dispatchEvent(new Event('pagehide'))
+    expect(ctl.leaves).toEqual(['call-new'])
+
+    ctl.uploadsUnfinished = 0
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    window.dispatchEvent(new Event('beforeunload'))
+    window.dispatchEvent(new Event('pagehide'))
+    expect(ctl.leaves).toEqual(['call-new', 'call-new'])
   })
 
   it('通话中又来电话：接听会先挂断当前这通', async () => {
@@ -727,6 +829,57 @@ describe('开关', () => {
     await store.toggleCam()
     expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio', 'Video'])
     expect(store.current?.camOn).toBe(true)
+  })
+
+  it('开摄像头被服务器拒绝（连接还在）：关掉摄像头、撤回本地状态并提示，不上报"摄像头开着"', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    ctl.publishErrors = [409]
+    await store.toggleCam()
+    expect(tracks().find((t) => t.label === 'camera-user')!.stopped).toBe(true)
+    expect(store.current).toMatchObject({ camOn: false, phase: 'outgoing' })
+    expect(store.localVideo).toBeNull()
+    expect(store.camBusy).toBe(false)
+    expect(store.notice).toMatchObject({ key: 'calls.camFailed', type: 'warning' })
+    expect(ctl.states.filter(([, , camOn]) => camOn)).toEqual([])
+    // 连接没问题，不重连
+    expect(sessions()).toHaveLength(1)
+    expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio'])
+
+    // 再点一次照常能开
+    await store.toggleCam()
+    expect(store.current?.camOn).toBe(true)
+    expect(store.localVideo).toMatchObject({ label: 'camera-user', stopped: false })
+    expect(ctl.states.at(-1)).toEqual(['call-new', true, true])
+  })
+
+  it('开着摄像头换源失败（连接还在）：同样撤回，发布的仍是占位画面', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleCam()
+    const s = lastSession()
+    vi.spyOn(s, 'replaceTrack').mockRejectedValueOnce(new Error('InvalidModificationError'))
+    await store.toggleCam()
+    expect(tracks().filter((t) => t.label === 'camera-user').every((t) => t.stopped)).toBe(true)
+    expect(store.current?.camOn).toBe(false)
+    expect(store.localVideo).toBeNull()
+    expect(store.notice?.key).toBe('calls.camFailed')
+    expect(tracks().find((t) => t.label === 'placeholder')!.stopped).toBe(false)
+    expect(ctl.states.at(-1)).toEqual(['call-new', true, false])
+  })
+
+  it('开摄像头时连接断了：不撤回，重连后带着摄像头重新发布', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    ctl.publishErrors = [502]
+    await store.toggleCam()
+    await settle(5)
+    expect(sessions()).toHaveLength(2)
+    expect(store.current?.camOn).toBe(true)
+    const camera = tracks().find((t) => t.label === 'camera-user')!
+    expect(camera.stopped).toBe(false)
+    expect(store.localVideo).toBe(camera)
+    expect(lastSession().published.map((p) => [p.kind, p.track])).toContainEqual(['Video', camera])
   })
 
   it('共享屏幕：发布第三条轨道；点浏览器自带的"停止共享"也会取消发布', async () => {

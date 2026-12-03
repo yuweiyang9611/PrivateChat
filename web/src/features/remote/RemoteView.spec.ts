@@ -4,9 +4,12 @@ import { expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 import { DesktopKind, DesktopReason, Features, FrameType, StatusCode, type DesktopState } from './protocol'
 import type { RemoteClientEvents } from './RemoteClient'
+import { telemetryApi } from './telemetryApi'
+import { ViewerTelemetry } from './viewerTelemetry'
 import RemoteView from './RemoteView.vue'
 
 let events: RemoteClientEvents
+let clientTelemetry: ViewerTelemetry
 const send = vi.fn()
 const selectMonitor = vi.fn()
 const setAudio = vi.fn((on: boolean) => events.audio(on ? 'playing' : 'off'))
@@ -24,7 +27,12 @@ vi.mock('./RemoteAudio', () => ({ audioSupported: () => true }))
 vi.mock('./RemoteClient', () => ({
   webCodecsSupported: () => true,
   RemoteClient: class {
-    constructor(_id: string, _canvas: HTMLCanvasElement, on: RemoteClientEvents) { events = on }
+    private readonly data: ViewerTelemetry
+    constructor(_id: string, _canvas: HTMLCanvasElement, on: RemoteClientEvents, data: ViewerTelemetry) {
+      events = on
+      this.data = data
+      clientTelemetry = data
+    }
     connect() { events.state('streaming') }
     selectMonitor = selectMonitor
     send = send
@@ -32,9 +40,47 @@ vi.mock('./RemoteClient', () => ({
     setVideo() {}
     setTransport() {}
     resumeAudio() {}
-    close() {}
+    close() { this.data.stop(performance.now()) }
   },
 }))
+
+it('刷新后接着累计遥测，定时报中途汇总；关闭客户端后报最后一份并收掉页面监听', async () => {
+  vi.useFakeTimers()
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const viewer = vi.spyOn(telemetryApi, 'viewer').mockResolvedValue(true)
+  const savedKey = 'remote.telemetry.demo'
+  const previous = new ViewerTelemetry()
+  previous.keyFrameRequest(0)
+  sessionStorage.setItem(savedKey, JSON.stringify(previous.save(0)))
+  try {
+    app.mount(root)
+    await nextTick()
+    expect(sessionStorage.getItem(savedKey)).toBeNull()
+    const stopped = vi.spyOn(clientTelemetry, 'stop')
+    clientTelemetry.update(performance.now(), { visible: true, connected: true, line: 'relay' })
+    clientTelemetry.keyFrameRequest(performance.now())
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, keyFrameRequests: 2 }), false)
+
+    window.dispatchEvent(new Event('pagehide'))
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false }), true)
+    expect(JSON.parse(sessionStorage.getItem(savedKey)!)).toMatchObject({ keyFrameRequests: 2 })
+    app.unmount()
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: true, keyFrameRequests: 2 }), true)
+    expect(stopped.mock.invocationCallOrder[0]!).toBeLessThan(viewer.mock.invocationCallOrder.at(-1)!)
+
+    window.dispatchEvent(new Event('pagehide'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(viewer).toHaveBeenCalledTimes(3)
+  } finally {
+    if (root.childNodes.length) app.unmount()
+    root.remove()
+    sessionStorage.removeItem(savedKey)
+    viewer.mockRestore()
+    vi.useRealTimers()
+  }
+})
 
 it('安全桌面上暂停正在排队和新来的输入，仍可静音、结束，普通桌面回来后才恢复输入', async () => {
   const root = document.body.appendChild(document.createElement('div'))
@@ -381,6 +427,7 @@ it('UAC 提示上输入文字的框也不显示打的字；换了界面、关上
     await nextTick()
     await nextTick()
     expect(input()?.type).toBe('password')
+    expect(document.activeElement).toBe(input())
     input()!.value = '管理员密码'
     input()!.dispatchEvent(new Event('input'))
     await nextTick()

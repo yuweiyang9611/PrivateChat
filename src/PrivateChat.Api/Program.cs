@@ -8,6 +8,7 @@ using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Auth;
 using PrivateChat.Api.Features.Blobs;
 using PrivateChat.Api.Features.Drive;
+using PrivateChat.Api.Features.Family;
 using PrivateChat.Api.Features.Moments;
 using PrivateChat.Api.Features.Calls;
 using PrivateChat.Api.Features.Chat;
@@ -17,6 +18,7 @@ using PrivateChat.Api.Features.Search;
 using PrivateChat.Api.Infrastructure;
 using PrivateChat.Api.Infrastructure.Blobs;
 using PrivateChat.Api.Infrastructure.Keys;
+using PrivateChat.Api.Infrastructure.Realtime;
 using Scalar.AspNetCore;
 using Serilog;
 
@@ -62,6 +64,7 @@ builder.Services.AddSingleton<IAccessKeyProvider>(sp => sp.GetRequiredService<Jw
 builder.Services.AddSingleton<CloudflareAccessTokenValidator>();
 builder.Services.AddSingleton<DeviceTokenService>();
 builder.Services.AddScoped<UserProvisioningService>();
+builder.Services.AddScoped<FamilyService>();
 
 builder.Services.AddAuthentication(AuthSchemes.Smart)
     .AddPolicyScheme(AuthSchemes.Smart, "Smart", o => o.ForwardDefaultSelector = ctx =>
@@ -133,6 +136,8 @@ builder.Services.AddSingleton<PushService>();
 builder.Services.AddHostedService<PushWorker>();
 builder.Services.AddSingleton<CallLocks>();
 builder.Services.AddScoped<CallService>();
+builder.Services.AddScoped<CallCompletion>();
+builder.Services.AddScoped<CallCompletionEvents>();
 builder.Services.AddHostedService<CallMaintenanceWorker>();
 builder.Services.AddSingleton<AgentRegistry>();
 builder.Services.AddSingleton<RemoteRelay>();

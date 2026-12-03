@@ -1023,7 +1023,7 @@ public class RemoteTests
         => [.. app.Realtime.CallsTo("/tracks/new").Select(c => c.Path.Split('/')[^3]).Distinct()];
 
     private static Task CleanedUpAsync(ApiFactory app)
-        => EventuallyAsync(() => app.Services.GetRequiredService<Features.Calls.CallCleanupQueue>().Pending == 0, "Cloudflare 那边的轨道关完");
+        => EventuallyAsync(() => app.Services.GetRequiredService<Infrastructure.Realtime.CallCleanupQueue>().Pending == 0, "Cloudflare 那边的轨道关完");
 
     private static async Task<(Agent Agent, AgentHubClient Hub, RemoteSessionDto Session)> ActiveSessionAsync(Ctx x)
     {

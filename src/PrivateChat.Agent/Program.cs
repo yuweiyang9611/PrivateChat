@@ -18,7 +18,7 @@ namespace PrivateChat.Agent;
 ///                          wait = 同意窗口一直挂着没人点，直到请求被取消或超时）
 /// PrivateChat.Agent.exe --selftest [out.h264] [--capture dxgi|gdi|pattern] [--encoder auto|hardware|software]
 ///                          编码器 / 截屏自检：打印用了哪个编码器、哪种截屏和每帧耗时（见 SelfTest）
-/// PrivateChat.Agent.exe --secure-desktop-test   锁屏 / UAC 实验：要管理员，临时装个服务看看以 SYSTEM 能不能截、点 UAC 提示和锁屏（见 Diagnostics/SecureDesktopTest）
+/// PrivateChat.Agent.exe --secure-desktop-test   锁屏 / UAC 实验（仅 Debug 构建包含）：要管理员，临时装个服务看看以 SYSTEM 能不能截、点 UAC 提示和锁屏（见 Diagnostics/SecureDesktopTest）
 /// PrivateChat.Agent.exe --probe-hardware OUT.json   探测显卡、编码器、截屏，结果写进 OUT.json 后退出（遥测用：Agent 连上服务器后
 ///                          自己在子进程里跑，见 Telemetry/HardwareTelemetry；也可以手动跑来看）。远程只用这里验证过的桌面复制和硬件编码器
 /// 环境变量：
@@ -55,11 +55,13 @@ internal static class Program
         // 锁屏 / UAC 实验（Diagnostics/SecureDesktopTest）：窗口、临时服务、服务起的子进程
         switch (args)
         {
+#if DEBUG
             case ["--secure-desktop-test", ..]:
                 return Diagnostics.SecureDesktopTest.Launch(args);
             case [] when Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "").Contains("DesktopTest", StringComparison.OrdinalIgnoreCase):
                 // 给测试电脑的那份改名叫 PrivateChatDesktopTest.exe：双击就是实验，不会变成普通的远程协助程序
                 return Diagnostics.SecureDesktopTest.Launch(["--secure-desktop-test"]);
+#endif
             // 装成系统服务后的几种进程（Service/）：服务本身、每次远程的工作进程、登录用户的界面进程、换版本
             case ["--service", ..]:
                 SetProcessDpiAwarenessContext(-4);
@@ -107,6 +109,7 @@ internal static class Program
                     Console.WriteLine($"签名无效：{ex.Message}");
                     return 1;
                 }
+#if DEBUG
             case ["--secure-desktop-test-dry", var dryReport, ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Diagnostics.SecureDesktopTest.Dry(dryReport);
@@ -118,6 +121,12 @@ internal static class Program
             case ["--secure-desktop-test-helper", var pipe, var servicePid, var report, ..]:
                 SetProcessDpiAwarenessContext(-4);
                 return Diagnostics.SecureDesktopTest.Helper(pipe, int.Parse(servicePid), report);
+#else
+            case [] when Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "").Contains("DesktopTest", StringComparison.OrdinalIgnoreCase):
+            case ["--secure-desktop-test" or "--secure-desktop-test-dry" or "--secure-desktop-test-service"
+                or "--secure-desktop-test-worker" or "--secure-desktop-test-helper", ..]:
+                return Service.InstallerExit.Usage;
+#endif
         }
 
         // 探测子进程：不要界面、不要单实例锁、不写日志，做完就退出

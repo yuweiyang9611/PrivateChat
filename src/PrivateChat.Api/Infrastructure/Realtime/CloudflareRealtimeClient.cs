@@ -3,9 +3,8 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Options;
-using PrivateChat.Api.Infrastructure;
 
-namespace PrivateChat.Api.Features.Calls;
+namespace PrivateChat.Api.Infrastructure.Realtime;
 
 // ---- Cloudflare Realtime SFU / TURN 的请求与响应形状 ----
 // 对照官方 OpenAPI（developers.cloudflare.com/realtime/static/realtime-api-2024-05-21.yaml）与

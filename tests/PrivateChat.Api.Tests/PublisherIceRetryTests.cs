@@ -1,5 +1,5 @@
 using PrivateChat.Agent.Realtime;
-using PrivateChat.Api.Features.Calls;
+using PrivateChat.Api.Infrastructure.Realtime;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Tests;

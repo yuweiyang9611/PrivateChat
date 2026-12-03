@@ -1,5 +1,5 @@
 import { api } from '@/api/client'
-import { unwrap } from '@/stores/remote'
+import { unwrap } from './api'
 import type { DeviceTelemetryDto, ViewerSessionTelemetry } from './telemetry'
 
 type Result<T> = { data?: T; error?: unknown; response: Response }

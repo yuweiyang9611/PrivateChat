@@ -13,7 +13,7 @@
     <RootNamespace>PrivateChat.Agent</RootNamespace>
     <AssemblyName>PrivateChat.Agent</AssemblyName>
     <Product>PrivateChat 远程协助</Product>
-    <Version>0.8.16</Version>
+    <Version>0.8.17</Version>
   </PropertyGroup>
 
   <!-- 发布：dotnet publish -c Release -r win-x64 → 单个 exe，自带运行时 -->
@@ -33,6 +33,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="Diagnostics\SecureDesktopTest*.cs" Condition="'$(Configuration)' == 'Release'" />
+    <ProjectReference Include="..\PrivateChat.Agent.Core\PrivateChat.Agent.Core.csproj" />
     <ProjectReference Include="..\PrivateChat.Contracts\PrivateChat.Contracts.csproj" />
   </ItemGroup>
 </Project>

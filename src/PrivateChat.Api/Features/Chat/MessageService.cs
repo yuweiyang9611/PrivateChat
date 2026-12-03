@@ -1,5 +1,7 @@
-using Microsoft.EntityFrameworkCore.Storage;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Infrastructure;
 
@@ -68,29 +70,40 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
 
     /// <summary>
     /// 服务端生成的消息（通话记录、系统提示）：不校验成员身份与内容，按 (sender, clientMessageId) 幂等。
-    /// 调用方负责广播；不触发新消息推送。
+    /// 参与调用方的事务；没有现有事务时自行提交。调用方负责广播；不触发新消息推送。
     /// </summary>
     public async Task<(Message Message, bool Created)> AddServerMessageAsync(Guid conversationId, Guid senderId, Guid clientMessageId, MessageType type, string? body, string? payload, CancellationToken ct)
     {
-        var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
-            .FirstOrDefaultAsync(m => m.SenderId == senderId && m.ClientMessageId == clientMessageId, ct);
-        if (existing is not null) return (existing, false);
+        await using var ownedTransaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
+        // 先取得分配 seq 用的行锁，让并发重试在查询幂等键时就能读到已提交的记录。
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM conversations WHERE id = {conversationId} FOR NO KEY UPDATE", ct);
+        var effectiveClientMessageId = clientMessageId;
+        while (true)
+        {
+            var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+                .FirstOrDefaultAsync(m => m.SenderId == senderId && m.ClientMessageId == effectiveClientMessageId, ct);
+            if (existing is null) break;
+            if (existing.ConversationId == conversationId && existing.Type == type) return (existing, false);
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+            // 普通消息也可占用这个键。每次从被占用的键派生下一个，重试时沿同一路径找回服务端消息。
+            var key = FormattableString.Invariant($"server-msg:{conversationId}:{senderId}:{(int)type}:{effectiveClientMessageId}");
+            effectiveClientMessageId = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(key)).AsSpan(0, 16));
+        }
+
         var seq = await NextSeqAsync(conversationId, ct);
         var message = new Message
         {
             ConversationId = conversationId,
             Seq = seq,
             SenderId = senderId,
-            ClientMessageId = clientMessageId,
+            ClientMessageId = effectiveClientMessageId,
             Type = type,
             Body = body,
             Payload = payload,
         };
         db.Messages.Add(message);
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(ct);
         return (message, true);
     }
 

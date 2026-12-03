@@ -1,0 +1,154 @@
+{
+  "agentToController": [
+    {
+      "name": "VideoConfig / 0.6", "hex": "0101800738041e02", "legacyLength": 8,
+      "frame": {"type": "config", "codec": 1, "width": 1920, "height": 1080, "fps": 30, "monitor": 2, "features": 0}
+    },
+    {
+      "name": "VideoConfig / features", "hex": "0101800738041e021b",
+      "frame": {"type": "config", "codec": 1, "width": 1920, "height": 1080, "fps": 30, "monitor": 2, "features": 27}
+    },
+    {
+      "name": "VideoFrame / key", "hex": "02c4d3e2f101000000016588",
+      "frame": {"type": "video", "timestamp": 4058174404, "key": true, "data": [0,0,0,1,101,136]}
+    },
+    {
+      "name": "VideoFrame / delta", "hex": "020403020100000001419a",
+      "frame": {"type": "video", "timestamp": 16909060, "key": false, "data": [0,0,1,65,154]}
+    },
+    {
+      "name": "Monitors", "hex": "040200800738040102000aa00500",
+      "frame": {"type": "monitors", "monitors": [{"index": 0, "width": 1920, "height": 1080, "primary": true}, {"index": 2, "width": 2560, "height": 1440, "primary": false}]}
+    },
+    {
+      "name": "Clipboard", "hex": "0541e4b8adf09f9982",
+      "frame": {"type": "clipboard", "text": "A中🙂"}
+    },
+    {
+      "name": "Stats / 0.6", "hex": "0615401f1e0901", "legacyLength": 7,
+      "frame": {"type": "stats", "fps": 21, "kbps": 8000, "cpu": 30, "rtt": 265, "target": 0, "max": 0, "captureMs": 0, "encodeMs": 0, "flags": 0}
+    },
+    {
+      "name": "Stats / 0.7", "hex": "0615401f1e0901a00fe02e", "legacyLength": 11,
+      "frame": {"type": "stats", "fps": 21, "kbps": 8000, "cpu": 30, "rtt": 265, "target": 4000, "max": 12000, "captureMs": 0, "encodeMs": 0, "flags": 0}
+    },
+    {
+      "name": "Stats / 0.8.6", "hex": "0615401f1e0901a00fe02e7d00c50106",
+      "frame": {"type": "stats", "fps": 21, "kbps": 8000, "cpu": 30, "rtt": 265, "target": 4000, "max": 12000, "captureMs": 12.5, "encodeMs": 45.3, "flags": 6}
+    },
+    {
+      "name": "Status", "hex": "0702e69a82e5819c",
+      "frame": {"type": "status", "code": 2, "message": "暂停"}
+    },
+    {
+      "name": "Audio", "hex": "08efcdab890102f8fffe",
+      "frame": {"type": "audio", "timestamp": 2309737967, "codec": 1, "channels": 2, "data": [248,255,254]}
+    },
+    {
+      "name": "Ping", "hex": "09efbeadde",
+      "frame": {"type": "ping", "sequence": 3735928559}
+    },
+    {
+      "name": "Transport", "hex": "0a02a972656c6179",
+      "frame": {"type": "transport", "state": 2, "generation": 169, "detail": "relay"}
+    },
+    {
+      "name": "Desktop", "hex": "0b3412011904fec001c0",
+      "frame": {"type": "desktop", "epoch": 4660, "kind": 1, "see": true, "operate": false, "sas": false, "fresh": true, "uac": true, "reason": 4, "fromTimestamp": 3221340414}
+    },
+    {
+      "name": "Desktop / normal", "hex": "0bcdab00070000000000",
+      "frame": {"type": "desktop", "epoch": 43981, "kind": 0, "see": true, "operate": true, "sas": true, "fresh": false, "uac": false, "reason": 0, "fromTimestamp": 0}
+    }
+  ],
+  "controllerToAgent": [
+    {
+      "name": "MouseMove", "hex": "100000803e0000403f",
+      "frame": {"type": "mouseMove", "x": 0.25, "y": 0.75}
+    },
+    {
+      "name": "MouseButton", "hex": "110201",
+      "frame": {"type": "mouseButton", "button": 2, "down": true}
+    },
+    {
+      "name": "Wheel", "hex": "1288ff2c01",
+      "frame": {"type": "wheel", "dx": -120, "dy": 300}
+    },
+    {
+      "name": "Key", "hex": "134be00000",
+      "frame": {"type": "key", "scanCode": 57419, "down": false, "modifiers": 0}
+    },
+    {
+      "name": "Key / Ctrl+Shift+A down", "hex": "131e000103", "agentReencodedHex": "131e000100",
+      "frame": {"type": "key", "scanCode": 30, "down": true, "modifiers": 3}
+    },
+    {
+      "name": "Key / Alt+Meta+ArrowLeft up", "hex": "134be0000c", "agentReencodedHex": "134be00000",
+      "frame": {"type": "key", "scanCode": 57419, "down": false, "modifiers": 12}
+    },
+    {
+      "name": "SelectMonitor", "hex": "1402",
+      "frame": {"type": "selectMonitor", "index": 2}
+    },
+    {
+      "name": "SetQuality", "hex": "1501",
+      "frame": {"type": "setQuality", "preset": 1}
+    },
+    {
+      "name": "RequestKeyFrame", "hex": "16",
+      "frame": {"type": "requestKeyFrame"}
+    },
+    {
+      "name": "SpecialKey", "hex": "1704",
+      "frame": {"type": "specialKey", "id": 4}
+    },
+    {
+      "name": "Text", "hex": "18e4b8adf09f9982",
+      "frame": {"type": "text", "value": "中🙂"}
+    },
+    {
+      "name": "Clipboard", "hex": "0541e4b8adf09f9982",
+      "frame": {"type": "clipboard", "value": "A中🙂"}
+    },
+    {
+      "name": "FrameAck", "hex": "19c4d3e2f1",
+      "frame": {"type": "frameAck", "timestampMs": 4058174404}
+    },
+    {
+      "name": "ReleaseAll", "hex": "1a",
+      "frame": {"type": "releaseAll"}
+    },
+    {
+      "name": "SetAudio", "hex": "1b01",
+      "frame": {"type": "setAudio", "on": true}
+    },
+    {
+      "name": "Pong", "hex": "1cefbeadde",
+      "frame": {"type": "pong", "sequence": 3735928559}
+    },
+    {
+      "name": "SetTransport", "hex": "1d01",
+      "frame": {"type": "setTransport", "transport": 1}
+    },
+    {
+      "name": "ReceiverReport", "hex": "1e190008072c01110c00",
+      "frame": {"type": "receiverReport", "lossPermille": 25, "receivedKbps": 1800, "jitterBufferMs": 300, "fps": 17, "rttMs": 12}
+    },
+    {
+      "name": "MaxFps", "hex": "1f15",
+      "frame": {"type": "maxFps", "fps": 21}
+    },
+    {
+      "name": "SetVideo", "hex": "2004000520030fd007",
+      "frame": {"type": "setVideo", "mode": 4, "maxWidth": 1280, "maxHeight": 800, "fps": 15, "maxKbps": 2000}
+    },
+    {
+      "name": "ViewerHello", "hex": "2103",
+      "frame": {"type": "viewerHello", "features": 3}
+    },
+    {
+      "name": "DesktopSeen", "hex": "22cdab",
+      "frame": {"type": "desktopSeen", "epoch": 43981}
+    }
+  ]
+}

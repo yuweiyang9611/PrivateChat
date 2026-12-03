@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PrivateChat.Contracts\PrivateChat.Contracts.csproj" />
+    <InternalsVisibleTo Include="PrivateChat.Agent" />
+    <InternalsVisibleTo Include="PrivateChat.Api.Tests" />
+  </ItemGroup>
+</Project>

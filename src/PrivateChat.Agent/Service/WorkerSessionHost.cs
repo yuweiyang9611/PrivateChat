@@ -19,7 +19,7 @@ internal sealed partial class WorkerSessionHost(
     Func<WorkerStart> startInfo,
     HelperBridgeUi ui,
     string logDir, SecureDesktopGrant initialGrant, uint? approvedConsole = null, Func<ConsoleLogin, Task<ConsoleLogin?>>? askConsole = null,
-    string? owner = null, ConsoleLogin? approvedLogin = null, Func<uint, ConsoleLogin>? consoleIdentity = null) : ISessionHost
+    string? owner = null, ConsoleLogin? approvedLogin = null, Func<uint, ConsoleLogin>? consoleIdentity = null) : ISecureDesktopAuthorityHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(20);
@@ -41,7 +41,9 @@ internal sealed partial class WorkerSessionHost(
     /// 调低这次远程的上限：服务手里的马上换成新的（批帧、Ctrl+Alt+Del、剪贴板马上按新的），版本号加一并马上告诉工作进程
     /// （它用上的比这个旧就先当暂停），再把新的上限送过去等它确认；没确认就结束这次远程。返回时工作进程已经用上了新的上限，或者这次远程结束了。
     /// </summary>
-    public async Task RestrictAsync(SecureDesktopGrant limit, bool mayEnd = true)
+    public Task RestrictAsync(SecureDesktopGrant limit) => RestrictAsync(limit, mayEnd: true);
+
+    private async Task RestrictAsync(SecureDesktopGrant limit, bool mayEnd)
     {
         PipePeer? peer;
         bool end;

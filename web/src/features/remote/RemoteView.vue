@@ -10,14 +10,14 @@ import { RemoteClient, webCodecsSupported, type AudioState, type LineProblem, ty
 import { realtimeSupported } from './RemoteRealtime'
 import { audioSupported } from './RemoteAudio'
 import {
-  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, DesktopReason, desktopKindName, desktopReasonName, encode, Features, legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint,
-  normalizeVideoSettings, Quality, scanCodeOf, SpecialKey, StatsFlags, StatusCode, utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, WheelAccumulator,
-  type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
+  CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, DesktopReason, desktopKindName, desktopReasonName, Features, legacyQualityOf,
+  normalizeVideoSettings, Quality, StatsFlags, StatusCode, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode,
+  type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
 import { formatKbps } from './format'
-import { ViewerTelemetry, viewerEnvironment } from './viewerTelemetry'
-import { requestedSessionRoute, requestTimeInDocument } from './viewerStartup'
-import { telemetryApi } from './telemetryApi'
+import { useRemoteInput } from './useRemoteInput'
+import { useViewerTelemetry } from './useViewerTelemetry'
+import { requestedSessionRoute } from './viewerStartup'
 
 const props = defineProps<{ id: string }>()
 const { t } = useI18n()
@@ -35,9 +35,6 @@ const video = ref<{ width: number; height: number; fps: number; monitor: number 
 const monitors = ref<MonitorInfo[]>([])
 const stats = ref<RemoteStats | null>(null)
 const blocked = ref<{ code: number; message: string } | null>(null)
-/** 对方电脑现在在哪种界面上、为什么停了（对方装成系统服务后才有；老版本被控端一直是 null） */
-const desktop = ref<DesktopState | null>(null)
-const seenEpoch = ref<number | null>(null)
 const unsupported = ref(!webCodecsSupported())
 /** 这个窗口的控制连接被别的窗口 / 设备顶掉了（会话还在，在那边用着） */
 const replaced = ref(false)
@@ -69,76 +66,28 @@ const lineProblem = ref<LineProblem | null>(null)
 /** 已经排上去播放的声音（采样点数、最近的峰值）：端到端测试靠它确认真的解出了声音 */
 const audioInfo = ref({ scheduled: 0, peak: 0 })
 const fullscreen = ref(false)
-const textOpen = ref(false)
-const textValue = ref('')
 const now = ref(Date.now())
 let client: RemoteClient | null = null
 let tick: number | undefined
 
-/**
- * 这次远程里控制端这边的遥测（看到的帧率、卡住几次……，docs/DESIGN.md"远程协助遥测"）：跨重连、接手留着，
- * 每 60 秒报一次，结束、离开页面时报最后那份（final），关页面、刷新时会话还在就再报一份中途的（服务器按会话覆盖）。
- * 刷新页面接着同一次远程时，关页面前存到 sessionStorage 里、回来接着记。
- * 被别的窗口 / 设备接手了就不再报（那边报它自己看到的）。服务器明确不收（老版本、过了时间）就这次远程不再报。
- */
-const TELEMETRY_EVERY_MS = 60_000
-const TELEMETRY_SAVED_KEY = 'remote.telemetry.'
-let telemetry: { sessionId: string; data: ViewerTelemetry; off: boolean; sentRevision: number; sentFinal: boolean } | null = null
-let telemetryTimer: number | undefined
-
-function telemetryFor(id: string): ViewerTelemetry {
-  if (telemetry?.sessionId === id) return telemetry.data
-  reportTelemetry(true)
-  let data: ViewerTelemetry | null = null
-  try {
-    const saved = sessionStorage.getItem(TELEMETRY_SAVED_KEY + id)
-    sessionStorage.removeItem(TELEMETRY_SAVED_KEY + id)
-    if (saved) data = ViewerTelemetry.restore(JSON.parse(saved))
-  } catch {
-    // 无痕窗口等存不了、存的东西坏了：从头记
-  }
-  telemetry = { sessionId: id, data: data ?? new ViewerTelemetry(), off: false, sentRevision: -1, sentFinal: false }
-  telemetry.data.startup.requested(requestTimeInDocument(window.history.state, id, performance.timeOrigin))
-  return telemetry.data
-}
-
-/**
- * 报一份汇总。final：这次远程在这边结束了（结束、离开、换成下一次远程）的最后那份，已经报过、之后也没变就不再报。
- * beacon：用 sendBeacon（最后那份、关页面 / 刷新时那份），页面没了也送得出去；关页面时那份没有新东西也报（时长还在涨）。
- * 别的中途那份没有新东西就不报
- */
-function reportTelemetry(final: boolean, beacon = final): void {
-  const tel = telemetry
-  if (!tel || tel.off || !tel.data.started) return
-  if (tel.data.revision === tel.sentRevision && (final ? tel.sentFinal : !beacon)) return
-  tel.sentRevision = tel.data.revision
-  tel.sentFinal = final
-  const body = tel.data.snapshot(performance.now(), viewerEnvironment(), final)
-  void telemetryApi.viewer(tel.sessionId, body, beacon).then((ok) => {
-    if (!ok) tel.off = true
-  })
-}
-
-/**
- * 关页面（或刷新）：会话还没结束的话只报一份中途的（刷新回来接着记，最后那份等结束时再报），再存下来；已经结束了才报最后那份。
- * 会话还在时不报 final：服务器收到 final 以后不再收秒数没它多的中途那份（刷新回来没读到存的数、从头记的话就全丢了）
- */
-function onPageHide(): void {
-  if (replaced.value) return
-  const ended = !session.value || !!session.value.endedAt
-  reportTelemetry(ended, true)
-  const tel = telemetry
-  if (!tel || ended) return
-  try {
-    sessionStorage.setItem(TELEMETRY_SAVED_KEY + tel.sessionId, JSON.stringify(tel.data.save(performance.now())))
-  } catch {
-    // 存不了：刷新回来从头记
-  }
-}
-
 const session = computed(() => remote.sessions[props.id])
 const state = computed(() => session.value?.state)
 const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
+
+const { telemetryFor, reportTelemetry, finishSession } = useViewerTelemetry({
+  isReplaced: () => replaced.value,
+  isEnded: () => !session.value || !!session.value.endedAt,
+})
+const input = useRemoteInput({
+  canvas, stage, textInput, session, replaced, secureDesktop, features, link,
+  getClient: () => client,
+  notify: (type, key) => toast(type, t(key)),
+})
+const {
+  desktop, canOperate: control, canSas, maskText, textOpen, textValue,
+  special, sendText, onPointerMove, onPointerDown, onPointerUp, onMouseUp, onWheel, onKeyDown, onKeyUp, releaseAll,
+} = input
+
 /** 对方能说清暂停原因时显示对应提示。 */
 const DESKTOP_HINTS: Partial<Record<number, string>> = {
   [DesktopReason.NotYet]: 'remote.viewer.desktopHints.notYet',
@@ -159,15 +108,6 @@ const pausedInUserMode = computed(() => targetDevice.value?.online && targetDevi
 const securePrompt = computed(() => desktop.value?.kind === DesktopKind.SecurePrompt && desktop.value.see && !secureDesktop.value)
 /** 对方电脑在锁屏上、这边能看（PIN、免同意名单的远程）。 */
 const lockScreen = computed(() => desktop.value?.kind === DesktopKind.LockScreen && desktop.value.see && !secureDesktop.value)
-/** 在 UAC、锁屏这些界面上多半是在输密码：输入文字的框不显示打的字。 */
-const maskText = computed(() => onSecureScreen.value)
-// 打了没发的字：关上框、换了界面、换了连接状态都清掉（不让藏着的密码换成明文显示出来，也不留在页面里）
-watch(textOpen, (open) => { if (!open) textValue.value = '' })
-watch(() => [desktop.value?.kind ?? -1, desktop.value === null, replaced.value, state.value] as const, (now, before) => {
-  if (now.some((v, i) => v !== before[i])) textValue.value = ''
-})
-// 连接断了、在重连（link 离开 streaming）：没发的字也清掉
-watch(link, (now) => { if (now !== 'streaming') textValue.value = '' })
 /** 安全界面、锁屏上的标签：能看不能操作时说为什么（电脑前有人在用 / 只能看）。 */
 const secureLabelHint = computed(() => {
   if (!desktop.value || desktop.value.operate) return ''
@@ -175,15 +115,8 @@ const secureLabelHint = computed(() => {
   return securePrompt.value ? t('remote.viewer.securePromptHint') : t('remote.viewer.lockScreenHint')
 })
 const primary = computed(() => monitors.value.find(m => m.primary))
-const onSecureScreen = computed(() => desktop.value !== null && desktop.value.kind !== DesktopKind.Normal)
-const control = computed(() => session.value?.mode === 'Control' && state.value === 'Active' && !replaced.value && !secureDesktop.value
-  && (desktop.value?.operate ?? true) && (!onSecureScreen.value || (desktop.value?.see && desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
-// 对方说了在哪种界面上（新的被控端）：要这一段的新画面画出来、回过"看到了"，被控端才会按（回到平常桌面那一段也一样，见复查）
-const canSas = computed(() => control.value && (features.value & Features.SecureAttention) !== 0
-  && (desktop.value === null || (desktop.value.fresh && seenEpoch.value === desktop.value.epoch)))
 const secondsLeft = computed(() => (session.value ? Math.max(0, Math.ceil((new Date(session.value.expiresAt).getTime() - now.value) / 1000)) : 0))
 const ownerName = computed(() => (session.value ? family.nameOf(session.value.deviceOwnerId) : ''))
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const endReason = computed(() => {
   const r = session.value?.endReason
   return r && ['declined', 'timeout', 'controller', 'agent', 'stopped', 'revoked', 'disconnected', 'replaced'].includes(r) ? t(`remote.reasons.${r}`) : t('remote.viewer.ended')
@@ -302,13 +235,6 @@ onMounted(async () => {
   if (!remote.devices.length) void remote.load().catch(() => undefined)
   tick = window.setInterval(() => (now.value = Date.now()), 1000)
   document.addEventListener('fullscreenchange', onFullscreenChange)
-  document.addEventListener('paste', onPaste)
-  document.addEventListener('visibilitychange', releaseAll)
-  window.addEventListener('blur', releaseAll)
-  window.addEventListener('pagehide', onPageHide)
-  telemetryTimer = window.setInterval(() => {
-    if (!replaced.value) reportTelemetry(false)
-  }, TELEMETRY_EVERY_MS)
   try {
     await remote.get(props.id)
   } catch {
@@ -318,14 +244,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.clearInterval(tick)
-  window.clearInterval(telemetryTimer)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
-  document.removeEventListener('paste', onPaste)
-  document.removeEventListener('visibilitychange', releaseAll)
-  window.removeEventListener('blur', releaseAll)
-  window.removeEventListener('pagehide', onPageHide)
   stopClient()
-  if (!replaced.value) reportTelemetry(true)
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined)
 })
 
@@ -339,8 +259,7 @@ onBeforeRouteLeave(() => {
 watch(() => props.id, (id, old) => {
   if (id === old) return
   stopClient()
-  if (!replaced.value) reportTelemetry(true)
-  telemetry = null
+  finishSession()
   notFound.value = false
   replaced.value = false
   link.value = 'connecting'
@@ -352,7 +271,7 @@ watch(() => props.id, (id, old) => {
   monitors.value = []
   stats.value = null
   blocked.value = null
-  desktop.value = null
+  input.resetDesktop()
   textOpen.value = false
   customOpen.value = false
   void remote.get(id).catch(() => (notFound.value = true))
@@ -366,7 +285,7 @@ watch([state, canvas], async ([s]) => {
     startClient()
   } else if (s === 'Ended') {
     stopClient()
-    if (!replaced.value) reportTelemetry(true)
+    reportTelemetry(true)
   }
 }, { immediate: true })
 
@@ -376,7 +295,7 @@ function startClient(): void {
   audioInfo.value = { scheduled: 0, peak: 0 }
   line.value = 'relay'
   lineProblem.value = null
-  desktop.value = null
+  input.resetDesktop()
   const data = telemetryFor(props.id)
   function noteDesktop() {
     data.desktopChanged(performance.now(), secureDesktop.value, pausedDesktop.value?.reason,
@@ -386,9 +305,7 @@ function startClient(): void {
     state: (s) => {
       link.value = s
       if (s === 'streaming' || s === 'waiting-agent') {
-        desktop.value = null
-        seenEpoch.value = null
-        clearPendingInput()
+        input.resetDesktop()
       }
     },
     config: (v) => {
@@ -409,9 +326,7 @@ function startClient(): void {
         return
       }
       if (code === StatusCode.SecureDesktop) {
-        clearPendingInput()
-        textOpen.value = false
-        textValue.value = ''
+        input.cancelInput()
       } else if (secureDesktop.value) {
         if (code !== StatusCode.Ok) return
         // 两条线路共用 canvas。恢复显示前清掉上次的画面，等新画面到达后再展示。
@@ -424,27 +339,19 @@ function startClient(): void {
     // 对方说在哪种界面上、为什么停了：暂停的遮罩照旧跟着状态（Status）走，这里只换上它说的原因
     desktop: (d) => {
       if (client !== c) return
-      const changed = desktop.value?.epoch !== d.epoch
-      if (changed || !d.see || !d.fresh) seenEpoch.value = null
-      desktop.value = d
+      input.updateDesktop(d)
       noteDesktop()
-      if (changed || !d.operate) {
-        clearPendingInput()
-        textOpen.value = false
-        textValue.value = ''
-      }
     },
     desktopSeen: (epoch) => {
-      if (client === c && desktop.value?.epoch === epoch) seenEpoch.value = epoch
+      if (client === c) input.desktopSeen(epoch)
     },
     clipboard: (text) => {
-      if (!control.value || client !== c || (desktop.value && desktop.value.kind !== DesktopKind.Normal)) return
-      navigator.clipboard?.writeText(text).then(() => toast('success', t('remote.viewer.clipboardIn')), () => undefined)
+      if (client === c) input.receiveClipboard(text)
     },
     ended: (why) => {
       if (client !== c) return
       client = null
-      clearPendingInput()
+      input.clearPendingInput()
       if (why === 'replaced') {
         // 在别的窗口 / 设备上接着用了：把这边看到的先报上去，之后由那边报
         reportTelemetry(false)
@@ -474,7 +381,7 @@ function stopClient(): void {
   if (!client) return
   client.close()
   client = null
-  clearPendingInput()
+  input.clearPendingInput()
 }
 
 /** 在这个窗口接着用（把别处的控制连接顶掉） */
@@ -626,22 +533,6 @@ function toggleSound(): void {
   stage.value?.focus()
 }
 
-function special(command: string): void {
-  if (!control.value || (command === 'ctrlAltDel' && !canSas.value)) return
-  const id = { ctrlAltDel: SpecialKey.CtrlAltDel, win: SpecialKey.Win, taskManager: SpecialKey.TaskManager, altTab: SpecialKey.AltTab, printScreen: SpecialKey.PrintScreen }[command]
-  if (id) client?.send(encode.specialKey(id))
-  stage.value?.focus()
-}
-
-function sendText(e?: Event): void {
-  if (!control.value || (e as KeyboardEvent | undefined)?.isComposing) return
-  if (textValue.value) {
-    if (utf8Length(textValue.value) > MAX_TEXT_BYTES) toast('warning', t('remote.viewer.textTruncated'))
-    client?.send(encode.text(textValue.value))
-  }
-  textValue.value = ''
-}
-
 async function toggleFullscreen(): Promise<void> {
   if (document.fullscreenElement) {
     await document.exitFullscreen().catch(() => undefined)
@@ -658,191 +549,6 @@ function onFullscreenChange(): void {
   fullscreen.value = !!document.fullscreenElement
   if (!fullscreen.value) (navigator as Navigator & { keyboard?: { unlock?: () => void } }).keyboard?.unlock?.()
 }
-
-// ---- 鼠标 / 触摸 ----
-
-const wheel = new WheelAccumulator()
-let pendingMove: { x: number; y: number } | null = null
-let moveFrame = 0
-/** 已经发给对方"按下"的鼠标键（协议编号）；按 PointerEvent.buttons 的位图同步，同时按住两个键也不会漏掉松开 */
-const sentButtons = new Set<number>()
-/** [PointerEvent.buttons 的位, 协议里的键]：左 1、右 2、中 4、后退 8、前进 16 */
-const BUTTON_BITS: ReadonlyArray<readonly [number, number]> = [[1, 0], [4, 1], [2, 2], [8, 3], [16, 4]]
-
-function point(e: { clientX: number; clientY: number }): { x: number; y: number } | null {
-  const c = canvas.value
-  if (!c) return null
-  return normalizePoint(e.clientX, e.clientY, c.getBoundingClientRect(), c.width, c.height)
-}
-
-function flushMove(): void {
-  if (moveFrame) cancelAnimationFrame(moveFrame)
-  moveFrame = 0
-  if (pendingMove && control.value) client?.send(encode.mouseMove(pendingMove.x, pendingMove.y), true)
-  pendingMove = null
-}
-
-/** 按 e.buttons 发按下 / 松开；allowPress=false 时只松开（指针在黑边上不新按下任何键） */
-function syncButtons(buttons: number, allowPress: boolean): void {
-  for (const [bit, button] of BUTTON_BITS) {
-    const pressed = (buttons & bit) !== 0
-    if (pressed && allowPress && !sentButtons.has(button)) {
-      sentButtons.add(button)
-      client?.send(encode.mouseButton(button, true))
-    } else if (!pressed && sentButtons.has(button)) {
-      sentButtons.delete(button)
-      client?.send(encode.mouseButton(button, false))
-    }
-  }
-}
-
-function onPointerMove(e: PointerEvent): void {
-  if (!control.value) return
-  const p = point(e)
-  if (p) {
-    pendingMove = p
-    moveFrame ||= requestAnimationFrame(flushMove)
-  }
-  // 按住一个键时再按 / 松另一个键，浏览器只发 pointermove
-  if (sentButtons.size || e.buttons) {
-    if (p) flushMove()
-    syncButtons(e.buttons, !!p)
-  }
-}
-
-function onPointerDown(e: PointerEvent): void {
-  client?.resumeAudio()
-  if (!control.value) return
-  e.preventDefault()
-  stage.value?.focus()
-  const p = point(e)
-  // 点在画面外的黑边上：不在对方电脑上点击（否则会点在对方鼠标上一次停留的地方）
-  if (!p && !sentButtons.size) return
-  canvas.value?.setPointerCapture(e.pointerId)
-  if (p) pendingMove = p
-  flushMove()
-  syncButtons(e.buttons, !!p)
-}
-
-function onPointerUp(e: PointerEvent): void {
-  if (!control.value) return
-  // 鼠标侧键（后退 / 前进）在松开时会让浏览器后退，拦下来：它是发给对方电脑的
-  e.preventDefault()
-  const p = point(e)
-  if (p) pendingMove = p
-  flushMove()
-  syncButtons(e.type === 'pointercancel' ? 0 : e.buttons, false)
-}
-
-function onMouseUp(e: MouseEvent): void {
-  if (e.button === 3 || e.button === 4) e.preventDefault()
-}
-
-function onWheel(e: WheelEvent): void {
-  if (!control.value) return
-  e.preventDefault()
-  const r = wheel.push(e)
-  if (r) client?.send(encode.wheel(r.dx, r.dy))
-}
-
-// ---- 键盘 ----
-
-const MODIFIER_CODES = new Set(['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'CapsLock'])
-
-/** Mac 上的 ⌘ 当 Ctrl 发（⌘C / ⌘V 在对方 Windows 上就是复制粘贴） */
-function scanOf(e: KeyboardEvent): number | undefined {
-  if (isMac && e.code === 'MetaLeft') return scanCodeOf('ControlLeft')
-  if (isMac && e.code === 'MetaRight') return scanCodeOf('ControlRight')
-  return scanCodeOf(e.code)
-}
-
-/** Mac 上按住 ⌘ 时松开的键浏览器不发 keyup：按下后立刻补一个松开，不然这个键在对方电脑上一直按着 */
-function tapsOnly(e: KeyboardEvent): boolean {
-  return isMac && e.metaKey && !MODIFIER_CODES.has(e.code)
-}
-
-let pendingPaste: number | null = null
-let pasteTimer: number | undefined
-
-function onKeyDown(e: KeyboardEvent): void {
-  client?.resumeAudio()
-  if (!control.value || e.isComposing) return
-  const scan = scanOf(e)
-  if (scan === undefined) return
-  if (onSecureScreen.value && isPasteShortcut(e)) {
-    e.preventDefault()
-    if (!e.repeat) toast('warning', t('remote.viewer.securePaste'))
-    return
-  }
-  // Ctrl+V：先让浏览器触发 paste 事件，把本机剪贴板的文字发过去，再发按键
-  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !e.repeat) {
-    pendingPaste = scan
-    window.clearTimeout(pasteTimer)
-    pasteTimer = window.setTimeout(flushPaste, 150)
-    return
-  }
-  e.preventDefault()
-  client?.send(encode.key(scan, true, modifiersOf(e)))
-  if (tapsOnly(e)) client?.send(encode.key(scan, false, modifiersOf(e)))
-}
-
-function onKeyUp(e: KeyboardEvent): void {
-  if (!control.value) return
-  const scan = scanOf(e)
-  if (scan === undefined) return
-  if (pendingPaste === scan) flushPaste()
-  e.preventDefault()
-  client?.send(encode.key(scan, false, modifiersOf(e)))
-}
-
-function isPasteShortcut(e: KeyboardEvent): boolean {
-  return ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') || (e.shiftKey && e.code === 'Insert')
-}
-
-function onPaste(e: ClipboardEvent): void {
-  if (!client || document.activeElement !== stage.value) return
-  if (onSecureScreen.value) {
-    e.preventDefault()
-    if (control.value) toast('warning', t('remote.viewer.securePaste'))
-    return
-  }
-  if (!control.value) return
-  e.preventDefault()
-  const text = e.clipboardData?.getData('text/plain')
-  if (text) {
-    if (utf8Length(text) > MAX_TEXT_BYTES) toast('warning', t('remote.viewer.textTruncated'))
-    client.send(encode.clipboard(text))
-  }
-  flushPaste()
-}
-
-function flushPaste(): void {
-  window.clearTimeout(pasteTimer)
-  if (pendingPaste === null || !control.value) return
-  client?.send(encode.key(pendingPaste, true, 2))
-  if (isMac) client?.send(encode.key(pendingPaste, false, 2))
-  pendingPaste = null
-}
-
-function clearPendingInput(): void {
-  if (moveFrame) cancelAnimationFrame(moveFrame)
-  moveFrame = 0
-  pendingMove = null
-  window.clearTimeout(pasteTimer)
-  pendingPaste = null
-  sentButtons.clear()
-}
-
-/** 失焦、切到后台：松开所有键和鼠标键（不然对方电脑上会卡着一个 Ctrl） */
-function releaseAll(): void {
-  clearPendingInput()
-  if (control.value) client?.send(encode.releaseAll())
-}
-
-watch(textOpen, (open) => {
-  if (open) void nextTick(() => textInput.value?.focus())
-  else stage.value?.focus()
-})
 </script>
 
 <template>

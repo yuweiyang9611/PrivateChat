@@ -3,7 +3,6 @@
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
-    <!-- 编进来的 Agent\Nv12.cs 用了指针 -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
@@ -17,84 +16,18 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\PrivateChat.Agent.Core\PrivateChat.Agent.Core.csproj" />
     <ProjectReference Include="..\..\src\PrivateChat.Api\PrivateChat.Api.csproj" />
   </ItemGroup>
 
-  <!-- 被控端自动升级里不碰网络和进程的那部分（读清单、比版本、核对文件）：同样把源文件编进来测 -->
+  <!-- 截屏测试用替身代替 Windows 的 DXGI 和 GDI 实现。 -->
   <ItemGroup>
-    <Compile Include="..\..\src\PrivateChat.Agent\UpdateManifest.cs" Link="Agent\UpdateManifest.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\UpdateProgress.cs" Link="Agent\UpdateProgress.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\UpdateCheckTrace.cs" Link="Agent\UpdateCheckTrace.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\ReleaseSignature.cs" Link="Agent\ReleaseSignature.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\InstallRules.cs" Link="Agent\InstallRules.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\Handover.cs" Link="Agent\Handover.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\RegistrationPoll.cs" Link="Agent\RegistrationPoll.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\SwitchDecision.cs" Link="Agent\SwitchDecision.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Ui\FirstRunRules.cs" Link="Agent\FirstRunRules.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\AgentConfig.cs" Link="Agent\AgentConfig.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Telemetry\PendingUpdateStatus.cs" Link="Agent\PendingUpdateStatus.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\CommandLines.cs" Link="Agent\CommandLines.cs" />
-    <!-- 看进程详情（刚退出的进程算没了）：只在 Windows 上真测 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\ProcessList.cs" Link="Agent\ProcessList.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\ForegroundGrantRules.cs" Link="Agent\ForegroundGrantRules.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopPolicy.cs" Link="Agent\DesktopPolicy.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\TrayDesktopPolicy.cs" Link="Agent\TrayDesktopPolicy.cs" />
-    <!-- 服务模式挡管理员权限窗口的规矩（Windows 那部分在 WindowsTargetProbe.cs、SendInputSink.cs，不编进来）、控制台换了会话就结束 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputTargetFilter.cs" Link="Agent\InputTargetFilter.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputController.cs" Link="Agent\InputController.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsentReplies.cs" Link="Agent\ConsentReplies.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\RunnerTeardown.cs" Link="Agent\RunnerTeardown.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\ConsoleOwnership.cs" Link="Agent\ConsoleOwnership.cs" />
-    <!-- 服务模式的键鼠线程（排队、全部松开、文字分段）和它挂的桌面（假的那个；真切桌面的 DesktopFollower 在 InputDesktop.cs，不编进来） -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Input\InputPump.cs" Link="Agent\InputPump.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopAttacher.cs" Link="Agent\DesktopAttacher.cs" />
-    <!-- 服务模式的桌面状态（现在在哪种界面上、能不能看 / 操作、围栏）和假的输入桌面文件（真电脑上看的那个在 SystemDesktopProbe.cs，不编进来） -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\LocalConsentRecord.cs" Link="Agent\LocalConsentRecord.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\AuditFields.cs" Link="Agent\AuditFields.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\SecureAttention.cs" Link="Agent\SecureAttention.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopGate.cs" Link="Agent\DesktopGate.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\DesktopProbe.cs" Link="Agent\DesktopProbe.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Platform\SessionDisplayPower.cs" Link="Agent\SessionDisplayPower.cs" />
-    <!-- 每 50 ms 看一次的 desktop-watch（测试里换成假的探测、假的钟，直接调 Probe，不起线程） -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\DesktopWatch.cs" Link="Agent\DesktopWatch.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\CaptureDenialWarning.cs" Link="Agent\CaptureDenialWarning.cs" />
-    <!-- 锁屏：远程替人解锁的账本、电脑前有没有人（假的那个；真电脑上的 RawInputPresence 不编进来）、重新锁屏的记录和提示、勾选绑定的那个人 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\RelockTracker.cs" Link="Agent\RelockTracker.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\Presence.cs" Link="Agent\Presence.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\Relock.cs" Link="Agent\Relock.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Service\ConsentBinding.cs" Link="Agent\ConsentBinding.cs" />
+    <Compile Include="..\..\src\PrivateChat.Agent\Video\ScreenCaptures.cs" Link="Agent\ScreenCaptures.cs" />
   </ItemGroup>
 
-  <!-- 被控端程序是 net11.0-windows 的 WinForms 程序，这个测试项目引用不了它。
-       其中"连不上服务器是什么原因"那一块是纯逻辑、只用到基础类库：直接把源文件编进来测。 -->
+  <!-- 和网页共用的线格式金样本：复制到输出目录，测试不依赖从哪个目录跑。 -->
   <ItemGroup>
-    <Compile Include="..\..\src\PrivateChat.Agent\ConnectionDiagnosis.cs" Link="Agent\ConnectionDiagnosis.cs" />
-    <!-- 远程画面的码率控制和画质规划、声音的响度拉平：同样是纯计算 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\RateControl.cs" Link="Agent\RateControl.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\QualityPlanner.cs" Link="Agent\QualityPlanner.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\NormalDesktopGuard.cs" Link="Agent\NormalDesktopGuard.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Audio\AudioLeveler.cs" Link="Agent\AudioLeveler.cs" />
-    <!-- 画质设置、自动档的分辨率（用到 FrameSource.cs 里的 FrameGeometry.Fit）：同样是纯计算 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\VideoSettings.cs" Link="Agent\VideoSettings.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\AutoResolution.cs" Link="Agent\AutoResolution.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\FrameSource.cs" Link="Agent\FrameSource.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\ScreenCaptures.cs" Link="Agent\ScreenCaptures.cs" />
-    <!-- 桌面复制截屏里的纯计算：变化区域 → 画面上的块、画鼠标指针（拿 Nv12.cs 的 BGRA → NV12 对照颜色公式；它用了指针，要允许 unsafe） -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\CaptureTiles.cs" Link="Agent\CaptureTiles.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\Dxgi\CursorOverlay.cs" Link="Agent\CursorOverlay.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\Dxgi\MappedSubresource.cs" Link="Agent\MappedSubresource.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\Nv12.cs" Link="Agent\Nv12.cs" />
-    <!-- 选编码器、硬件编码器逐帧 QP 的换算、认"这一帧的输出"：同样是纯计算（IVideoEncoder.cs 里是接口和 ValidatedEncoder） -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\CaptureSubmissions.cs" Link="Agent\CaptureSubmissions.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\IVideoEncoder.cs" Link="Agent\IVideoEncoder.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Video\EncoderChoice.cs" Link="Agent\EncoderChoice.cs" />
-    <!-- 遥测：一次远程里被控端这边的汇总（百分位、每样用了几秒、计数）：同样是纯计算 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\SessionTelemetry.cs" Link="Agent\SessionTelemetry.cs" />
-    <!-- 快速线路（经 Cloudflare Realtime）里的纯计算：H.264 的 RTP 分片、码率控制 -->
-    <Compile Include="..\..\src\PrivateChat.Agent\Realtime\H264Rtp.cs" Link="Agent\H264Rtp.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Realtime\PublisherIceRetry.cs" Link="Agent\PublisherIceRetry.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Realtime\PublisherOpening.cs" Link="Agent\PublisherOpening.cs" />
-    <Compile Include="..\..\src\PrivateChat.Agent\Session\RealtimeRateControl.cs" Link="Agent\RealtimeRateControl.cs" />
+    <Content Include="..\protocol-vectors\remote-frames.json" Link="protocol-vectors\remote-frames.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

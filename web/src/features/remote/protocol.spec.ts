@@ -1,11 +1,126 @@
+/// <reference types="node" />
+import { Buffer } from 'node:buffer'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   codecFromAnnexB, CUSTOM_DEFAULT, CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, desktopKindName, DesktopReason, desktopReasonName, encode, Features, FrameType,
   legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint, normalizeVideoSettings, parseAgentFrame, Quality, scanCodeOf, SpecialKey, StatsFlags, Transport, TransportState,
   utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, ViewerFeatures, WheelAccumulator,
 } from './protocol'
+import type { AgentFrame, QualityPreset, SpecialKeyId, TransportKind, VideoModeId } from './protocol'
 
 const buf = (bytes: number[]) => new Uint8Array(bytes).buffer
+
+type JsonFrame<T> = { [K in keyof T]: T[K] extends Uint8Array ? number[] : T[K] }
+interface Vector<T> { name: string; hex: string; frame: T; legacyLength?: number }
+const vectors: {
+  agentToController: Vector<JsonFrame<AgentFrame>>[]
+  controllerToAgent: Vector<ReturnType<typeof readControl>>[]
+} = JSON.parse(readFileSync(resolve(__dirname, '../../../../tests/protocol-vectors/remote-frames.json'), 'utf8'))
+
+// 网页实际只收 Agent 帧。用线格式写出另一端会发的字节，连同旧版短帧一起校验。
+function agentBytes(f: JsonFrame<AgentFrame>): number[] {
+  const u16 = (n: number) => [n & 255, (n >>> 8) & 255]
+  const u32 = (n: number) => [...u16(n), ...u16(n >>> 16)]
+  const utf8 = (s: string) => new TextEncoder().encode(s)
+  switch (f.type) {
+    case 'config': return [FrameType.VideoConfig, f.codec, ...u16(f.width), ...u16(f.height), f.fps, f.monitor, f.features]
+    case 'video': return [FrameType.VideoFrame, ...u32(f.timestamp), Number(f.key), ...f.data]
+    case 'monitors': return [FrameType.Monitors, f.monitors.length,
+      ...f.monitors.flatMap(m => [m.index, ...u16(m.width), ...u16(m.height), Number(m.primary)])]
+    case 'clipboard': return [FrameType.Clipboard, ...utf8(f.text)]
+    case 'stats': return [FrameType.Stats, f.fps, ...u16(f.kbps), f.cpu, ...u16(f.rtt), ...u16(f.target), ...u16(f.max),
+      ...u16(Math.round(f.captureMs * 10)), ...u16(Math.round(f.encodeMs * 10)), f.flags]
+    case 'status': return [FrameType.Status, f.code, ...utf8(f.message)]
+    case 'audio': return [FrameType.Audio, ...u32(f.timestamp), f.codec, f.channels, ...f.data]
+    case 'ping': return [FrameType.Ping, ...u32(f.sequence)]
+    case 'transport': return [FrameType.Transport, f.state, f.generation, ...utf8(f.detail)]
+    case 'desktop': {
+      const flags = Number(f.see) | Number(f.operate) << 1 | Number(f.sas) << 2 | Number(f.fresh) << 3 | Number(!!f.uac) << 4
+      return [FrameType.Desktop, ...u16(f.epoch), f.kind, flags, f.reason, ...u32(f.fromTimestamp)]
+    }
+  }
+}
+
+// 控制帧的线上接收端是 C#。从金样本读取每个字段，独立于网页发送用的 encode。
+function readControl(b: Buffer) {
+  switch (b[0]) {
+    case FrameType.MouseMove: return { type: 'mouseMove', x: b.readFloatLE(1), y: b.readFloatLE(5) } as const
+    case FrameType.MouseButton: return { type: 'mouseButton', button: b[1]!, down: b[2] !== 0 } as const
+    case FrameType.Wheel: return { type: 'wheel', dx: b.readInt16LE(1), dy: b.readInt16LE(3) } as const
+    case FrameType.Key: return { type: 'key', scanCode: b.readUInt16LE(1), down: b[3] !== 0, modifiers: b.readUInt8(4) } as const
+    case FrameType.SelectMonitor: return { type: 'selectMonitor', index: b[1]! } as const
+    case FrameType.SetQuality: return { type: 'setQuality', preset: b[1] as QualityPreset } as const
+    case FrameType.RequestKeyFrame: return { type: 'requestKeyFrame' } as const
+    case FrameType.SpecialKey: return { type: 'specialKey', id: b[1] as SpecialKeyId } as const
+    case FrameType.Text: return { type: 'text', value: b.toString('utf8', 1) } as const
+    case FrameType.Clipboard: return { type: 'clipboard', value: b.toString('utf8', 1) } as const
+    case FrameType.FrameAck: return { type: 'frameAck', timestampMs: b.readUInt32LE(1) } as const
+    case FrameType.ReleaseAll: return { type: 'releaseAll' } as const
+    case FrameType.SetAudio: return { type: 'setAudio', on: b[1] !== 0 } as const
+    case FrameType.Pong: return { type: 'pong', sequence: b.readUInt32LE(1) } as const
+    case FrameType.SetTransport: return { type: 'setTransport', transport: b[1] as TransportKind } as const
+    case FrameType.ReceiverReport: return {
+      type: 'receiverReport', lossPermille: b.readUInt16LE(1), receivedKbps: b.readUInt16LE(3),
+      jitterBufferMs: b.readUInt16LE(5), fps: b[7]!, rttMs: b.readUInt16LE(8),
+    } as const
+    case FrameType.MaxFps: return { type: 'maxFps', fps: b[1]! } as const
+    case FrameType.SetVideo: return {
+      type: 'setVideo', mode: b[1] as VideoModeId, maxWidth: b.readUInt16LE(2),
+      maxHeight: b.readUInt16LE(4), fps: b[6]!, maxKbps: b.readUInt16LE(7),
+    } as const
+    case FrameType.ViewerHello: return { type: 'viewerHello', features: b[1]! } as const
+    case FrameType.DesktopSeen: return { type: 'desktopSeen', epoch: b.readUInt16LE(1) } as const
+    default: throw new Error(`Unknown control frame opcode ${b[0]}`)
+  }
+}
+
+function sendControl(f: ReturnType<typeof readControl>) {
+  switch (f.type) {
+    case 'mouseMove': return encode.mouseMove(f.x, f.y)
+    case 'mouseButton': return encode.mouseButton(f.button, f.down)
+    case 'wheel': return encode.wheel(f.dx, f.dy)
+    case 'key': return encode.key(f.scanCode, f.down, f.modifiers)
+    case 'selectMonitor': return encode.selectMonitor(f.index)
+    case 'setQuality': return encode.setQuality(f.preset)
+    case 'requestKeyFrame': return encode.requestKeyFrame()
+    case 'specialKey': return encode.specialKey(f.id)
+    case 'text': return encode.text(f.value)
+    case 'clipboard': return encode.clipboard(f.value)
+    case 'frameAck': return encode.frameAck(f.timestampMs)
+    case 'releaseAll': return encode.releaseAll()
+    case 'setAudio': return encode.setAudio(f.on)
+    case 'pong': return encode.pong(f.sequence)
+    case 'setTransport': return encode.setTransport(f.transport)
+    case 'receiverReport': return encode.receiverReport(f)
+    case 'maxFps': return encode.maxFps(f.fps)
+    case 'setVideo': return encode.setVideo(f)
+    case 'viewerHello': return encode.viewerHello(f.features)
+    case 'desktopSeen': return encode.desktopSeen(f.epoch)
+  }
+}
+
+describe('共享二进制协议向量', () => {
+  it.each(vectors.agentToController)('Agent → 控制端 / $name', ({ hex, frame, legacyLength }) => {
+    const encoded = agentBytes(frame)
+    expect(Buffer.from(encoded.slice(0, legacyLength)).toString('hex')).toBe(hex)
+    const parsed = parseAgentFrame(Uint8Array.from(Buffer.from(hex, 'hex')).buffer)
+    const actual = parsed?.type === 'audio' || parsed?.type === 'video' ? { ...parsed, data: [...parsed.data] } : parsed
+    expect(actual).toStrictEqual(frame)
+  })
+
+  it.each(vectors.controllerToAgent)('控制端 → Agent / $name', ({ hex, frame }) => {
+    expect(Buffer.from(sendControl(frame)).toString('hex')).toBe(hex)
+    expect(readControl(Buffer.from(hex, 'hex'))).toStrictEqual(frame)
+  })
+
+  it('每种帧和每种控制命令都有向量', () => {
+    const agentOpcodes = Object.values(FrameType).filter(opcode => opcode < FrameType.MouseMove)
+    expect(new Set(vectors.agentToController.map(v => Buffer.from(v.hex, 'hex')[0]))).toEqual(new Set(agentOpcodes))
+    expect(new Set(vectors.controllerToAgent.map(v => v.frame.type))).toEqual(new Set(Object.keys(encode)))
+  })
+})
 
 describe('Agent 帧解析（与 C# RemoteFrames 的布局一致）', () => {
   it('视频配置、视频帧、显示器、统计、状态', () => {
@@ -194,6 +309,8 @@ describe('控制端帧编码', () => {
     expect(scanCodeOf('NumLock')).toBe(0x45)
     expect(scanCodeOf('Pause')).toBeUndefined()
     expect(modifiersOf({ shiftKey: true, ctrlKey: false, altKey: true, metaKey: false })).toBe(5)
+    expect(modifiersOf({ shiftKey: true, ctrlKey: true, altKey: false, metaKey: false })).toBe(3)
+    expect(modifiersOf({ shiftKey: false, ctrlKey: false, altKey: true, metaKey: true })).toBe(12)
   })
 })
 

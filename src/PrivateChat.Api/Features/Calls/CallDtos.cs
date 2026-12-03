@@ -1,4 +1,5 @@
 using PrivateChat.Api.Domain;
+using PrivateChat.Api.Infrastructure.Realtime;
 
 namespace PrivateChat.Api.Features.Calls;
 

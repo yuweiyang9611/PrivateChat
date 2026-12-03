@@ -118,7 +118,13 @@ export class RealtimeSession {
       })),
     }
     this.pub = new RTCPeerConnection(config)
-    this.sub = new RTCPeerConnection(config)
+    try {
+      this.sub = new RTCPeerConnection(config)
+    } catch (e) {
+      // 第二条建不起来：第一条没人接手，不关就一直占着
+      this.pub.close()
+      throw e
+    }
 
     this.sub.addEventListener('track', (event) => {
       if (this.closed) return

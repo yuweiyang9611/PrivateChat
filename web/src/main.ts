@@ -4,6 +4,7 @@ import App from './App.vue'
 import { router } from './router'
 import { i18n } from './i18n'
 import { initPwa } from './pwa/update'
+import { bindRealtimeStores } from './realtime/bindings'
 // 尽早挂上 beforeinstallprompt 监听，事件只在页面加载早期触发一次
 import './pwa/install'
 import './style.css'
@@ -15,6 +16,7 @@ initPwa()
 
 const app = createApp(App)
 app.use(createPinia())
+bindRealtimeStores()
 app.use(router)
 app.use(i18n)
 app.mount('#app')

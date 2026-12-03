@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 给被控端 exe 附上发布签名（格式见 src/PrivateChat.Agent/ReleaseSignature.cs）。只在开发者的笔记本上跑：私钥不进仓库、不上服务器。
+// 给被控端 exe 附上发布签名（格式见 src/PrivateChat.Agent.Core/ReleaseSignature.cs）。只在开发者的笔记本上跑：私钥不进仓库、不上服务器。
 //   node tools/sign-agent-release.mjs <exe> <版本号> [--key primary|backup|<pem 文件>] [--key-id N]
 // 默认钥匙：%USERPROFILE%\.privatechat\agent-release-primary.pem（0 号）；backup 是 1 号（离线备份，平时不用）。
 // 已经签过的文件先去掉旧签名再签。最后打印清单（版本、签好的文件的 SHA-256、大小），和服务器上 PrivateChat.Agent.json 一个格式。

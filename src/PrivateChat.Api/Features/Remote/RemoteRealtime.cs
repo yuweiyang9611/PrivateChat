@@ -2,8 +2,8 @@ using System.Collections.Concurrent;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using PrivateChat.Api.Features.Auth;
-using PrivateChat.Api.Features.Calls;
 using PrivateChat.Api.Infrastructure;
+using PrivateChat.Api.Infrastructure.Realtime;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Features.Remote;

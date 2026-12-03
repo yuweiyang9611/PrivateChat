@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Threading.Channels;
 
-namespace PrivateChat.Api.Features.Calls;
+namespace PrivateChat.Api.Infrastructure.Realtime;
 
 /// <summary>要让 Cloudflare 停止转发的一批轨道：某个会话里的若干 mid。</summary>
 public sealed record CallCleanup(string SessionId, List<string> Mids);

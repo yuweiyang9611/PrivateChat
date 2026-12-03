@@ -91,7 +91,7 @@ public sealed partial class AgentService
         {
             var allowed = _localConsent is { } saved && saved.Matches(request, DateTimeOffset.UtcNow)
                 && _consent?.IsCancellationRequested == false && LocalConsentRecord.Read(ConsentFile) == saved;
-            // 起工作进程时再对一次：控制台还是勾选的那个人、那一次登录（WorkerSessionHost）
+            // 起工作进程时再对一次：控制台还是勾选的那个人、那一次登录
             if (allowed) ConsentBinding.Remember(request.SessionId, _localConsent!.WindowsSession, _localConsent.LogonTime);
             else ConsentBinding.Forget(request.SessionId);
             return request with { AllowUac = allowed };
@@ -174,7 +174,8 @@ public sealed partial class AgentService
         {
             _authorityGeneration++;
             _authoritySuspended = true;
-            (Volatile.Read(ref _runner) as WorkerSessionHost)?.SetAuthority(_authorityGeneration, true);
+            if (Volatile.Read(ref _runner) is ISecureDesktopAuthorityHost authority)
+                authority.SetAuthority(_authorityGeneration, true);
         }
     }
 
@@ -194,25 +195,25 @@ public sealed partial class AgentService
     /// </summary>
     private void InheritAuthority(ISessionHost runner)
     {
-        if (runner is not WorkerSessionHost worker) return;
+        if (runner is not ISecureDesktopAuthorityHost authority) return;
         lock (_authorityLock)
         {
             if (_startGeneration == _authorityGeneration) _authoritySuspended = false;
-            worker.SetAuthority(_authorityGeneration, _authoritySuspended);
+            authority.SetAuthority(_authorityGeneration, _authoritySuspended);
         }
         _startGeneration = -1;
-        _ = PullSessionLevelAsync(worker);
+        _ = PullSessionLevelAsync(authority);
     }
 
     /// <summary>重连后补发的请求已经按"只降不升"用到了这次远程上（拿着 _gate 调）：是这一代收到的才接着来，更早的不算。</summary>
     private void ResumeSecureAfterReplay(ISessionHost running, long generation)
     {
-        if (running is not WorkerSessionHost worker) return;
+        if (running is not ISecureDesktopAuthorityHost authority) return;
         lock (_authorityLock)
         {
             if (generation != _authorityGeneration || !_authoritySuspended) return;
             _authoritySuspended = false;
-            worker.SetAuthority(_authorityGeneration, false);
+            authority.SetAuthority(_authorityGeneration, false);
         }
     }
 
@@ -221,18 +222,18 @@ public sealed partial class AgentService
     /// 老服务器没有这个方法（"方法不存在"）：不再问；别的出错（服务器一时出错、超时、断线）下一轮接着问。
     /// 服务器说这次远程已经不在了（null）：照"远程被结束"收掉。
     /// </summary>
-    private async Task PullSessionLevelAsync(WorkerSessionHost worker)
+    private async Task PullSessionLevelAsync(ISecureDesktopAuthorityHost authority)
     {
         while (true)
         {
             await Task.Delay(LevelPullMs);
-            if (Volatile.Read(ref _runner) != worker) return;
+            if (Volatile.Read(ref _runner) != authority) return;
             if (_hub is not { State: Microsoft.AspNetCore.SignalR.Client.HubConnectionState.Connected } hub) continue;
             int? level;
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                level = await hub.InvokeAsync<int?>(AgentHubEvents.SessionLevel, worker.Id, timeout.Token);
+                level = await hub.InvokeAsync<int?>(AgentHubEvents.SessionLevel, authority.Id, timeout.Token);
             }
             catch (Microsoft.AspNetCore.SignalR.HubException ex) when (UnknownMethod(ex))
             {
@@ -250,18 +251,18 @@ public sealed partial class AgentService
             }
             if (level is not { } current)
             {
-                if (Volatile.Read(ref _runner) != worker) return;
-                await OnEndedAsync(worker.Id, "服务器上这次远程已经不在了");
+                if (Volatile.Read(ref _runner) != authority) return;
+                await OnEndedAsync(authority.Id, "服务器上这次远程已经不在了");
                 return;
             }
             await _gate.WaitAsync();
             try
             {
-                if (_runner == worker && SecureDesktopGrant.LowerServerLevel(worker.Request.SecureDesktopLevel, current) is { } lower
-                    && lower < (worker.Request.SecureDesktopLevel ?? int.MaxValue))
+                if (_runner == authority && SecureDesktopGrant.LowerServerLevel(authority.Request.SecureDesktopLevel, current) is { } lower
+                    && lower < (authority.Request.SecureDesktopLevel ?? int.MaxValue))
                 {
                     AgentLog.Info($"问服务器得知这次远程的档位已经降到 {lower}（推送没收到）：照着调低");
-                    await RestrictRunningAsync(worker, worker.Request with { SecureDesktopLevel = lower });
+                    await RestrictRunningAsync(authority, authority.Request with { SecureDesktopLevel = lower });
                 }
             }
             finally { _gate.Release(); }
@@ -275,23 +276,23 @@ public sealed partial class AgentService
     private async Task RestrictRunningAsync(ISessionHost running, AgentSessionRequest request)
     {
         running.Request = request;
-        if (running is WorkerSessionHost worker && _hooks.LocalCeiling is { } read)
-            await worker.RestrictAsync(SecureDesktopGrant.ForSession(request, read()));
+        if (running is ISecureDesktopAuthorityHost authority && _hooks.LocalCeiling is { } read)
+            await authority.RestrictAsync(SecureDesktopGrant.ForSession(request, read()));
     }
 
     /// <summary>
-    /// 本机上限存好了（管理员管道）。拿到 _gate 之后再看正在跑的是哪一次远程：建远程（读 HKLM、建 WorkerSessionHost、赋给 _runner）
+    /// 本机上限存好了（管理员管道）。拿到 _gate 之后再看正在跑的是哪一次远程：建远程（读 HKLM、建会话宿主、赋给 _runner）
     /// 也在 _gate 里，所以存之前读到旧值建起来的那一次，这里一定看得到、一起调低。
     /// </summary>
     internal async Task LocalCeilingChangedAsync(SecureDesktopLevel saved)
     {
         // 先不等 _gate 就把正在跑的那一次调低（只会降，存盘失败了多降一次也没关系）；再在 _gate 里补上正在建的那一次
-        if (Volatile.Read(ref _runner) is WorkerSessionHost running) await running.RestrictAsync(SecureDesktopGrant.ForSession(running.Request, saved));
+        if (Volatile.Read(ref _runner) is ISecureDesktopAuthorityHost running) await running.RestrictAsync(SecureDesktopGrant.ForSession(running.Request, saved));
         await _gate.WaitAsync();
         try
         {
-            if (_runner is WorkerSessionHost worker)
-                await worker.RestrictAsync(SecureDesktopGrant.ForSession(worker.Request, saved));
+            if (_runner is ISecureDesktopAuthorityHost authority)
+                await authority.RestrictAsync(SecureDesktopGrant.ForSession(authority.Request, saved));
         }
         finally { _gate.Release(); }
         if (_hub is { } hub) await ReportAsync(hub);

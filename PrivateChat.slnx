@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/PrivateChat.Agent/PrivateChat.Agent.csproj" />
+    <Project Path="src/PrivateChat.Agent.Core/PrivateChat.Agent.Core.csproj" />
     <Project Path="src/PrivateChat.Api/PrivateChat.Api.csproj" />
     <Project Path="src/PrivateChat.Contracts/PrivateChat.Contracts.csproj" />
   </Folder>

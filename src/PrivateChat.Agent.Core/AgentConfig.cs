@@ -199,6 +199,7 @@ internal static class Dpapi
 
     private static byte[] Transform(byte[] data, bool protect)
     {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("DPAPI 仅适用于 Windows。");
         var handle = GCHandle.Alloc(data, GCHandleType.Pinned);
         try
         {

@@ -53,13 +53,9 @@ public sealed partial class AgentService
     private readonly HashSet<Task> _requests = [];
     private readonly ConsentReplies<SessionInfo> _submitted = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly Updater _updater;
+    private readonly AgentUpdateScheduler _updates;
     private readonly SemaphoreSlim _updateGate = new(1, 1);
     private readonly CancellationTokenSource _stopping = new();
-    private CancellationTokenSource? _updateSettings = new(); // 重新设置期间为 null，旧配置的检查与确认随之取消
-    private (CancellationToken Settings, string Version, long Until)? _postponed;
-    /// <summary>有理由现在就查一次更新（刚连上服务器——服务器多半刚部署过新版本）。</summary>
-    private readonly SemaphoreSlim _updateSignal = new(0, 1);
     /// <summary>正在换版本或交给服务、自己正要退出：新来的请求不接了（新版本连上服务器时会收到补发的）。</summary>
     private volatile bool _updating;
     private AgentConfig _config;
@@ -94,12 +90,6 @@ public sealed partial class AgentService
     private string? _transportLogged;
     /// <summary>遥测里"这台电脑的硬件和能力"：连上服务器就报（要探测先在子进程里探测）。关了遥测是 null。</summary>
     private readonly HardwareTelemetry? _telemetry;
-    private readonly UpdateStatusReporter? _updateStatus;
-    /// <summary>
-    /// 启动后第一次查更新做完了（已是最新、暂缓、出错，或者没启用自动升级）：硬件探测等它再起子进程——
-    /// 刚连上就发现新版本的话，探测到一半会被换版本打断，新版本还得重来。换成了新版本就一直不完成（这个进程马上退出）。
-    /// </summary>
-    private readonly TaskCompletionSource _firstUpdateCheck = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public AgentService(AgentOptions options, IAgentUi ui) : this(options, ui, new AgentHooks()) { }
 
@@ -111,13 +101,14 @@ public sealed partial class AgentService
         ClearLocalConsent();
         _input = new InputController(options.DryInputPath is { } path ? new DryRunInputSink(path) : new SendInputSink());
         _config = AgentConfig.Load(options.DataDir, strict: _hooks.SessionFactory is not null);
-        _updater = new Updater(options.DataDir);
-        if (SessionTelemetry.Disabled) AgentLog.Info($"遥测已用环境变量 {SessionTelemetry.SwitchVariable} 关闭：不探测硬件，也不上报");
+        var telemetryEnabled = !SessionTelemetry.Disabled;
+        _updates = new AgentUpdateScheduler(options.DataDir, telemetryEnabled, _updateGate, _gate, () => _config,
+            () => _updating ? (RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。") : null,
+            () => AdoptionRejected, () => InSession, InstallUpdateWhenIdleAsync, hooks.ApplyUpdate);
+        if (telemetryEnabled)
+            _telemetry = new HardwareTelemetry(options.DataDir, () => _runner is not null, _updates.FirstCheck, hooks.Telemetry);
         else
-        {
-            _telemetry = new HardwareTelemetry(options.DataDir, () => _runner is not null, _firstUpdateCheck.Task, hooks.Telemetry);
-            _updateStatus = new UpdateStatusReporter(options.DataDir);
-        }
+            AgentLog.Info($"遥测已用环境变量 {SessionTelemetry.SwitchVariable} 关闭：不探测硬件，也不上报");
         ui.DisconnectRequested += () => _ = DisconnectLocallyAsync();
         ui.SetupRequested += () => _ = RequestSetupAsync();
     }
@@ -158,13 +149,7 @@ public sealed partial class AgentService
     public async Task RunAsync(CancellationToken ct)
     {
         using var stopUpdates = ct.Register(() => _stopping.Cancel());
-        if (_updateStatus is not null)
-        {
-            if (!AdoptionRejected && _config.HasServer && _config.DeviceId is { } device && _config.DeviceToken.Length > 0)
-                _updateStatus.Connected(device, ServerFromConfig());
-            _ = Task.Run(() => _updateStatus.RunAsync(ct));
-        }
-        _ = UpdateLoopAsync(ct);
+        _updates.Start(ct);
         _telemetry?.Start(ct);
         string? setupError = null;
         while (!ct.IsCancellationRequested && !_updating)
@@ -173,12 +158,12 @@ public sealed partial class AgentService
             _reset = reset;
             try
             {
-                if (!_config.HasServer || setupError is not null || _updateSettings is null)
+                if (!_config.HasServer || setupError is not null || _updates.NeedsSetup)
                 {
                     _ui.SetState(AgentState.NeedsSetup, "需要设置服务器");
                     string? text;
                     _askingSetup = true;
-                    try { text = await _ui.AskSetupAsync(setupError, _updateSettings is null, ct); }
+                    try { text = await _ui.AskSetupAsync(setupError, _updates.NeedsSetup, ct); }
                     finally { _askingSetup = false; }
                     if (text is null)
                     {
@@ -208,15 +193,18 @@ public sealed partial class AgentService
                             _config.AccessClientSecret = secret ?? "";
                             _config.Save(_options.DataDir);
                         }
-                        _updateSettings ??= new CancellationTokenSource();
+                        _updates.SettingsSaved();
                     }
                     finally { _gate.Release(); }
                     if (changedServer) NotifyDeviceChanged(null);
                 }
                 if (AdoptionRejected)
                 {
-                    _updateStatus?.Forget();
-                    if (_updateSettings is { } settings) await settings.CancelAsync();
+                    Task cancelled;
+                    await _gate.WaitAsync(reset.Token);
+                    try { cancelled = _updates.BeginSetupAsync(); }
+                    finally { _gate.Release(); }
+                    await cancelled;
                     _ui.SetState(AgentState.NeedsSetup, "服务器没有接受这次交接的配对，请在本机重新设置。");
                     await Task.Delay(Timeout.Infinite, reset.Token);
                 }
@@ -236,7 +224,7 @@ public sealed partial class AgentService
                         _config.Adoption = null;
                         _config.DeviceTokenProtected = "";
                         _config.DeviceId = null;
-                        _updateStatus?.Forget();
+                        _updates.ForgetDevice();
                         _config.Save(_options.DataDir);
                     }
                     finally { _gate.Release(); }
@@ -269,7 +257,6 @@ public sealed partial class AgentService
     private async Task RequestSetupAsync()
     {
         await _gate.WaitAsync();
-        CancellationTokenSource? prior;
         Task cancelled;
         try
         {
@@ -277,201 +264,35 @@ public sealed partial class AgentService
             // 这里要是照样取消，刚拿到配置串开始登记的那一轮会被打断、回去干等一个不会再来的配置串（2026-11-26 在虚拟机里装服务时卡在"正在启动"）
             if (_updating || _askingSetup) return;
             _teardown.Invalidate();
-            prior = _updateSettings;
-            _updateSettings = null;
-            _updateStatus?.Forget();
-            cancelled = prior?.CancelAsync() ?? Task.CompletedTask;
-            try { _reset?.Cancel(); } catch (ObjectDisposedException) { /* 主循环正在开始下一轮，会检查 _updateSettings。 */ }
+            cancelled = _updates.BeginSetupAsync();
+            try { _reset?.Cancel(); } catch (ObjectDisposedException) { /* 主循环正在开始下一轮，会检查是否需要重新设置。 */ }
         }
         finally { _gate.Release(); }
-        try { await cancelled; }
-        finally { prior?.Dispose(); }
+        await cancelled;
     }
 
-    /// <summary>托盘手动检查；找到可安装的新版后由调用方在界面线程确认。安装过程在后台运行。</summary>
+    /// <summary>托盘手动检查；找到可安装的新版后由调用方在界面线程确认。</summary>
     public Task<string> CheckForUpdateAsync(Func<string, long, CancellationToken, Task<bool>> confirmInstall, CancellationToken ct,
-        IProgress<UpdateProgress>? progress = null)
+        IProgress<UpdateProgress>? progress = null) => _updates.CheckForUpdateAsync(confirmInstall, ct, _stopping.Token, progress);
+
+    private async Task<bool> InstallUpdateWhenIdleAsync(string version, CancellationToken settings, Action install, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(confirmInstall);
-        return Task.Run(async () =>
+        var installed = await _registrationPoll.ApplyUpdateAsync(() => _runner is not null || !_teardown.Drained.IsCompletedSuccessfully, () =>
         {
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopping.Token);
-            var result = await TryUpdateAsync(confirmInstall, lifetime.Token, progress);
-            return result.Message;
-        }, ct);
-    }
-
-    private readonly record struct UpdateCheck(UpdateOutcome Outcome, string Message, TimeSpan? RetryAfter = null);
-
-    /// <summary>
-    /// 启动后、每次连上服务器时、之后每 6 小时查一次：服务器上的安装包比自己新就下载、核对、换掉自己并重启（见 <see cref="Updater"/>）。
-    /// 正在被远程的时候不换，等结束了再说。
-    /// </summary>
-    private async Task UpdateLoopAsync(CancellationToken ct)
-    {
-        // 手动升级也会留下旧 exe；即使关了定时检查，也在取得单实例后清理。不能和检查、下载或换包并行。
-        if (Updater.InstallationUnavailable() is null)
-        {
-            await _updateGate.WaitAsync(ct);
-            try
-            {
-                if (_updating) return;
-                if (!_updater.CleanUpOldExecutables())
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(8), ct);
-                    _updater.CleanUpOldExecutables();
-                }
-            }
-            finally { _updateGate.Release(); }
-        }
-        if (Updater.DisabledReason() is { } reason)
-        {
-            AgentLog.Info($"自动升级没有启用：{reason}");
-            _firstUpdateCheck.TrySetResult();
-            return;
-        }
-        var wait = TimeSpan.FromSeconds(10);
-        while (!ct.IsCancellationRequested)
-        {
-            try
-            {
-                await _updateSignal.WaitAsync(wait, ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            wait = Updater.CheckInterval;
-            if (!_config.HasServer) wait = TimeSpan.FromMinutes(1);
-            else
-            {
-                try
-                {
-                    var result = await TryUpdateAsync(null, ct);
-                    if (result.Outcome == UpdateOutcome.Restarting) return;
-                    if (result.Outcome == UpdateOutcome.Deferred) wait = result.RetryAfter ?? TimeSpan.FromMinutes(2);
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    // 升级不成不影响使用：记下来，过半小时再试（连不上服务器这类原因，主流程那边已经在说了）
-                    AgentLog.Warn($"自动升级没有成功，稍后再试：{ex.Message}");
-                    wait = TimeSpan.FromMinutes(30);
-                }
-                _firstUpdateCheck.TrySetResult(); // 硬件探测在等这第一次（见 HardwareTelemetry）
-            }
-        }
-    }
-
-    private async Task<UpdateCheck> TryUpdateAsync(Func<string, long, CancellationToken, Task<bool>>? confirmInstall, CancellationToken ct,
-        IProgress<UpdateProgress>? progress = null)
-    {
-        if (confirmInstall is null) await _updateGate.WaitAsync(ct);
-        else if (!await _updateGate.WaitAsync(0, ct)) return new(UpdateOutcome.Deferred, "正在检查或安装更新，请稍后再试。");
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            ServerInfo server;
-            CancellationToken settings;
-            Action<AgentUpdateStatusReport>? report = null;
-            await _gate.WaitAsync(ct);
-            try
-            {
-                if (_updating) return new(UpdateOutcome.Restarting, RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。");
-                if (!_config.HasServer) return new(UpdateOutcome.Deferred, "请先设置服务器，再检查更新。");
-                if (AdoptionRejected) return new(UpdateOutcome.Deferred, "请在本机重新设置。");
-                if (_updateSettings is null) return new(UpdateOutcome.Deferred, "正在重新设置服务器，请设置后再检查更新。");
-                settings = _updateSettings.Token;
-                // 版本清单和安装包只需服务器地址与 Access 凭据。
-                server = new ServerInfo(_config.ServerUrl, _config.AccessClientId, _config.AccessClientSecret, "");
-                if (_updateStatus is not null && _config.DeviceId is { } id && _config.DeviceToken is { Length: > 0 } token)
-                    report = _updateStatus.ForCheck(id, server with { DeviceToken = token });
-            }
-            finally { _gate.Release(); }
-            using var active = CancellationTokenSource.CreateLinkedTokenSource(ct, settings);
-            var trace = new UpdateCheckTrace(confirmInstall is null ? "auto" : "manual", Version, report, progress);
-            trace.State("checking");
-            try { return await CheckAndInstallAsync(server, settings, confirmInstall, active.Token, trace); }
-            catch (OperationCanceledException) when (settings.IsCancellationRequested && !ct.IsCancellationRequested)
-            {
-                trace.State("cancelled");
-                return new(UpdateOutcome.Deferred, "服务器设置已变更，请重新检查更新。");
-            }
-            catch (OperationCanceledException) when (active.IsCancellationRequested) { trace.State("cancelled"); throw; }
-            catch (Exception ex) { trace.Failed(ex); throw; }
-        }
-        finally { _updateGate.Release(); }
-    }
-
-    private async Task<UpdateCheck> CheckAndInstallAsync(ServerInfo server, CancellationToken settings,
-        Func<string, long, CancellationToken, Task<bool>>? confirmInstall, CancellationToken ct, UpdateCheckTrace trace)
-    {
-        UpdateCheck Result(string state, UpdateOutcome outcome, string message, TimeSpan? retryAfter = null)
-        {
-            trace.State(state);
-            return new(outcome, message, retryAfter);
-        }
-        var manifest = await _updater.FetchManifestAsync(server, ct);
-        ct.ThrowIfCancellationRequested();
-        if (manifest is null) return Result("noManifest", UpdateOutcome.UpToDate, "服务器尚未提供版本清单。");
-        trace.Found(manifest.Version);
-        var newer = UpdateManifest.IsNewer(manifest.Version, Version);
-        if (confirmInstall is not null && Updater.InstallationUnavailable() is { } unavailable)
-            return newer ? Result("unavailable", UpdateOutcome.UpToDate, $"有新版本 {manifest.Version}。{unavailable}，无法在此安装更新。")
-                : Result("current", UpdateOutcome.UpToDate, $"当前已是最新版本（{Version}）。");
-        _updater.CleanUpDownloads(newer ? manifest.Version : null);
-        if (!newer) return Result("current", UpdateOutcome.UpToDate, $"当前已是最新版本（{Version}）。");
-        if (confirmInstall is null && _postponed is { } later && later.Settings == settings && later.Version == manifest.Version)
-        {
-            var remaining = later.Until - Environment.TickCount64;
-            if (remaining > 0) return Result("postponed", UpdateOutcome.Deferred, "已暂缓本次更新。", TimeSpan.FromMilliseconds(remaining));
-        }
-        UpdateCheck Busy() => Result("busy", UpdateOutcome.Deferred, $"有新版本 {manifest.Version}。正在远程协助，请在会话结束后更新。");
-        if (Volatile.Read(ref _runner) is not null)
-        {
-            AgentLog.Info($"有新版本 {manifest.Version}，等这次远程结束后再升级");
-            return Busy();
-        }
-        if (confirmInstall is not null)
-        {
-            trace.State("available");
-            var confirmed = await confirmInstall(manifest.Version, manifest.Size, ct).WaitAsync(ct);
-            ct.ThrowIfCancellationRequested();
-            if (!confirmed)
-            {
-                _postponed = (settings, manifest.Version, Environment.TickCount64 + (long)TimeSpan.FromMinutes(30).TotalMilliseconds);
-                return Result("postponed", UpdateOutcome.Deferred, $"已暂缓更新到 {manifest.Version}，可随时再次手动检查。");
-            }
-            if (Volatile.Read(ref _runner) is not null) return Busy();
-        }
-
-        ct.ThrowIfCancellationRequested();
-        AgentLog.Info($"发现新版本 {manifest.Version}（现在是 {Version}），开始下载");
-        var downloaded = await _updater.DownloadAsync(server, manifest, ct, trace);
-        AgentLog.Info($"新版本 {manifest.Version} 安装包就绪，大小和 SHA-256 核对无误");
-
-        bool installed = await _registrationPoll.ApplyUpdateAsync(() => _runner is not null || !_teardown.Drained.IsCompletedSuccessfully, () =>
-        {
-            // 新版本马上要起来：正在跑的硬件探测先杀掉、删掉它的结果文件（新版本连上以后自己探测）；换不成就接着可以探测
+            _updates.ThrowIfSettingsChanged(settings);
             _telemetry?.Suspend();
-            try
-            {
-                trace.Installing();
-                if (_hooks.ApplyUpdate is { } apply) apply(downloaded, manifest.Version, Version);
-                else _updater.SwapAndRelaunch(downloaded, Version, Environment.GetCommandLineArgs()[1..]);
-            }
+            try { install(); }
             catch
             {
                 _telemetry?.Resume();
                 throw;
             }
             _updating = true;
-            _postponed = null;
             _consent?.Cancel();
-            AgentLog.Info($"已换成新版本 {manifest.Version} 并启动，这个进程退出");
+            AgentLog.Info($"已换成新版本 {version} 并启动，这个进程退出");
         }, _gate, ct);
-        if (!installed) return Busy();
-        RestartRequested?.Invoke();
-        return new(UpdateOutcome.Restarting, $"已更新到 {manifest.Version}，正在重新打开。");
+        if (installed) RestartRequested?.Invoke();
+        return installed;
     }
 
     // ---- 设备码登记 ----
@@ -659,7 +480,7 @@ public sealed partial class AgentService
             _ = DrainPendingEndsAsync(server);
             await SetConnectionStateAsync(AgentState.Online, "在线");
             await ReportAsync(hub, server);
-            if (_config.DeviceId is { } id) _updateStatus?.Connected(id, server);
+            if (_config.DeviceId is { } id) _updates.Connected(id, server);
             _telemetry?.Connected(server);
         };
         hub.Closed += _ =>
@@ -690,10 +511,10 @@ public sealed partial class AgentService
         _hub = hub;
         _ = DrainPendingEndsAsync(server);
         AgentLog.Info("已连接服务器，等待远程请求");
-        try { _updateSignal.Release(); } catch (SemaphoreFullException) { } // 顺便查一下有没有新版本
+        _updates.SignalCheck();
         await SetConnectionStateAsync(AgentState.Online, "在线");
         await ReportAsync(hub, server);
-        if (_config.DeviceId is { } id) _updateStatus?.Connected(id, server);
+        if (_config.DeviceId is { } id) _updates.Connected(id, server);
         _telemetry?.Connected(server); // 硬件和能力走 REST，不走 hub（后台做，这里立刻返回）
         // 显示设置变了（插拔显示器、换主显示器，装显卡驱动时多半也有一次）：重报显示器；指纹变了的话验证过的先作废、没有远程时重探
         EventHandler displayChanged = (_, _) =>
@@ -761,7 +582,7 @@ public sealed partial class AgentService
         await _gate.WaitAsync();
         try
         {
-            if (_server is not { } connected || _updating || _updateSettings is null) return;
+            if (_server is not { } connected || _updating || _updates.NeedsSetup) return;
             if (_config.MustEnd(request.SessionId))
             {
                 _ = EndRetiredSessionAsync(connected, request.SessionId);

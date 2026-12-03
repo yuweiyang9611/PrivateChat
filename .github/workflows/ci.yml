@@ -29,6 +29,8 @@ jobs:
       - run: dotnet restore tests/PrivateChat.Api.Tests
       - run: dotnet build tests/PrivateChat.Api.Tests -c Release --no-restore
       - run: dotnet test tests/PrivateChat.Api.Tests -c Release --no-build
+      - run: dotnet restore src/PrivateChat.Agent/PrivateChat.Agent.csproj
+      - run: dotnet build src/PrivateChat.Agent/PrivateChat.Agent.csproj -c Release --no-restore
 
   frontend:
     runs-on: ubuntu-latest
