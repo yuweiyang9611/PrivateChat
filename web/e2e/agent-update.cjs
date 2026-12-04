@@ -2,9 +2,11 @@
 // 把安装包下到临时目录当作"装在电脑上的程序"，让它假装自己是旧版本（--pretend-version 0.0.1），然后：
 //   · 首次检查等待清单期间保留已核对的安装包，收到清单后直接用缓存升级；
 //   1. 清单里的 SHA-256 被改过：不升级，照常在线，程序文件原样；
+//   1b. 安装包没有有效的发布签名（测试栈的安装包没签名）、又没开测试开关：不升级，照常在线，程序文件原样，管理员看到"签名"；
 //   2. 新版本根本启动不了（清单和文件对得上，但文件不是能运行的程序）：换回原来的，照常在线；
 //   3. 正常情况：自己发现新版本 → 下载 → 核对 → 换掉自己 → 重启，重新上线后报的是新版本号，旧文件清掉，只剩一个进程，不会反复升级。
 // 被控端连的是本脚本起的一个转发入口（好在中途改清单 / 换文件），其余请求原样转给 compose 栈。
+// 测试栈的安装包没签名：除了 1b，都带着 PRIVATECHAT_AGENT_TEST_UNSIGNED_UPDATE=1 跑（按用户运行的自动升级不核对发布签名，见 Updater.VerifySigned）。
 // 前提：compose 栈已启动，而且 web 镜像是用当前代码构建的。用法：cd web && node e2e/agent-update.cjs
 const fs = require('fs')
 const os = require('os')
@@ -143,7 +145,7 @@ if (require.main === module) (async () => {
   /** 启动被控端（无界面、测试画面、键鼠不注入） */
   const start = (extra = [], env = {}) => {
     const proc = spawn(exe, ['--headless', '--server', entry.url, '--data-dir', dataDir, '--name', '升级测试电脑', '--consent', 'ignore',
-      '--source', 'pattern', '--dry-input', path.join(work, 'input.jsonl'), ...extra], { env: { ...process.env, PRIVATECHAT_AGENT_TEST: '1', ...env }, stdio: 'ignore' })
+      '--source', 'pattern', '--dry-input', path.join(work, 'input.jsonl'), ...extra], { env: { ...process.env, PRIVATECHAT_AGENT_TEST: '1', PRIVATECHAT_AGENT_TEST_UNSIGNED_UPDATE: '1', ...env }, stdio: 'ignore' })
     return proc
   }
   const stopAll = async () => {
@@ -243,6 +245,27 @@ if (require.main === module) (async () => {
     check('管理员能看到本次升级因安装包校验失败，未误报安装成功',
       integrity?.failureStage === 'verify' && integrity.confirmedAt == null, integrity?.state)
     await stopAll()
+
+    // ---- 1b. 没有有效的发布签名：不升级（测试开关关掉）----
+    entry.state.mode = 'pass'
+    if (/^PCSIGN0[12]$/.test(fs.readFileSync(exe).subarray(-8).toString('latin1'))) {
+      console.log('SKIP  这个栈的安装包带着发布签名（笔记本上签好的），1b 只在没签名的测试栈上测')
+    } else {
+      mark = read().length
+      start(['--pretend-version', '0.0.1'], { PRIVATECHAT_AGENT_TEST_UNSIGNED_UPDATE: '' })
+      const unsigned = await saysSince(mark, '自动升级没有成功', 60000)
+      await sleep(1500)
+      const afterUnsigned = await device()
+      const said = out.slice(mark)
+      check('安装包没有发布签名：核对完 SHA-256 后不换，照常在线，程序文件原样，下载的文件删掉',
+        !!unsigned && said.includes('大小和 SHA-256 核对无误') && said.includes('没有发布签名') && !said.includes('已换成新版本')
+        && afterUnsigned?.online && afterUnsigned.agentVersion === '0.0.1' && sha256(exe) === original
+        && fs.readdirSync(path.dirname(exe)).length === 1 && fs.readdirSync(path.join(dataDir, 'update')).length === 0,
+        { said: said.match(/自动升级没有成功[^\r\n]*/)?.[0], online: afterUnsigned?.online, app: fs.readdirSync(path.dirname(exe)), update: fs.readdirSync(path.join(dataDir, 'update')) })
+      const signature = await matchingUpdate(s => s.state === 'failed' && s.targetVersion === VERSION && s.source === 'auto' && s.errorCode === 'signature')
+      check('管理员能看到本次升级因发布签名没有安装', signature?.failureStage === 'verify' && signature.confirmedAt == null, signature?.state)
+      await stopAll()
+    }
 
     // ---- 2. 新版本启动不了：换回原来的 ----
     entry.state.mode = 'bad-exe'

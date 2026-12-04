@@ -32,14 +32,13 @@ internal static class ServiceUpdate
     }
 
     /// <summary>
-    /// 服务以 SYSTEM 运行，只装我们签过名的版本（<see cref="ReleaseSignature"/>）：签名里的版本号要和清单的一样，而且比现在的新
-    /// （服务器被人拿下也不能塞别的程序进来、也不能拿签过名的旧版本冒充新版本）。
+    /// 服务以 SYSTEM 运行，只装我们签过名的版本（<see cref="ReleaseSignature.VerifyUpdate"/>）：签名里的版本号要和清单的一样，而且比现在的新
+    /// （服务器被人拿下也不能塞别的程序进来、也不能拿签过名的旧版本冒充新版本）。这里没有测试开关。
     /// </summary>
     private static void CheckSigned(string staged, string version, string fromVersion)
     {
-        var signed = ReleaseSignature.Verify(staged);
-        if (signed.Version != version) throw new ReleaseSignatureException($"签名里的版本是 {signed.Version}，清单说的是 {version}");
-        if (!UpdateManifest.IsNewer(signed.Version, fromVersion)) throw new ReleaseSignatureException($"签名里的版本 {signed.Version} 不比现在的 {fromVersion} 新");
+        var signed = ReleaseSignature.VerifyUpdate(staged, version, fromVersion);
+        AgentLog.Info($"新版本的发布签名有效：{signed}");
     }
 
     /// <summary>新服务起来了：告诉在等的 --apply-update。</summary>

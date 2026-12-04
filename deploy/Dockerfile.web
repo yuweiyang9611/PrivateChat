@@ -16,15 +16,23 @@ COPY src/PrivateChat.Agent/ src/PrivateChat.Agent/
 # 开发者笔记本上构建、签过名的发布版（tools/build-agent-release.mjs → deploy/agent-release/PrivateChat.Agent.exe，不进仓库，部署时拷过来）有就用它：
 # 装成系统服务的电脑只装签名有效的版本（docs/DESIGN.md"远程协助：UAC、锁屏"），签名的私钥不在服务器上。
 # 没有（测试栈、CI）就在这里编一个不带签名的（按用户运行的老方式照样能自动升级，系统服务不会装它）。
+# 签名有两种格式：第 1 版 PCSIGN01（只有 ECDSA）、第 2 版 PCSIGN02（ECDSA + ML-DSA-87），格式见 src/PrivateChat.Agent.Core/ReleaseSignature.cs；这里只取版本号，不验签。
 # 用现成的那份时，签名里的版本号必须和这份代码的版本一样：不一样说明拷错了文件，停下（不然老方式的电脑会反复"升级"到一个旧版本）。
 COPY deploy/agent-release/ /prebuilt/
 RUN version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/PrivateChat.Agent/PrivateChat.Agent.csproj | head -n 1)" \
  && test -n "$version" \
  && if [ -f /prebuilt/PrivateChat.Agent.exe ]; then \
       f=/prebuilt/PrivateChat.Agent.exe; \
-      test "$(tail -c 8 "$f")" = "PCSIGN01" || { echo "deploy/agent-release/PrivateChat.Agent.exe 没有发布签名"; exit 1; }; \
-      n=$(tail -c 12 "$f" | head -c 2 | od -An -tu2 | tr -d ' \n'); \
-      signed="$(tail -c $((12 + 64 + n)) "$f" | head -c "$n")"; \
+      magic="$(tail -c 8 "$f")"; \
+      case "$magic" in \
+        PCSIGN02) n=$(tail -c 16 "$f" | head -c 2 | od -An -tu2 | tr -d ' \n'); \
+                  e=$(tail -c 14 "$f" | head -c 2 | od -An -tu2 | tr -d ' \n'); \
+                  m=$(tail -c 12 "$f" | head -c 2 | od -An -tu2 | tr -d ' \n'); \
+                  signed="$(tail -c $((16 + m + e + n)) "$f" | head -c "$n")" ;; \
+        PCSIGN01) n=$(tail -c 12 "$f" | head -c 2 | od -An -tu2 | tr -d ' \n'); \
+                  signed="$(tail -c $((12 + 64 + n)) "$f" | head -c "$n")" ;; \
+        *) echo "deploy/agent-release/PrivateChat.Agent.exe 没有发布签名"; exit 1 ;; \
+      esac; \
       test "$signed" = "$version" || { echo "签名里的版本 $signed 和代码的版本 $version 不一样"; exit 1; }; \
       mkdir -p /agent && cp "$f" /agent/PrivateChat.Agent.exe && echo "用笔记本上签过名的 $signed"; \
     else \

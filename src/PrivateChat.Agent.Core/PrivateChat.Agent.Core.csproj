@@ -6,7 +6,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\PrivateChat.Contracts\PrivateChat.Contracts.csproj" />
-    <!-- 自带 TLS 的后量子设置（PostQuantumTls）放在这里，测试项目才能在 Linux 上对着 OpenSSL 验 -->
+    <!-- BouncyCastle：自带 TLS 的后量子设置（PostQuantumTls，放在这里测试项目才能在 Linux 上对着 OpenSSL 验）；
+         发布签名的 ML-DSA-87 也用它验（ReleaseSignature）：Windows 10 的 CNG 没有 ML-DSA -->
     <PackageReference Include="BouncyCastle.Cryptography" />
     <InternalsVisibleTo Include="PrivateChat.Agent" />
     <InternalsVisibleTo Include="PrivateChat.Api.Tests" />

@@ -40,6 +40,8 @@ namespace PrivateChat.Agent;
 ///     PRIVATECHAT_AGENT_TEST_CA=FILE.pem     自带的 TLS 只信任这个根证书（只在 PRIVATECHAT_AGENT_TEST=1 时生效，自动化测试用）
 ///     PRIVATECHAT_AGENT_TEST_ENCODE_DELAY_MS=45   每编一帧多等这么多毫秒 × 像素数 ÷ 1280×720，装成一台编码很慢的电脑（只在 PRIVATECHAT_AGENT_TEST=1 时生效，自动化测试用）
 ///     PRIVATECHAT_AGENT_TEST_CAPTURE_DELAY_MS=45  每截一次屏多等这么多毫秒（不管截多大），装成一台截屏很慢的电脑（只在 PRIVATECHAT_AGENT_TEST=1 时生效，自动化测试用）
+///     PRIVATECHAT_AGENT_TEST_UNSIGNED_UPDATE=1    按用户运行的自动升级不核对新版本的发布签名（测试栈的安装包没签名；只在 PRIVATECHAT_AGENT_TEST=1、
+///                                             而且不是以 SYSTEM 跑时生效，自动化测试用；服务的自动升级没有这个开关，见 Updater.VerifySigned）
 /// </summary>
 internal static class Program
 {
@@ -113,7 +115,7 @@ internal static class Program
                 try
                 {
                     var signed = ReleaseSignature.Verify(signedFile);
-                    Console.WriteLine($"签名有效：版本 {signed.Version}，钥匙 {signed.KeyId}");
+                    Console.WriteLine($"签名有效：{signed}");
                     return 0;
                 }
                 catch (Exception ex) when (ex is ReleaseSignatureException or InvalidDataException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)

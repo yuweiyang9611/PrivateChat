@@ -21,6 +21,8 @@ public enum UpdateOutcome
 /// 信任谁：只信自己配置里的那台服务器，走的是和平时一样的加密连接（证书照常校验、带 Access 通行令牌）。
 /// 这台服务器本来就能让被控端不经同意开始远程（PIN、免同意名单都是它说了算），升级没有给它更多的权力。
 /// 清单里的 SHA-256 防的是下载坏了、截断了、半路被代理改了，不是防服务器本身。
+/// 核对完 SHA-256 再核对发布签名（<see cref="VerifySigned"/>，和服务的自动升级一个规矩）：服务器被人拿下，也只能让大家升级到我们签过名的版本，
+/// 塞不进别的程序。
 ///
 /// 怎么换：正在运行的 exe 在 Windows 上可以改名，所以先把自己改名成 .old，把新文件放到原来的位置
 /// （开机自启登记的就是这个路径，不用动），启动新版本，等它报"我起来了"才退出；它起不来就换回去接着跑。
@@ -155,6 +157,36 @@ public sealed class Updater(string dataDir)
             static string Ms(long? value) => value is { } ms ? $"{ms} ms" : "—";
             AgentLog.Info($"更新安装包来自网络，接收 {last.BytesReceived}/{manifest.Size} 字节，首字节 {Ms(last.FirstByteMs)}，传输 {Ms(last.TransferMs)}，核对 {Ms(last.VerifyMs)}");
             TryDelete(partial);
+        }
+    }
+
+    /// <summary>自动化测试用：测试栈的安装包没签名，设成 1 就不核对（只在 PRIVATECHAT_AGENT_TEST=1、而且不是以 SYSTEM 跑时生效）。</summary>
+    public const string UnsignedUpdateVariable = "PRIVATECHAT_AGENT_TEST_UNSIGNED_UPDATE";
+
+    /// <summary>
+    /// 下载好、SHA-256 核对过的新版本：发布签名有效，签名里的版本号和清单的一样，而且比现在的新（<see cref="ReleaseSignature.VerifyUpdate"/>，
+    /// 过渡期认不认只有 ECDSA 的旧签名也和服务一样，见 <see cref="ReleaseSignature.AcceptLegacyV1"/>）。
+    /// 不对就删掉下载的文件、抛 <see cref="ReleaseSignatureException"/>（管理员诊断里算"签名"），这次不换。
+    /// 测试开关和其他测试钩子一样要 PRIVATECHAT_AGENT_TEST=1、而且不是 SYSTEM（<see cref="Service.SessionWorker.TestSeamsAllowed"/>）：
+    /// 能改这个用户环境变量的人本来就能直接改这个用户文件夹里的程序，服务器做不到；服务的自动升级（SYSTEM）没有这个开关。
+    /// </summary>
+    public void VerifySigned(string downloaded, string version, string fromVersion)
+    {
+        if (Environment.GetEnvironmentVariable(UnsignedUpdateVariable) == "1" && Service.SessionWorker.TestSeamsAllowed())
+        {
+            AgentLog.Warn($"测试：{UnsignedUpdateVariable}=1，不核对新版本 {version} 的发布签名");
+            return;
+        }
+        try
+        {
+            var signed = ReleaseSignature.VerifyUpdate(downloaded, version, fromVersion);
+            AgentLog.Info($"新版本的发布签名有效：{signed}");
+        }
+        catch (Exception ex) when (ex is ReleaseSignatureException or CryptographicException or InvalidDataException)
+        {
+            TryDelete(downloaded); // 留着也没用：下次重新下（服务器那时候可能已经换成签好的了）
+            if (ex is ReleaseSignatureException) throw;
+            throw new ReleaseSignatureException($"发布签名读不懂：{ex.Message}");
         }
     }
 

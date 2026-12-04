@@ -229,6 +229,8 @@ internal sealed class AgentUpdateScheduler(
         AgentLog.Info($"发现新版本 {manifest.Version}（现在是 {Version}），开始下载");
         var downloaded = await _updater.DownloadAsync(server, manifest, ct, trace);
         AgentLog.Info($"新版本 {manifest.Version} 安装包就绪，大小和 SHA-256 核对无误");
+        // 服务（applyUpdate）由 ServiceUpdate 核对签名（没有测试开关）；按用户运行的在这里核对，不对就不换
+        if (applyUpdate is null) _updater.VerifySigned(downloaded, manifest.Version, Version);
 
         var installed = await installWhenIdle(manifest.Version, settings, () =>
         {
