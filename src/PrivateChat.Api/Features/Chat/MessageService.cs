@@ -108,6 +108,35 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
     }
 
     /// <summary>类型与载荷一致；引用的 blob 必须存在且发送者有权引用（自己上传或本来就能读到）。</summary>
+    /// <summary>在写入服务端消息的事务中确定收件人。参与者原本已读到上一条时，才将新记录一并标为已读。</summary>
+    internal async Task<(List<Guid> Members, List<Guid> Unmuted, List<Guid> CaughtUp)> PrepareDeliveryAsync(
+        Guid conversationId, List<Guid> participants, long? newSeq, DateTimeOffset now, CancellationToken ct)
+    {
+        var members = await db.ConversationMembers.Where(m => m.ConversationId == conversationId)
+            .Select(m => new { m.UserId, m.MutedUntil }).ToListAsync(ct);
+        List<Guid> caughtUp = [];
+        if (newSeq is { } seq && participants.Count > 0)
+        {
+            // RETURNING 只给实际发生更新的人发已读回执。
+            caughtUp = await db.Database.SqlQuery<Guid>($"""
+                UPDATE conversation_members SET last_read_seq = {seq}
+                WHERE conversation_id = {conversationId} AND user_id = ANY({participants.ToArray()}) AND last_read_seq = {seq - 1}
+                RETURNING user_id AS "Value"
+                """).ToListAsync(ct);
+        }
+        return (members.Select(m => m.UserId).ToList(),
+            members.Where(m => m.MutedUntil == null || m.MutedUntil < now).Select(m => m.UserId).ToList(), caughtUp);
+    }
+
+    internal async Task<(Conversation Conversation, string SenderName)> GetNotificationContextAsync(Guid conversationId, Guid senderId)
+    {
+        var result = await (from c in db.Conversations.AsNoTracking()
+                            from u in db.Users
+                            where c.Id == conversationId && u.Id == senderId
+                            select new { Conversation = c, SenderName = u.DisplayName }).SingleAsync();
+        return (result.Conversation, result.SenderName);
+    }
+
     private async Task ValidateAsync(Guid senderId, SendMessageRequest req, CancellationToken ct)
     {
         var attachments = req.Attachments ?? [];

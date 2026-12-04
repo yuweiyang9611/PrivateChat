@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-// 一个远端参与者的声音。单独成组件：通话界面最小化、切换布局时声音不能断。
-const props = defineProps<{ track: MediaStreamTrack; participantId: string }>()
+// 一个远端参与者的一路声音（说话的声音，或者共享屏幕时带的电脑声音）。单独成组件：通话界面最小化、切换布局时声音不能断。
+const props = defineProps<{ track: MediaStreamTrack; participantId: string; source?: string }>()
 const emit = defineEmits<{ blocked: [] }>()
 const audio = ref<HTMLAudioElement | null>(null)
 
@@ -26,5 +26,5 @@ onBeforeUnmount(() => { if (audio.value) audio.value.srcObject = null })
 </script>
 
 <template>
-  <audio ref="audio" autoplay playsinline data-testid="call-audio" :data-participant-id="participantId" />
+  <audio ref="audio" autoplay playsinline data-testid="call-audio" :data-participant-id="participantId" :data-source="source ?? 'voice'" />
 </template>

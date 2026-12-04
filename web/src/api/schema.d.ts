@@ -4854,7 +4854,7 @@ export interface components {
             kind: components["schemas"]["TrackKind"];
         };
         /** @enum {unknown} */
-        TrackKind: "Audio" | "Video" | "Screen";
+        TrackKind: "Audio" | "Video" | "Screen" | "ScreenAudio";
         TrashItemDto: {
             node: components["schemas"]["NodeDto"];
             /** Format: date-time */

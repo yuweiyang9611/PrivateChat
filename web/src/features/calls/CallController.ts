@@ -1,7 +1,7 @@
 import type { Ref } from 'vue'
 import { callsApi, isReplaced, type CallDto, type ParticipantDto } from './api'
 import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
-import { getCamera, getMicrophone, getScreen, mediaFailure, placeholderVideo, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
+import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
 import { startRingtone, stopRingtone } from './ringtone'
 
 /** outgoing：已进入、等对方接听；active：通话中；reconnecting：媒体断了，正在换新连接 */
@@ -14,12 +14,14 @@ export interface CurrentCall {
   micOn: boolean
   camOn: boolean
   screenOn: boolean
+  /** 共享屏幕时带着电脑的声音（浏览器给得出、用户在选择窗口里没取消） */
+  screenAudioOn: boolean
   /** 缩成右下角悬浮条，可以继续看聊天 */
   minimized: boolean
   mediaState: MediaState
 }
 
-export interface RemoteMedia { audio?: MediaStreamTrack; video?: MediaStreamTrack; screen?: MediaStreamTrack }
+export interface RemoteMedia { audio?: MediaStreamTrack; video?: MediaStreamTrack; screen?: MediaStreamTrack; screenAudio?: MediaStreamTrack }
 export interface CallNotice { key: string; params?: Record<string, string>; type: 'info' | 'warning' | 'error'; id: number }
 
 export interface CallControllerHost {
@@ -40,7 +42,7 @@ export interface CallControllerHost {
   notify(key: string, type?: CallNotice['type']): void
 }
 
-const SLOT: Record<TrackKind, keyof RemoteMedia> = { Audio: 'audio', Video: 'video', Screen: 'screen' }
+const SLOT: Record<TrackKind, keyof RemoteMedia> = { Audio: 'audio', Video: 'video', Screen: 'screen', ScreenAudio: 'screenAudio' }
 /** 重连：每次重新加入之间的等待 */
 export const RESTART_DELAYS_MS = [0, 1500, 4000, 8000]
 /** 连着重连这么多轮都没真正连通过，就放弃 */
@@ -70,6 +72,8 @@ export function createCallController(host: CallControllerHost) {
   let mic: MediaStreamTrack | null = null
   let cam: MediaStreamTrack | null = null
   let screen: MediaStreamTrack | null = null
+  /** 共享屏幕带的电脑声音：跟着 screen 一起来、一起走 */
+  let screenAudio: MediaStreamTrack | null = null
   let pickingScreenFor: CurrentCall | null = null
   let placeholder: PlaceholderVideo | null = null
   let facing: Facing = 'user'
@@ -170,7 +174,7 @@ export function createCallController(host: CallControllerHost) {
       logCall(`已加入通话 ${callId.slice(0, 8)}，参与者 ${joined.participantId.slice(0, 8)}${ringing ? '，等待接听' : ''}`)
       current.value = {
         callId, participantId: joined.participantId, phase: ringing ? 'outgoing' : 'active',
-        micOn: true, camOn: !!cam, screenOn: false, minimized: false, mediaState: 'connecting',
+        micOn: true, camOn: !!cam, screenOn: false, screenAudioOn: false, minimized: false, mediaState: 'connecting',
       }
       host.onJoined(callId)
       localVideo.value = cam
@@ -224,8 +228,9 @@ export function createCallController(host: CallControllerHost) {
     stopTrack(mic)
     stopTrack(cam)
     stopTrack(screen)
+    stopTrack(screenAudio)
     placeholder?.stop()
-    mic = cam = screen = null
+    mic = cam = screen = screenAudio = null
     placeholder = null
     localVideo.value = null
     localScreen.value = null
@@ -286,6 +291,7 @@ export function createCallController(host: CallControllerHost) {
     const video = cam ?? placeholder?.track
     if (video) items.push({ kind: 'Video', track: video })
     if (screen) items.push({ kind: 'Screen', track: screen })
+    if (screen && screenAudio) items.push({ kind: 'ScreenAudio', track: screenAudio })
     try {
       await s.publish(items)
     } catch (e) {
@@ -630,9 +636,10 @@ export function createCallController(host: CallControllerHost) {
       return
     }
     let track: MediaStreamTrack
+    let sound: MediaStreamTrack | null
     pickingScreenFor = cur
     try {
-      track = await getScreen()
+      ({ video: track, audio: sound } = await getScreenShare())
     } catch (e) {
       // 用户在选择窗口里点了取消也是 NotAllowedError：不提示
       if (current.value === cur && mediaFailure(e) !== 'denied') notify('calls.screenFailed', 'warning')
@@ -642,22 +649,30 @@ export function createCallController(host: CallControllerHost) {
     }
     if (current.value !== cur || !session) {
       stopTrack(track)
+      stopTrack(sound)
       return
     }
     screen = track
+    screenAudio = sound
     localScreen.value = track
     cur.screenOn = true
-    // 用户点浏览器自带的"停止共享"
+    cur.screenAudioOn = !!sound
+    // 用户点浏览器自带的停止共享
     track.addEventListener('ended', () => { if (screen === track) void stopScreen() })
+    // 声音自己先没了（画面还在）：只撤声音那一条
+    sound?.addEventListener('ended', () => { if (screenAudio === sound) void stopScreenAudio() })
     try {
-      await session.publish([{ kind: 'Screen', track }])
+      await session.publish(sound ? [{ kind: 'Screen', track }, { kind: 'ScreenAudio', track: sound }] : [{ kind: 'Screen', track }])
     } catch {
       // 被服务器拒绝（已回滚）：撤回本地状态；连接问题则由重连接手，重连后会带着屏幕重新发布
       if (session && !sessionLost && screen === track) {
         stopTrack(track)
+        stopTrack(sound)
         screen = null
+        screenAudio = null
         localScreen.value = null
         cur.screenOn = false
+        cur.screenAudioOn = false
         notify('calls.screenFailed', 'warning')
       }
     }
@@ -666,11 +681,26 @@ export function createCallController(host: CallControllerHost) {
   async function stopScreen(): Promise<void> {
     const cur = current.value
     const track = screen
+    const sound = screenAudio
     screen = null
+    screenAudio = null
     localScreen.value = null
-    if (cur) cur.screenOn = false
+    if (cur) {
+      cur.screenOn = false
+      cur.screenAudioOn = false
+    }
     stopTrack(track)
-    await session?.unpublish('Screen').catch(() => undefined)
+    stopTrack(sound)
+    await session?.unpublish('Screen', 'ScreenAudio').catch(() => undefined)
+  }
+
+  async function stopScreenAudio(): Promise<void> {
+    const cur = current.value
+    const sound = screenAudio
+    screenAudio = null
+    if (cur) cur.screenAudioOn = false
+    stopTrack(sound)
+    await session?.unpublish('ScreenAudio').catch(() => undefined)
   }
 
   function participantLeft(participantId: string, reason: string): void {

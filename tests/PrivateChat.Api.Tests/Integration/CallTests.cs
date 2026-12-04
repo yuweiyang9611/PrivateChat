@@ -900,6 +900,48 @@ public class CallTests
     }
 
     [PgFact]
+    public async Task Screen_share_with_computer_audio_publishes_and_unpublishes_both_tracks_together()
+    {
+        await using var x = await SetupAsync();
+        var conv = await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id);
+        await using var bobHub = await x.App.ConnectHubAsync("bob");
+        var call = await StartAsync(x.Admin, conv);
+        await JoinAsync(x.Admin, call.Id);
+        await JoinAsync(x.BobClient, call.Id);
+        await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio), ("1", TrackKind.Video));
+
+        // 共享屏幕带电脑声音：画面和声音一次协商里发布，是两条各自有名字的轨道；麦克风那条不受影响
+        var shared = await PublishAsync(x.Admin, call.Id, ("2", TrackKind.Screen), ("3", TrackKind.ScreenAudio));
+        var picture = shared.Tracks.Single(t => t.Kind == TrackKind.Screen).TrackName;
+        var sound = shared.Tracks.Single(t => t.Kind == TrackKind.ScreenAudio).TrackName;
+        Assert.StartsWith("screen-", picture);
+        Assert.StartsWith("screenaudio-", sound);
+        var published = new List<TrackEventDto>();
+        for (var i = 1; i <= 4; i++) published.Add(await bobHub.WaitAsync<TrackEventDto>("TrackPublished", i));
+        Assert.Contains(published, e => (e.TrackName, e.Kind) == (sound, TrackKind.ScreenAudio));
+        var adminP = (await GetAsync(x.BobClient, call.Id)).Participants.Single(p => p.UserId == x.AdminId);
+        Assert.Equal([TrackKind.Audio, TrackKind.Video, TrackKind.Screen, TrackKind.ScreenAudio], adminP.Tracks.Select(t => t.Kind).Order());
+        // 同一种只能有一条；四种一起发也在上限之内
+        Assert.Equal(HttpStatusCode.Conflict, (await x.Admin.PostJsonAsync($"/api/calls/{call.Id}/publish",
+            new PublishRequest(Offer, [new PublishTrackInput("4", TrackKind.ScreenAudio)]))).StatusCode);
+
+        // 停止共享：两条在同一次协商里关掉
+        var un = await (await x.Admin.PostJsonAsync($"/api/calls/{call.Id}/unpublish", new UnpublishRequest([picture, sound], Offer))).ReadAsync<UnpublishResponse>();
+        Assert.Equal("answer", un.Answer!.Type);
+        var close = x.App.Realtime.CallsTo("/tracks/close").Single();
+        Assert.Equal(["2", "3"], close.Body!["tracks"]!.AsArray().Select(t => t!["mid"]!.GetValue<string>()).Order());
+        var gone = new[] { await bobHub.WaitAsync<TrackEventDto>("TrackUnpublished", 1), await bobHub.WaitAsync<TrackEventDto>("TrackUnpublished", 2) };
+        Assert.Equal(new[] { picture, sound }.Order(), gone.Select(e => e.TrackName).Order());
+        Assert.Equal([TrackKind.Audio, TrackKind.Video],
+            (await GetAsync(x.BobClient, call.Id)).Participants.Single(p => p.UserId == x.AdminId).Tracks.Select(t => t.Kind).Order());
+
+        // 重连后带着四条一起重新发布（一次请求）：换一个新身份再来
+        await JoinAsync(x.Admin, call.Id);
+        var all = await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio), ("1", TrackKind.Video), ("2", TrackKind.Screen), ("3", TrackKind.ScreenAudio));
+        Assert.Equal(4, all.Tracks.Count);
+    }
+
+    [PgFact]
     public async Task Cloudflare_errors_map_to_gone_or_bad_gateway_and_partial_failures_are_reported()
     {
         await using var x = await SetupAsync();

@@ -12,7 +12,7 @@ namespace PrivateChat.Api.Features.Calls;
 
 /// <summary>在通话锁内一次提交结束状态、聊天记录和已读位置，然后投递清理与通知。</summary>
 public sealed class CallCompletion(AppDbContext db, MessageService messages, CallCleanupQueue cleanupQueue,
-    CallCompletionEvents events, PushService push, ILogger<CallCompletion> logger)
+    CallEvents events, PushService push, ILogger<CallCompletion> logger)
 {
     private static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
@@ -45,21 +45,11 @@ public sealed class CallCompletion(AppDbContext db, MessageService messages, Cal
                     var (message, created) = await messages.AddServerMessageAsync(cid, call.StartedBy, call.Id, MessageType.Call,
                         CallPush.Summary(call.Type, reason, duration), payload, ct);
 
-                    var members = await db.ConversationMembers.Where(m => m.ConversationId == cid)
-                        .Select(m => new { m.UserId, m.LastReadSeq, m.MutedUntil }).ToListAsync(ct);
-                    memberIds = members.Select(m => m.UserId).ToList();
-                    rung = members.Where(m => m.UserId != call.StartedBy && !joined.Contains(m.UserId) && (m.MutedUntil == null || m.MutedUntil < now))
-                        .Select(m => m.UserId).ToList();
-                    if (created)
-                    {
-                        record = MessageDto.From(message);
-                        caughtUp = members.Where(m => joined.Contains(m.UserId) && m.LastReadSeq == message.Seq - 1)
-                            .Select(m => m.UserId).ToList();
-                        if (caughtUp.Count > 0)
-                            await db.ConversationMembers
-                                .Where(m => m.ConversationId == cid && caughtUp.Contains(m.UserId) && m.LastReadSeq == message.Seq - 1)
-                                .ExecuteUpdateAsync(s => s.SetProperty(m => m.LastReadSeq, message.Seq), ct);
-                    }
+                    var delivery = await messages.PrepareDeliveryAsync(cid, joined, created ? message.Seq : null, now, ct);
+                    memberIds = delivery.Members;
+                    caughtUp = delivery.CaughtUp;
+                    rung = delivery.Unmuted.Where(id => id != call.StartedBy && !joined.Contains(id)).ToList();
+                    if (created) record = MessageDto.From(message);
                 }
 
                 await tx.CommitAsync(CancellationToken.None);
@@ -91,9 +81,8 @@ public sealed class CallCompletion(AppDbContext db, MessageService messages, Cal
         {
             if (reason is CallEndReason.Missed or CallEndReason.Cancelled)
             {
-                var conv = await db.Conversations.AsNoTracking().FirstAsync(c => c.Id == cid, CancellationToken.None);
-                var caller = await db.Users.AsNoTracking().FirstAsync(u => u.Id == call.StartedBy, CancellationToken.None);
-                push.SendToUsersInBackground(rung, CallPush.Missed(call, conv, caller.DisplayName), PushSender.DefaultTtlSeconds);
+                var (conversation, callerName) = await messages.GetNotificationContextAsync(cid, call.StartedBy);
+                push.SendToUsersInBackground(rung, CallPush.Missed(call, conversation, callerName), PushSender.DefaultTtlSeconds);
             }
             else
             {
@@ -108,7 +97,7 @@ public sealed class CallCompletion(AppDbContext db, MessageService messages, Cal
 }
 
 /// <summary>已提交的通话事件按原顺序发送；单条发送失败后继续发送其余通知。</summary>
-public sealed class CallCompletionEvents(IHubContext<ChatHub> hub, ILogger<CallCompletionEvents> logger)
+public sealed class CallEvents(IHubContext<ChatHub> hub, ILogger<CallEvents> logger)
 {
     public async Task BroadcastAsync(CallDto call, List<Guid>? memberIds, MessageDto? record, List<Guid> caughtUp)
     {
@@ -116,16 +105,16 @@ public sealed class CallCompletionEvents(IHubContext<ChatHub> hub, ILogger<CallC
         var groups = memberIds?.Select(ChatEvents.UserGroup).ToList();
         IClientProxy Audience() => groups is null ? hub.Clients.All : hub.Clients.Groups(groups);
 
-        await SendAsync(Audience, ChatEvents.CallUpdated, call, call.Id);
+        await SendCommittedAsync(Audience, call.Id, ChatEvents.CallUpdated, call);
         if (record is null) return;
 
-        await SendAsync(Audience, ChatEvents.MessageReceived, record, call.Id);
+        await SendCommittedAsync(Audience, call.Id, ChatEvents.MessageReceived, record);
         foreach (var userId in caughtUp)
-            await SendAsync(() => hub.Clients.Group(ChatEvents.UserGroup(userId)), ChatEvents.ReadReceipt,
-                new ReadReceiptDto(record.ConversationId, userId, record.Seq), call.Id);
+            await SendCommittedAsync(() => hub.Clients.Group(ChatEvents.UserGroup(userId)), call.Id, ChatEvents.ReadReceipt,
+                new ReadReceiptDto(record.ConversationId, userId, record.Seq));
     }
 
-    private async Task SendAsync(Func<IClientProxy> audience, string eventName, object payload, Guid callId)
+    internal async Task SendCommittedAsync(Func<IClientProxy> audience, Guid callId, string eventName, object payload)
     {
         try
         {
@@ -165,7 +154,7 @@ internal static class CallParticipantDeparture
         // 同一次操作里一起离开的人（LeftAt == now）在这条轨道的整个时长里都在接收
         var receivers = call.Participants.Where(p => (p.LeftAt == null || p.LeftAt >= now) && p.UserId != owner.UserId).Select(p => p.UserId).Distinct().Count();
         var seconds = Math.Max(0, (now - track.PublishedAt).TotalSeconds);
-        var bitsPerSecond = track.Kind switch { TrackKind.Audio => 32_000, TrackKind.Video => 1_000_000, _ => 1_200_000 };
+        var bitsPerSecond = track.Kind switch { TrackKind.Audio => 32_000, TrackKind.ScreenAudio => 96_000, TrackKind.Video => 1_000_000, _ => 1_200_000 };
         call.EgressBytesEstimate += (long)(seconds * bitsPerSecond / 8 * receivers);
     }
 }

@@ -137,7 +137,7 @@ builder.Services.AddHostedService<PushWorker>();
 builder.Services.AddSingleton<CallLocks>();
 builder.Services.AddScoped<CallService>();
 builder.Services.AddScoped<CallCompletion>();
-builder.Services.AddScoped<CallCompletionEvents>();
+builder.Services.AddScoped<CallEvents>();
 builder.Services.AddHostedService<CallMaintenanceWorker>();
 builder.Services.AddSingleton<AgentRegistry>();
 builder.Services.AddSingleton<RemoteRelay>();

@@ -50,6 +50,8 @@ const ctl = vi.hoisted(() => ({
   sessionError: false,
   micError: null as string | null,
   camError: null as string | null,
+  /** 共享屏幕时浏览器给不给电脑的声音（默认不给：Firefox、Safari，或者用户在选择窗口里取消了） */
+  screenAudio: false,
   tracks: [] as unknown[],
   ringtone: [] as string[],
   participantSeq: 0,
@@ -121,9 +123,10 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
       return true
     }
     isPublished(kind: string): boolean { return this.published.some((p) => p.kind === kind) }
-    async unpublish(kind: string): Promise<void> {
-      this.unpublished.push(kind)
-      this.published = this.published.filter((p) => p.kind !== kind)
+    async unpublish(...kinds: string[]): Promise<void> {
+      // 和真的一样：没在发布的种类不算
+      for (const kind of kinds) if (this.published.some((p) => p.kind === kind)) this.unpublished.push(kind)
+      this.published = this.published.filter((p) => !kinds.includes(p.kind))
     }
     setSubscriptions(refs: Ref[]): void { this.subscriptions = refs }
     close(): void { this.closed = true }
@@ -151,7 +154,7 @@ vi.mock('@/features/calls/rtc/media', () => {
     mediaFailure: (e: { name?: string }) => (e?.name === 'NotAllowedError' ? 'denied' : e?.name === 'NotFoundError' ? 'not-found' : 'unknown'),
     getMicrophone: async () => (ctl.micError ? fail(ctl.micError) : make('audio', 'mic')),
     getCamera: async (facing = 'user') => (ctl.camError ? fail(ctl.camError) : make('video', `camera-${facing}`)),
-    getScreen: async () => make('video', 'screen'),
+    getScreenShare: async () => ({ video: make('video', 'screen'), audio: ctl.screenAudio ? make('audio', 'screen-audio') : null }),
     placeholderVideo: () => {
       const track = make('video', 'placeholder')
       return { track, stop: () => track.stop() }
@@ -268,7 +271,7 @@ beforeEach(() => {
     config: { enabled: true, ringSeconds: 60, heartbeatSeconds: 10 },
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
-    starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, tracks: [], ringtone: [], participantSeq: 0, supported: true,
+    starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, tracks: [], ringtone: [], participantSeq: 0, supported: true,
     createdConversations: [], uploadsUnfinished: 0,
   })
   localStorage.clear()
@@ -393,6 +396,40 @@ describe('来电', () => {
     expect(ctl.ringtone).toEqual([])
   })
 
+  it.each(['incoming', 'ended'] as const)('列表请求期间收到 %s，晚到的列表保留事件结果', async (event) => {
+    const { store } = await boot()
+    const c = incomingFromDad()
+    const { callsApi } = await import('@/features/calls/api')
+    let respond!: (calls: CallDto[]) => void
+    vi.spyOn(callsApi, 'active').mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+    if (event === 'ended') store.onIncomingCall(c)
+    const refresh = store.refresh()
+    if (event === 'incoming') store.onIncomingCall(c)
+    else store.onCallUpdated({ ...c, endedAt: new Date().toISOString(), endReason: 'Cancelled' })
+    const other = call('other', { startedBy: ME })
+    respond(event === 'incoming' ? [other] : [c, other])
+    await refresh
+    expect(store.incoming?.id ?? null).toBe(event === 'incoming' ? c.id : null)
+    expect(store.calls[c.id] !== undefined).toBe(event === 'incoming')
+    expect(store.calls.other).toEqual(other)
+  })
+
+  it('刷新首次载入通话时也保留期间收到的另一台设备接听事件', async () => {
+    const { store } = await boot()
+    const c = incomingFromDad()
+    const { callsApi } = await import('@/features/calls/api')
+    let respond!: (calls: CallDto[]) => void
+    vi.spyOn(callsApi, 'active').mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+    const refresh = store.refresh()
+    const phone = participant('my-phone', ME)
+    store.onParticipantJoined({ callId: c.id, participant: phone })
+    respond([c])
+    await refresh
+    expect(store.calls[c.id]?.participants).toContainEqual(phone)
+    expect(store.incoming).toBeNull()
+    expect(ctl.ringtone).toEqual([])
+  })
+
   it('在另一台设备上接听或拒接了，这边不再响', async () => {
     const { store } = await boot()
     store.onIncomingCall(incomingFromDad())
@@ -454,9 +491,10 @@ describe('接听与通话中', () => {
     vi.spyOn(lastSession(), 'replaceTrack').mockImplementationOnce(() => new Promise((resolve) => { replaced = resolve }))
     const closingCamera = store.toggleCam()
     const media = await import('@/features/calls/rtc/media')
-    const lateScreen = await media.getScreen()
-    let picked!: (track: MediaStreamTrack) => void
-    const picker = vi.spyOn(media, 'getScreen').mockImplementationOnce(() => new Promise((resolve) => { picked = resolve }))
+    ctl.screenAudio = true
+    const lateScreen = await media.getScreenShare()
+    let picked!: (share: Awaited<ReturnType<typeof media.getScreenShare>>) => void
+    const picker = vi.spyOn(media, 'getScreenShare').mockImplementationOnce(() => new Promise((resolve) => { picked = resolve }))
     const sharing = store.toggleScreen()
     await store.toggleScreen()
     expect(picker).toHaveBeenCalledTimes(1)
@@ -466,7 +504,8 @@ describe('接听与通话中', () => {
     picked(lateScreen)
     replaced(true)
     await Promise.all([closingCamera, sharing])
-    expect((lateScreen as unknown as FakeTrack).stopped).toBe(true)
+    expect((lateScreen.video as unknown as FakeTrack).stopped).toBe(true)
+    expect((lateScreen.audio as unknown as FakeTrack).stopped).toBe(true)
     expect(store.current).toBeNull()
     expect(store.localScreen).toBeNull()
   })
@@ -896,6 +935,75 @@ describe('开关', () => {
     expect(s.unpublished).toEqual(['Screen'])
     expect(store.current?.screenOn).toBe(false)
     expect(store.localScreen).toBeNull()
+  })
+
+  it('共享屏幕带电脑的声音：画面和声音一起发布、一起撤掉，自己这边显示"正在共享屏幕和电脑的声音"', async () => {
+    ctl.screenAudio = true
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    const s = lastSession()
+    await store.toggleScreen()
+    expect(s.published.map((p) => [p.kind, p.track.label])).toEqual([['Audio', 'mic'], ['Video', 'camera-user'], ['Screen', 'screen'], ['ScreenAudio', 'screen-audio']])
+    expect(store.current).toMatchObject({ screenOn: true, screenAudioOn: true })
+
+    await store.toggleScreen()
+    expect(s.unpublished).toEqual(['Screen', 'ScreenAudio'])
+    expect(store.current).toMatchObject({ screenOn: false, screenAudioOn: false })
+    expect(tracks().filter((t) => t.label.startsWith('screen')).map((t) => t.stopped)).toEqual([true, true])
+    // 麦克风不受影响
+    expect(tracks().find((t) => t.label === 'mic')!.stopped).toBe(false)
+  })
+
+  it('浏览器不给电脑的声音：只共享画面，提示里不说有声音', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio', 'Video', 'Screen'])
+    expect(store.current).toMatchObject({ screenOn: true, screenAudioOn: false })
+  })
+
+  it('共享着的电脑声音自己断了：只撤声音那一条，画面接着共享', async () => {
+    ctl.screenAudio = true
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    const s = lastSession()
+    await store.toggleScreen()
+    tracks().find((t) => t.label === 'screen-audio')!.end()
+    await settle()
+    expect(s.unpublished).toEqual(['ScreenAudio'])
+    expect(store.current).toMatchObject({ screenOn: true, screenAudioOn: false })
+    expect(tracks().find((t) => t.label === 'screen')!.stopped).toBe(false)
+    // 再停共享：只剩画面要撤
+    await store.toggleScreen()
+    expect(s.unpublished).toEqual(['ScreenAudio', 'Screen'])
+  })
+
+  it('共享屏幕和电脑声音时连接断了：重连后四条轨道一起重新发布', async () => {
+    ctl.screenAudio = true
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    lastSession().handlers.onConnectionLost('ice-failed')
+    await settle(5)
+    expect(sessions()).toHaveLength(2)
+    expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio', 'Video', 'Screen', 'ScreenAudio'])
+    expect(store.current).toMatchObject({ screenOn: true, screenAudioOn: true })
+  })
+
+  it('对方共享屏幕带了电脑的声音：单独一路收下来，和说话的声音分开', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    store.onTrackPublished({ callId: 'call-1', participantId: 'p-dad', trackName: 'screenaudio-dad', kind: 'ScreenAudio' })
+    expect(lastSession().subscriptions).toContainEqual({ participantId: 'p-dad', trackName: 'screenaudio-dad', kind: 'ScreenAudio' })
+    const voice = { id: 'voice' }
+    const sound = { id: 'sound' }
+    lastSession().handlers.onRemoteTrack({ participantId: 'p-dad', trackName: 'audio-dad', kind: 'Audio' }, voice)
+    lastSession().handlers.onRemoteTrack({ participantId: 'p-dad', trackName: 'screenaudio-dad', kind: 'ScreenAudio' }, sound)
+    expect(store.remote['p-dad']).toMatchObject({ audio: voice, screenAudio: sound })
+    lastSession().handlers.onRemoteTrackGone({ participantId: 'p-dad', trackName: 'screenaudio-dad', kind: 'ScreenAudio' })
+    expect(store.remote['p-dad']?.screenAudio).toBeUndefined()
+    expect(store.remote['p-dad']?.audio).toBe(voice)
   })
 
   it('共享屏幕被服务器拒绝：撤回本地状态并提示', async () => {

@@ -1,6 +1,7 @@
 import { SerialQueue } from './queue'
 
-export type TrackKind = 'Audio' | 'Video' | 'Screen'
+/** ScreenAudio：共享屏幕时带上的电脑声音，和麦克风（Audio）分开的一条轨道 */
+export type TrackKind = 'Audio' | 'Video' | 'Screen' | 'ScreenAudio'
 export interface SessionDescription { type: string; sdp: string }
 /** 一条远端轨道在应用里的名字：谁发布的、叫什么。Cloudflare 的会话 Id 只有服务端知道 */
 export interface RemoteTrackRef { participantId: string; trackName: string; kind: TrackKind }
@@ -56,6 +57,8 @@ const REJECTED_BEFORE_FORWARD = new Set([400, 403, 409])
 function encodingsFor(kind: TrackKind): RTCRtpEncodingParameters[] | undefined {
   if (kind === 'Video') return [{ maxBitrate: 1_200_000 }]
   if (kind === 'Screen') return [{ maxBitrate: 2_500_000 }]
+  // 电脑的声音多半是音乐、视频：比人声（浏览器默认三十多 kbps）给得宽一些
+  if (kind === 'ScreenAudio') return [{ maxBitrate: 96_000 }]
   return undefined
 }
 
@@ -187,17 +190,21 @@ export class RealtimeSession {
     return this.published.has(kind)
   }
 
-  /** 取消发布（停止共享屏幕）：协商式关闭，订阅方收到 TrackUnpublished 后各自停止接收 */
-  unpublish(kind: TrackKind): Promise<void> {
+  /** 取消发布（停止共享屏幕；带着电脑声音时两条一起，只协商一次）：协商式关闭，订阅方收到 TrackUnpublished 后各自停止接收 */
+  unpublish(...kinds: TrackKind[]): Promise<void> {
     return this.pubQueue.run(async () => {
-      const entry = this.published.get(kind)
-      if (!entry || this.closed || this.lost) return
-      this.published.delete(kind)
+      if (this.closed || this.lost) return
+      const entries = kinds.flatMap((kind) => {
+        const entry = this.published.get(kind)
+        this.published.delete(kind)
+        return entry ? [entry] : []
+      })
+      if (!entries.length) return
       try {
-        entry.transceiver.stop()
+        for (const entry of entries) entry.transceiver.stop()
         await this.pub.setLocalDescription(await this.pub.createOffer())
         await gathered(this.pub)
-        const res = await this.signaling.unpublish([entry.trackName], describe(this.pub.localDescription))
+        const res = await this.signaling.unpublish(entries.map((e) => e.trackName), describe(this.pub.localDescription))
         if (res.answer) await this.pub.setRemoteDescription(res.answer as RTCSessionDescriptionInit)
         else await this.pub.setLocalDescription({ type: 'rollback' })
       } catch (e) {

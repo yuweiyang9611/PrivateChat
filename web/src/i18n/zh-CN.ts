@@ -99,6 +99,7 @@ export default {
     share: '共享屏幕',
     stopShare: '停止共享',
     sharingScreen: '你正在共享屏幕，通话里的人都能看到',
+    sharingScreenAudio: '你正在共享屏幕和电脑的声音，通话里的人都能看到、听到',
     screen: '屏幕',
     screenOf: '{name}的屏幕',
     screenWaiting: '正在接收{name}的屏幕…',

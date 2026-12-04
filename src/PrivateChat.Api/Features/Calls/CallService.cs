@@ -43,6 +43,7 @@ public sealed class CallService(
     CloudflareRealtimeClient realtime,
     IHubContext<ChatHub> hub,
     CallCompletion completion,
+    CallEvents events,
     PushService push,
     CallLocks locks,
     CallCleanupQueue cleanupQueue,
@@ -156,10 +157,10 @@ public sealed class CallService(
         var dto = CallDto.From(call);
         var others = conv.Members.Where(m => m.UserId != me).ToList();
         if (others.Count > 0)
-            await SendCommittedAsync(() => hub.Clients.Groups(others.Select(m => ChatEvents.UserGroup(m.UserId)).ToList()),
+            await events.SendCommittedAsync(() => hub.Clients.Groups(others.Select(m => ChatEvents.UserGroup(m.UserId)).ToList()),
                 call.Id, ChatEvents.IncomingCall, dto);
         // 发起人的其它设备也知道这通通话
-        await SendCommittedAsync(() => hub.Clients.Group(ChatEvents.UserGroup(me)), call.Id, ChatEvents.CallUpdated, dto);
+        await events.SendCommittedAsync(() => hub.Clients.Group(ChatEvents.UserGroup(me)), call.Id, ChatEvents.CallUpdated, dto);
 
         var now = DateTimeOffset.UtcNow;
         var ring = others.Where(m => m.MutedUntil == null || m.MutedUntil < now).Select(m => m.UserId).ToList();
@@ -220,9 +221,9 @@ public sealed class CallService(
         if (await CommittedAudienceAsync(call) is { } audience)
         {
             foreach (var old in replaced)
-                await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, old.Id, old.UserId, "replaced"));
-            await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantJoined, new ParticipantEventDto(call.Id, ParticipantDto.From(participant)));
-            if (answeredNow) await SendCommittedAsync(audience, call.Id, ChatEvents.CallUpdated, CallDto.From(call));
+                await events.SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, old.Id, old.UserId, "replaced"));
+            await events.SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantJoined, new ParticipantEventDto(call.Id, ParticipantDto.From(participant)));
+            if (answeredNow) await events.SendCommittedAsync(audience, call.Id, ChatEvents.CallUpdated, CallDto.From(call));
         }
 
         try
@@ -261,7 +262,7 @@ public sealed class CallService(
             await db.SaveChangesAsync(ct);
         }
         if (await CommittedAudienceAsync(call) is { } audience)
-            await SendCommittedAsync(audience, call.Id, ChatEvents.CallDeclined, new CallDeclinedDto(call.Id, me));
+            await events.SendCommittedAsync(audience, call.Id, ChatEvents.CallDeclined, new CallDeclinedDto(call.Id, me));
         // 群聊里拒接：自己其它设备上还在响的通知收掉
         if (call.ConversationId is { } cid)
         {
@@ -320,7 +321,7 @@ public sealed class CallService(
     public async Task<PublishResponse> PublishAsync(Guid me, Guid callId, PublishRequest req, CancellationToken ct, Guid? participantId = null)
     {
         ValidateSdp(req.Offer, "offer");
-        if (req.Tracks is not { Count: >= 1 and <= 3 }) throw ApiException.BadRequest("一次发布 1–3 条轨道");
+        if (req.Tracks is not { Count: >= 1 and <= 4 }) throw ApiException.BadRequest("一次发布 1–4 条轨道");
         if (req.Tracks.Any(t => string.IsNullOrWhiteSpace(t.Mid) || t.Mid.Length > 16)) throw ApiException.BadRequest("mid 无效");
         if (req.Tracks.Select(t => t.Kind).Distinct().Count() != req.Tracks.Count) throw ApiException.BadRequest("同一种轨道只能发布一条");
 
@@ -362,9 +363,9 @@ public sealed class CallService(
         if (await CommittedAudienceAsync(call) is { } audience)
         {
             foreach (var t in ok)
-                await SendCommittedAsync(audience, call.Id, ChatEvents.TrackPublished, new TrackEventDto(call.Id, current.Id, t.Name, t.Input.Kind));
+                await events.SendCommittedAsync(audience, call.Id, ChatEvents.TrackPublished, new TrackEventDto(call.Id, current.Id, t.Name, t.Input.Kind));
             // 发布视频即视为开了摄像头：别人在加入快照里看到的可能还是旧状态，要单独广播
-            if (camChanged) await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
+            if (camChanged) await events.SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
         }
         // 部分失败也把 answer 交回去：浏览器要靠它回到 stable，没成功的轨道由前端决定重试
         return new PublishResponse(cf.SessionDescription, ok.Select(t => new PublishedTrackDto(t.Input.Mid, t.Name, t.Input.Kind)).ToList());
@@ -402,8 +403,8 @@ public sealed class CallService(
             if (call.EndedAt is null && current.LeftAt is null && await CommittedAudienceAsync(call) is { } audience)
             {
                 foreach (var t in closed)
-                    await SendCommittedAsync(audience, call.Id, ChatEvents.TrackUnpublished, new TrackEventDto(call.Id, current.Id, t.TrackName, t.Kind));
-                if (camChanged) await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
+                    await events.SendCommittedAsync(audience, call.Id, ChatEvents.TrackUnpublished, new TrackEventDto(call.Id, current.Id, t.TrackName, t.Kind));
+                if (camChanged) await events.SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantUpdated, new ParticipantEventDto(call.Id, ParticipantDto.From(current)));
             }
         }
         return new UnpublishResponse(cf.SessionDescription);
@@ -494,7 +495,7 @@ public sealed class CallService(
         p.CamOn = req.CamOn;
         await db.SaveChangesAsync(ct);
         if (await CommittedAudienceAsync(callId) is { } audience)
-            await SendCommittedAsync(audience, callId, ChatEvents.ParticipantUpdated, new ParticipantEventDto(callId, ParticipantDto.From(p)));
+            await events.SendCommittedAsync(audience, callId, ChatEvents.ParticipantUpdated, new ParticipantEventDto(callId, ParticipantDto.From(p)));
     }
 
     /// <summary>
@@ -689,7 +690,7 @@ public sealed class CallService(
         Cleanup(cleanup);
         if (await CommittedAudienceAsync(call) is not { } audience) return;
         foreach (var p in leaving)
-            await SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, p.Id, p.UserId, reason));
+            await events.SendCommittedAsync(audience, call.Id, ChatEvents.ParticipantLeft, new ParticipantLeftDto(call.Id, p.Id, p.UserId, reason));
     }
 
     private Task<Func<IClientProxy>?> CommittedAudienceAsync(CallSession call) => CommittedAudienceAsync(call.Id, call);
@@ -713,18 +714,6 @@ public sealed class CallService(
         }
     }
 
-    /// <summary>已提交的变更逐条广播：不跟随请求取消，单条失败记日志后继续发其余的。</summary>
-    private async Task SendCommittedAsync(Func<IClientProxy> audience, Guid callId, string eventName, object payload)
-    {
-        try
-        {
-            await audience().SendAsync(eventName, payload, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "通话 {CallId} 广播 {EventName} 失败", callId, eventName);
-        }
-    }
 }
 
 /// <summary>来电相关推送与通话记录的文案。</summary>

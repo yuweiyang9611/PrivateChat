@@ -1,7 +1,8 @@
 namespace PrivateChat.Api.Domain;
 
 public enum CallType { Audio, Video, Meeting }
-public enum TrackKind { Audio, Video, Screen }
+/// <summary>ScreenAudio：共享屏幕时带上的电脑声音（浏览器给得出才有），和麦克风分开发布，停止共享时一起撤掉。</summary>
+public enum TrackKind { Audio, Video, Screen, ScreenAudio }
 
 /// <summary>通话怎么结束的；写进通话记录消息。</summary>
 public enum CallEndReason

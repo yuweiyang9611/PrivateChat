@@ -50,6 +50,14 @@ export const useCallsStore = defineStore('calls', () => {
   /** refresh 的先后：每次发出 +1；appliedRefresh 是已经用上的那一次 */
   let refreshSeq = 0
   let appliedRefresh = 0
+  type CallChange = (list: Record<string, CallDto>) => void
+  const inFlightChanges = new Set<CallChange[]>()
+
+  // 立即更新界面；每个在途列表响应还要重放请求发出后的变更。响铃等副作用只在收到事件时执行。
+  function applyChange(change: CallChange): void {
+    change(calls.value)
+    for (const changes of inFlightChanges) changes.push(change)
+  }
   const enabled = computed(() => !!config.value?.enabled)
   const incoming = computed(() => (incomingId.value ? calls.value[incomingId.value] ?? null : null))
   const currentCall = computed(() => (current.value ? calls.value[current.value.callId] ?? null : null))
@@ -71,7 +79,8 @@ export const useCallsStore = defineStore('calls', () => {
     saveSnapshot(call, preserveAnswer = false) {
       // 重连时，别用较早的加入快照盖掉 SignalR 已经送到的接听时间。
       const previousAnswer = preserveAnswer ? calls.value[call.id]?.answeredAt : null
-      calls.value[call.id] = previousAnswer && !call.answeredAt ? { ...call, answeredAt: previousAnswer } : call
+      const snapshot = previousAnswer && !call.answeredAt ? { ...call, answeredAt: previousAnswer } : call
+      applyChange(list => { list[call.id] = snapshot })
       return calls.value[call.id]!
     },
     onJoined(id) {
@@ -80,11 +89,11 @@ export const useCallsStore = defineStore('calls', () => {
     },
     onJoinExpired(id) {
       if (incomingId.value === id) clearIncoming()
-      delete calls.value[id]
+      applyChange(list => { delete list[id] })
     },
     onFinished(id) {
       sharerRejoining.value = {}
-      if (id && calls.value[id]?.endedAt) delete calls.value[id]
+      if (id && calls.value[id]?.endedAt) applyChange(list => { delete list[id] })
       // 通话期间又来了别的电话：现在可以响了。
       if (incomingId.value && isRinging(incoming.value ?? undefined)) controller.ringIncoming()
     },
@@ -137,11 +146,13 @@ export const useCallsStore = defineStore('calls', () => {
   async function refresh(): Promise<void> {
     if (!me()) return
     const identity = identityRevision
+    const changes: CallChange[] = []
     try {
       const settings = config.value ?? await callsApi.config()
       if (identity !== identityRevision) return
       config.value = settings
       const seq = ++refreshSeq
+      inFlightChanges.add(changes)
       const [active, roomList] = await Promise.all([callsApi.active(), callsApi.rooms()])
       if (identity !== identityRevision) return
       // 两次刷新重叠（重连和切回前台几乎同时）、先发的后到：后发的那份更新，已经用上了就别被旧的盖回去
@@ -152,14 +163,17 @@ export const useCallsStore = defineStore('calls', () => {
       // 我正在其中的通话可能不在列表里（刚结束）：留给下面的对账处理
       const cur = current.value
       if (cur && !next[cur.callId] && calls.value[cur.callId]) next[cur.callId] = calls.value[cur.callId]!
+      for (const change of changes) change(next)
       calls.value = next
 
       if (incomingId.value && (!next[incomingId.value] || !shouldRing(next[incomingId.value]!))) clearIncoming()
-      const ringing = active.find((c) => shouldRing(c))
+      const ringing = Object.values(next).find(shouldRing)
       if (ringing && !incomingId.value) ring(ringing)
       if (cur) await controller.reconcileCurrent()
     } catch {
       // 服务器不通：保持现状，下次连上再对
+    } finally {
+      inFlightChanges.delete(changes)
     }
   }
 
@@ -214,7 +228,7 @@ export const useCallsStore = defineStore('calls', () => {
 
   function onIncomingCall(c: CallDto): void {
     if (!me()) return
-    calls.value[c.id] = c
+    applyChange(list => { list[c.id] = c })
     if (shouldRing(c) && !incomingId.value) ring(c)
   }
 
@@ -229,11 +243,11 @@ export const useCallsStore = defineStore('calls', () => {
         calls.value[c.id] = c
         controller.finish(outgoing && c.endReason === 'Declined' ? 'calls.declinedByPeer' : outgoing && c.endReason === 'Missed' ? 'calls.noAnswer' : 'calls.ended')
       }
-      delete calls.value[c.id]
+      applyChange(list => { delete list[c.id] })
       dismissed.delete(c.id)
       return
     }
-    calls.value[c.id] = c
+    applyChange(list => { list[c.id] = c })
     // 群聊里别人接了：不再算响铃（和 refresh 的判断一致），弹窗收起，聊天页仍可"加入通话"
     if (incomingId.value === c.id && !isRinging(c)) clearIncoming()
     if (cur?.callId === c.id) {
@@ -243,11 +257,12 @@ export const useCallsStore = defineStore('calls', () => {
   }
 
   function onParticipantJoined(e: ParticipantEvent): void {
-    const c = calls.value[e.callId]
-    if (c) {
+    applyChange(list => {
+      const c = list[e.callId]
+      if (!c) return
       c.participants = [...c.participants.filter((p) => p.id !== e.participant.id), e.participant]
       if (!c.joinedUserIds.includes(e.participant.userId)) c.joinedUserIds = [...c.joinedUserIds, e.participant.userId]
-    }
+    })
     // 我在另一台设备上接了：这边不用再响
     if (e.participant.userId === me() && incomingId.value === e.callId && current.value?.participantId !== e.participant.id) clearIncoming()
     if (current.value?.callId === e.callId) controller.syncSubscriptions()
@@ -256,7 +271,10 @@ export const useCallsStore = defineStore('calls', () => {
   function onParticipantLeft(e: ParticipantLeftEvent): void {
     const c = calls.value[e.callId]
     const left = c?.participants.find((p) => p.id === e.participantId)
-    if (c) c.participants = c.participants.filter((p) => p.id !== e.participantId)
+    applyChange(list => {
+      const call = list[e.callId]
+      if (call) call.participants = call.participants.filter(p => p.id !== e.participantId)
+    })
     // 正在共享屏幕的人重连了（换了新身份，屏幕要等他重新发布才回来）：记一会儿，看的人那边画面位置先留着
     if (e.reason === 'replaced' && left?.tracks.some((t) => t.kind === 'Screen')) {
       sharerRejoining.value = { ...sharerRejoining.value, [left.userId]: Date.now() + SHARER_REJOIN_MS }
@@ -267,20 +285,25 @@ export const useCallsStore = defineStore('calls', () => {
   }
 
   function onParticipantUpdated(e: ParticipantEvent): void {
-    const c = calls.value[e.callId]
-    if (!c) return
-    c.participants = c.participants.map((p) => (p.id === e.participant.id ? { ...e.participant, tracks: p.tracks } : p))
+    applyChange(list => {
+      const c = list[e.callId]
+      if (c) c.participants = c.participants.map(p => p.id === e.participant.id ? { ...e.participant, tracks: p.tracks } : p)
+    })
   }
 
   function onTrackPublished(e: TrackEvent): void {
-    const p = calls.value[e.callId]?.participants.find((x) => x.id === e.participantId)
-    if (p && !p.tracks.some((t) => t.trackName === e.trackName)) p.tracks = [...p.tracks, { trackName: e.trackName, kind: e.kind }]
+    applyChange(list => {
+      const p = list[e.callId]?.participants.find(x => x.id === e.participantId)
+      if (p && !p.tracks.some(t => t.trackName === e.trackName)) p.tracks = [...p.tracks, { trackName: e.trackName, kind: e.kind }]
+    })
     if (current.value?.callId === e.callId) controller.syncSubscriptions()
   }
 
   function onTrackUnpublished(e: TrackEvent): void {
-    const p = calls.value[e.callId]?.participants.find((x) => x.id === e.participantId)
-    if (p) p.tracks = p.tracks.filter((t) => t.trackName !== e.trackName)
+    applyChange(list => {
+      const p = list[e.callId]?.participants.find(x => x.id === e.participantId)
+      if (p) p.tracks = p.tracks.filter(t => t.trackName !== e.trackName)
+    })
     if (current.value?.callId === e.callId) controller.syncSubscriptions()
   }
 
@@ -319,7 +342,7 @@ export const useCallsStore = defineStore('calls', () => {
     }
     if (identity !== identityRevision) return false
     const { call, created } = started
-    calls.value[call.id] = call
+    applyChange(list => { list[call.id] = call })
     const ok = await enter(call.id, call.type !== 'Audio')
     // 这次新建的通话自己却没能进去（没有麦克风、加入失败）：取消掉，别让对方空响、接起来是一通没人的电话
     if (!ok && identity === identityRevision && created && current.value?.callId !== call.id) {
@@ -386,7 +409,7 @@ export const useCallsStore = defineStore('calls', () => {
       notify('calls.alreadyEnded')
       return
     }
-    calls.value[c.id] = c
+    applyChange(list => { list[c.id] = c })
     if (action === 'answer') {
       dismissed.delete(c.id)
       await enter(c.id, c.type !== 'Audio')

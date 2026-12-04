@@ -41,10 +41,10 @@ public class CallCompletionTests
         services.AddLogging();
         services.AddSignalR();
         services.AddSingleton<HubLifetimeManager<ChatHub>>(transport);
-        services.AddScoped<CallCompletionEvents>();
+        services.AddScoped<CallEvents>();
         using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();
-        var events = scope.ServiceProvider.GetRequiredService<CallCompletionEvents>();
+        var events = scope.ServiceProvider.GetRequiredService<CallEvents>();
         var alice = Guid.NewGuid();
         var bob = Guid.NewGuid();
         var conv = Guid.NewGuid();

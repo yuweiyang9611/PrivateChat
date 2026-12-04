@@ -99,6 +99,7 @@ export default {
     share: 'Share screen',
     stopShare: 'Stop sharing',
     sharingScreen: 'Everyone on the call can see your screen.',
+    sharingScreenAudio: 'Everyone on the call can see your screen and hear your computer’s sound.',
     screen: 'Screen',
     screenOf: '{name}’s screen',
     screenWaiting: 'Waiting for {name}’s screen…',

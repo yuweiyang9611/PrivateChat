@@ -283,10 +283,14 @@ function hangupFromMini(): void {
 const overlayEl = ref<HTMLElement | null>(null)
 useEventListener(overlayEl, 'gesturestart', (e: Event) => e.preventDefault(), { passive: false })
 
+// 每人最多两路声音：说话的声音，和共享屏幕时带的电脑声音（各用各的播放器，互不打断）
 const audios = computed(() =>
   calls.others.flatMap((p) => {
-    const track = calls.remote[p.id]?.audio
-    return track ? [{ id: p.id, track }] : []
+    const media = calls.remote[p.id]
+    return [
+      ...(media?.audio ? [{ key: p.id, id: p.id, track: media.audio, source: 'voice' }] : []),
+      ...(media?.screenAudio ? [{ key: `${p.id}/screen`, id: p.id, track: media.screenAudio, source: 'screen' }] : []),
+    ]
   }),
 )
 
@@ -304,7 +308,7 @@ const self = computed(() => session.user?.displayName ?? '')
 <template>
   <div>
     <div class="hidden">
-      <CallAudio v-for="a in audios" :key="a.id" ref="audioEls" :track="a.track" :participant-id="a.id" @blocked="blocked = true" />
+      <CallAudio v-for="a in audios" :key="a.key" ref="audioEls" :track="a.track" :participant-id="a.id" :source="a.source" @blocked="blocked = true" />
     </div>
     <!-- 画中画用的画面（见 openPip） -->
     <video v-if="pipSupported" ref="pipVideo" class="pc-pip-source" autoplay playsinline muted aria-hidden="true" data-testid="call-pip-video" />
@@ -374,10 +378,11 @@ const self = computed(() => session.user?.displayName ?? '')
           class="flex shrink-0 items-center gap-3 rounded-xl px-4 py-2 text-base font-medium"
           style="background: var(--pc-primary); color: #2b211a"
           data-testid="call-sharing"
+          :data-audio="cur.screenAudioOn"
           :inert="expanded"
         >
           <el-icon :size="20"><Monitor /></el-icon>
-          <span class="min-w-0 flex-1">{{ t('calls.sharingScreen') }}</span>
+          <span class="min-w-0 flex-1">{{ t(cur.screenAudioOn ? 'calls.sharingScreenAudio' : 'calls.sharingScreen') }}</span>
           <button
             class="touch-target h-11 shrink-0 rounded-full px-5 font-semibold"
             style="background: #fff; color: #1b1714"

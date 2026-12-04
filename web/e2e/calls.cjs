@@ -105,12 +105,16 @@ async function videoFlowing(page, selector, timeout = 20000) {
   }
 }
 
+/** 说话的声音 / 共享屏幕带的电脑声音，各是一个 audio 元素 */
+const VOICE = '[data-testid=call-audio]:not([data-source=screen])'
+const SCREEN_AUDIO = '[data-testid=call-audio][data-source=screen]'
+
 /** 对方的声音真的到了：先等订阅完成（audio 元素出现），再量 6 秒内的峰值（假麦克风会周期性"嘀"一声）。-1 = 没等到音频轨道 */
-async function audioPeak(page) {
-  const ready = await page.waitForFunction(() => { const el = document.querySelector('[data-testid=call-audio]'); return !!el && !!el.srcObject }, null, { timeout: 15000 }).then(() => true).catch(() => false)
+async function audioPeak(page, selector = VOICE) {
+  const ready = await page.waitForFunction((sel) => { const el = document.querySelector(sel); return !!el && !!el.srcObject }, selector, { timeout: 15000 }).then(() => true).catch(() => false)
   if (!ready) return -1
-  return page.evaluate(async () => {
-    const el = document.querySelector('[data-testid=call-audio]')
+  return page.evaluate(async (sel) => {
+    const el = document.querySelector(sel)
     if (!el || !el.srcObject) return -1
     const ctx = new AudioContext()
     await ctx.resume()
@@ -127,7 +131,7 @@ async function audioPeak(page) {
     }
     await ctx.close()
     return Number(peak.toFixed(3))
-  })
+  }, selector)
 }
 
 const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasText: text }).first().waitFor({ timeout }).then(() => true).catch(() => false)
@@ -185,11 +189,11 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
     })
     const newUser = async (who, viewport) => {
       const ctx = await browser.newContext({ viewport, locale: 'zh-CN', permissions: ['camera', 'microphone'] })
-      // headless 里没有真实屏幕可选：共享屏幕用一块会动的画布代替
+      // headless 里没有真实屏幕可选：共享屏幕用一块会动的画布代替；页面要了声音就再配一路一直响的音（当作电脑在放的声音）
       await ctx.addInitScript(() => {
         if (!navigator.mediaDevices) return
         // 记下页面按什么约束要摄像头和屏幕（帧率上限是在这里定的）
-        window.__mediaAsked = { camera: null, screen: null }
+        window.__mediaAsked = { camera: null, screen: null, screenAudio: null, systemAudio: null }
         const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
         navigator.mediaDevices.getUserMedia = async (c) => {
           if (c && c.video) window.__mediaAsked.camera = c.video
@@ -197,6 +201,8 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
         }
         navigator.mediaDevices.getDisplayMedia = async (constraints) => {
           window.__mediaAsked.screen = constraints && constraints.video
+          window.__mediaAsked.screenAudio = constraints ? constraints.audio : null
+          window.__mediaAsked.systemAudio = constraints ? constraints.systemAudio : null
           // 4:3（不是默认按的 16:9）：看的一方要量出真实比例、按它重新摆，才算对
           const c = document.createElement('canvas')
           c.width = 960; c.height = 720
@@ -206,7 +212,18 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
             g.fillStyle = `hsl(${(n * 7) % 360} 70% 45%)`; g.fillRect(0, 0, c.width, c.height)
             g.fillStyle = '#fff'; g.font = '64px sans-serif'; g.fillText('SCREEN ' + n++, 60, 280)
           }, 100)
-          return c.captureStream(10)
+          const stream = c.captureStream(10)
+          if (constraints && constraints.audio && !window.__noScreenAudio) {
+            const audio = new AudioContext()
+            const tone = audio.createOscillator()
+            tone.frequency.value = 660
+            const out = audio.createMediaStreamDestination()
+            tone.connect(out)
+            tone.start()
+            void audio.resume()
+            stream.addTrack(out.stream.getAudioTracks()[0])
+          }
+          return stream
         }
       })
       const page = await ctx.newPage()
@@ -285,6 +302,16 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
     const screenSeen = await videoFlowing(b, tile(ADMIN_ID, 'screen'))
     check('对方多出一格共享的屏幕并且在动', !!screenSeen, screenSeen)
     check('共享屏幕时摄像头画面还在', !!(await videoFlowing(b, tile(ADMIN_ID))))
+    // 共享屏幕默认带电脑的声音：对方多一路声音，和说话的声音分开播放
+    const screenHeard = await audioPeak(b, SCREEN_AUDIO)
+    check('共享屏幕带上了电脑的声音：对方听得到，说话的声音照旧', screenHeard > 0.02 && (await audioPeak(b)) > 0.02
+      && (await b.locator(VOICE).count()) === 1 && (await b.locator(SCREEN_AUDIO).count()) === 1, { screenHeard })
+    check('共享的人看到的提示里说了"和电脑的声音"', (await a.locator('[data-testid=call-sharing][data-audio=true]').count()) === 1
+      && ((await a.locator('[data-testid=call-sharing]').textContent()) ?? '').includes('电脑的声音'))
+    const askedAudio = await a.evaluate(() => window.__mediaAsked)
+    check('向浏览器要电脑声音时关掉了回声消除、降噪、自动增益（不是人声）', askedAudio?.screenAudio?.echoCancellation === false
+      && askedAudio?.screenAudio?.noiseSuppression === false && askedAudio?.screenAudio?.autoGainControl === false
+      && ['include', 'exclude'].includes(askedAudio?.systemAudio), { audio: askedAudio?.screenAudio, systemAudio: askedAudio?.systemAudio })
     const asked = await a.evaluate(() => window.__mediaAsked)
     const fps30 = (v) => v?.frameRate?.ideal === 30 && v?.frameRate?.max === 30
     check('摄像头和共享屏幕都按最高 30 帧要（ideal、max 都是 30）', fps30(asked?.camera) && fps30(asked?.screen), asked)
@@ -368,6 +395,16 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
     check('共享的人在提示条上点"停止共享"就停了', banner === 1 && (await a.waitForSelector('[data-testid=call-screen][data-on=false]', { timeout: 8000 }).then(() => true).catch(() => false)))
     check('停止共享后对方的屏幕格子消失', await waitGone(b, tile(ADMIN_ID, 'screen'), 10000))
     check('停止共享后摄像头画面不受影响', !!(await videoFlowing(b, tile(ADMIN_ID))))
+    check('停止共享后电脑的声音那一路也没了，说话的声音还在', (await waitGone(b, SCREEN_AUDIO, 10000)) && (await audioPeak(b)) > 0.02)
+    // 浏览器给不出声音（Firefox、Safari，或者在选择窗口里取消了）：照常共享画面，提示里不说有声音
+    await a.evaluate(() => { window.__noScreenAudio = true })
+    await a.click('[data-testid=call-screen]')
+    const silentShared = !!(await videoFlowing(b, tile(ADMIN_ID, 'screen')))
+    check('浏览器不给声音时只共享画面', silentShared && (await a.locator('[data-testid=call-sharing][data-audio=false]').count()) === 1
+      && (await b.locator(SCREEN_AUDIO).count()) === 0)
+    await a.click('[data-testid=call-sharing-stop]')
+    await waitGone(b, tile(ADMIN_ID, 'screen'), 10000)
+    await a.evaluate(() => { window.__noScreenAudio = false })
 
     // ---------- 4. 最小化 ----------
     await a.click('[data-testid=call-minimize]')
@@ -508,6 +545,7 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
       check('重连后对方重新看到画面、听到声音', !!(await videoFlowing(b, tile(ADMIN_ID), 30000)) && (await audioPeak(b)) > 0.02)
       check('重连的一方也重新看到对方', !!(await videoFlowing(a, tile(BOB_ID), 30000)))
       const screenBack = await videoFlowing(b, tile(ADMIN_ID, 'screen'), 30000)
+      check('共享屏幕的人重连：电脑的声音也跟着回来', (await audioPeak(b, SCREEN_AUDIO)) > 0.02)
       const leftBigView = await b.evaluate(() => window.__leftBigView)
       check('共享屏幕的人重连：看的一方一直在全屏里，共享的画面回来接着放', sharedBefore && fullBefore && !!screenBack && !leftBigView
         && (await b.locator('[data-testid=call-overlay][data-expanded=true]').count()) === 1, { sharedBefore, fullBefore, screenBack, leftBigView })
