@@ -297,6 +297,7 @@ function startClient(): void {
   lineProblem.value = null
   input.resetDesktop()
   const data = telemetryFor(props.id)
+  data.lineStarted(fast.value)
   function noteDesktop() {
     data.desktopChanged(performance.now(), secureDesktop.value, pausedDesktop.value?.reason,
       !secureDesktop.value && desktop.value?.see ? desktop.value.kind : null)
@@ -494,7 +495,9 @@ function closeCustom(): void {
   stage.value?.focus()
 }
 
-function setFast(value: boolean): void {
+/** source：在菜单里选的（menu），还是在"没接上 / 暂停"的提示上点的"用标准线路"（overlay）——遥测分开记 */
+function setFast(value: boolean, source: 'menu' | 'overlay' = 'menu'): void {
+  if (value !== fast.value) telemetryFor(props.id).lineChosen(value, source)
   fast.value = value
   try {
     localStorage.setItem(LINE_KEY, value ? 'realtime' : 'relay')
@@ -729,7 +732,7 @@ function onFullscreenChange(): void {
         >
           <div class="text-lg">{{ t('remote.viewer.secureDesktop') }}</div>
           <div class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-hint">{{ pausedHint }}</div>
-          <el-button v-if="canFast && fast" size="small" data-testid="remote-paused-standard" @click="setFast(false)">{{ t('remote.viewer.lineUseStandard') }}</el-button>
+          <el-button v-if="canFast && fast" size="small" data-testid="remote-paused-standard" @click="setFast(false, 'overlay')">{{ t('remote.viewer.lineUseStandard') }}</el-button>
           <div v-if="pausedInUserMode && targetDevice?.agentFeatures?.includes('serviceSwitching')" class="max-w-md text-sm text-gray-300" data-testid="remote-blocked-switching">
             {{ t('remote.viewer.serviceSwitching') }}
           </div>
@@ -753,7 +756,7 @@ function onFullscreenChange(): void {
           <div v-else class="text-gray-300">{{ t('remote.viewer.lineConnecting') }}</div>
           <div class="pointer-events-auto flex gap-2">
             <el-button v-if="lineProblem" round size="small" data-testid="remote-line-retry" @click="retryFast">{{ t('remote.viewer.lineRetry') }}</el-button>
-            <el-button round size="small" type="primary" data-testid="remote-line-use-standard" @click="setFast(false)">{{ t('remote.viewer.lineUseStandard') }}</el-button>
+            <el-button round size="small" type="primary" data-testid="remote-line-use-standard" @click="setFast(false, 'overlay')">{{ t('remote.viewer.lineUseStandard') }}</el-button>
           </div>
         </div>
       </template>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { IceCandidateType, PublisherAttemptTelemetry, SessionTelemetryDto, TelemetryStat, ViewerFastAttemptTelemetry } from './telemetry'
+import type { IceCandidateType, PublisherAttemptTelemetry, SessionTelemetryDto, TelemetryStat, ViewerFastAttemptTelemetry, ViewerNetworkTelemetry } from './telemetry'
+import { PLAINTEXT_KEX, isPostQuantumKex } from './keyExchange'
 
 const props = defineProps<{ session: SessionTelemetryDto }>()
 const { t } = useI18n()
@@ -59,6 +60,31 @@ function tlsModeText(mode: string | null | undefined): string {
   if (mode === 'system') return label('tlsModeSystem')
   if (mode === 'managed') return label('tlsModeManaged')
   return mode || label('unmeasured')
+}
+
+const relayRate = computed(() => props.session.agent?.relayRate)
+const lines = computed(() => props.session.viewer?.lines)
+const network = computed(() => props.session.viewer?.network)
+
+/** 快速线路每段撑了多久：几段，中位和最长 */
+function fastSegmentsText(stat: TelemetryStat | null | undefined): string {
+  if (!stat || stat.samples <= 0) return t('remote.diagnostics.media.fastSegmentsNone')
+  return t('remote.diagnostics.media.fastSegmentsValue', { count: stat.samples, p50: elapsed(stat.p50), max: elapsed(stat.max) })
+}
+
+/** 控制端网络：类型、估计带宽、往返（浏览器不报的不写） */
+function networkText(n: ViewerNetworkTelemetry): string {
+  const parts = [n.effectiveType ?? label('unmeasured')]
+  if (n.downlinkKbps != null) parts.push(`${n.downlinkKbps >= 1000 ? `${Math.round(n.downlinkKbps / 100) / 10} Mbps` : `${n.downlinkKbps} kbps`}`)
+  if (n.rttMs != null) parts.push(`${n.rttMs} ms`)
+  return parts.join(' · ')
+}
+
+/** 密钥交换：后量子 / 经典 / 没加密（http） */
+function kexText(kex: string | null | undefined): string {
+  if (!kex) return label('unmeasured')
+  if (kex === PLAINTEXT_KEX) return label('kexNone')
+  return t(`remote.diagnostics.media.${isPostQuantumKex(kex) ? 'kexPostQuantum' : 'kexClassical'}`, { name: kex })
 }
 
 function publisherMetrics(a: PublisherAttemptTelemetry): Metric[] {
@@ -139,20 +165,44 @@ const relayPlayback = computed<Metric[]>(() => [
       </template>
       <p class="muted metric-note">{{ label('desktopMetricNote') }}</p>
     </section>
-    <section v-if="connection || session.viewer?.relayReconnects != null || session.viewer?.audioSeconds != null" data-testid="diagnostics-connection">
+    <section v-if="connection || session.viewer?.relayReconnects != null || session.viewer?.audioSeconds != null || session.viewer?.kex != null" data-testid="diagnostics-connection">
       <h4>{{ label('connection') }}</h4>
       <dl class="metrics">
         <template v-if="connection">
           <div><dt>{{ label('agentMode') }}</dt><dd>{{ agentModeText(connection.agentMode) }}</dd></div>
           <div><dt>{{ label('tlsMode') }}</dt><dd>{{ tlsModeText(connection.tlsMode) }}</dd></div>
+          <div data-testid="diagnostics-agent-kex"><dt>{{ label('agentKex') }}</dt><dd>{{ kexText(connection.kex) }}</dd></div>
           <div><dt>{{ label('wsReconnects') }}</dt><dd>{{ value(connection.wsReconnects) }}</dd></div>
           <div><dt>{{ label('sentAudio') }}</dt><dd>{{ seconds(connection.audioSeconds) }}</dd></div>
           <div><dt>{{ label('firstSentFrame') }}</dt><dd>{{ elapsed(connection.firstFrameMs) }}</dd></div>
+          <div v-if="connection.wsCloses?.length" data-testid="diagnostics-ws-closes"><dt>{{ label('wsCloses') }}</dt><dd>{{ connection.wsCloses.join('、') }}</dd></div>
         </template>
+        <template v-if="relayRate">
+          <div data-testid="diagnostics-relay-decreases"><dt>{{ label('relayDecreases') }}</dt><dd>{{ value(relayRate.decreases) }}</dd></div>
+          <div data-testid="diagnostics-relay-idle-holds"><dt>{{ label('relayIdleHolds') }}</dt><dd>{{ value(relayRate.idleHolds) }}</dd></div>
+        </template>
+        <div v-if="session.viewer?.kex != null" data-testid="diagnostics-viewer-kex"><dt>{{ label('viewerKex') }}</dt><dd>{{ kexText(session.viewer.kex) }}</dd></div>
         <div v-if="session.viewer?.relayReconnects != null"><dt>{{ label('relayReconnects') }}</dt><dd>{{ value(session.viewer.relayReconnects) }}</dd></div>
         <div v-if="session.viewer?.audioSeconds != null"><dt>{{ label('playedAudio') }}</dt><dd>{{ seconds(session.viewer.audioSeconds) }}</dd></div>
       </dl>
       <p v-if="connection?.audioSeconds != null || session.viewer?.audioSeconds != null" class="muted metric-note">{{ label('audioMetricNote') }}</p>
+    </section>
+
+    <section v-if="lines || network" data-testid="diagnostics-lines">
+      <h4>{{ label('linesAndNetwork') }}</h4>
+      <dl class="metrics">
+        <template v-if="lines">
+          <div><dt>{{ label('lineInitial') }}</dt><dd>{{ lines.initial ? label(lines.initial === 'realtime' ? 'lineFast' : 'lineStandard') : label('unmeasured') }}</dd></div>
+          <div><dt>{{ label('lineSwitches') }}</dt><dd>{{ value(lines.toRealtime) }} / {{ value(lines.toRelay) }}</dd></div>
+          <div><dt>{{ label('lineOverlayStandard') }}</dt><dd>{{ value(lines.overlayToRelay) }}</dd></div>
+          <div data-testid="diagnostics-fast-segments"><dt>{{ label('fastSegments') }}</dt><dd>{{ fastSegmentsText(lines.fastSegmentMs) }}</dd></div>
+          <div v-if="lines.relayCloses?.length" data-testid="diagnostics-relay-closes"><dt>{{ label('relayCloses') }}</dt><dd>{{ lines.relayCloses.join('、') }}</dd></div>
+        </template>
+        <template v-if="network">
+          <div data-testid="diagnostics-network"><dt>{{ label('viewerNetwork') }}</dt><dd>{{ networkText(network) }}</dd></div>
+          <div><dt>{{ label('networkEvents') }}</dt><dd>{{ value(network.changes) }} / {{ value(network.offline) }}</dd></div>
+        </template>
+      </dl>
     </section>
 
     <section data-testid="diagnostics-startup">

@@ -46,6 +46,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // 系统代理要登录（407）时用 Windows 集成登录（当前用户；装成服务时是机器账户），和浏览器一样；不设的话 .NET 不给代理任何身份，
+        // 系统 TLS 那条遇到要登录的代理就直接连不上。自带 TLS 那条自己处理（ProxyTunnel）。只对系统设置的代理生效，不会发给服务器。
+        HttpClient.DefaultProxy.Credentials ??= System.Net.CredentialCache.DefaultCredentials;
         string? Option(string name)
         {
             var i = Array.IndexOf(args, name);
@@ -95,6 +98,15 @@ internal static class Program
                 return Service.Installer.Run(args);
             case ["--apply-update", var staged, var newVersion, var fromVersion, var oldService, ..]:
                 return Service.ServiceUpdate.Apply(staged, newVersion, fromVersion, int.Parse(oldService));
+            case ["--tls-info", var serverUrl, ..] when Uri.TryCreate(serverUrl, UriKind.Absolute, out var tlsServer):
+                // 这台电脑连这个服务器会用哪种 TLS、为什么（系统有没有 TLS 1.3、系统 TLS 开没开后量子）
+                Console.OutputEncoding = Encoding.UTF8;
+                Console.WriteLine($"系统 {Environment.OSVersion.Version}，{(ConnectionDiagnosis.SystemHasTls13 ? "有" : "没有")} TLS 1.3");
+                if (ConnectionDiagnosis.SystemHasTls13)
+                    Console.WriteLine($"系统 TLS {(SystemTlsProbe.OffersPostQuantum ? "开了" : "没开")}后量子 X25519MLKEM768，报的组："
+                        + (SystemTlsProbe.OfferedGroups is { } groups ? string.Join(", ", groups.Select(g => $"0x{g:X4}")) : "看不出来"));
+                Console.WriteLine($"连 {tlsServer.GetLeftPart(UriPartial.Authority)}：{AgentTransport.Describe(tlsServer)}");
+                return 0;
             case ["--verify-signature", var signedFile, ..]:
                 // 看一个 exe 末尾的发布签名（打印版本号和用的哪把钥匙，或者为什么不对）
                 Console.OutputEncoding = Encoding.UTF8;

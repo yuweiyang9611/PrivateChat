@@ -158,7 +158,24 @@ public static class ConnectionDiagnosis
                 "找不到服务器（域名解析失败）",
                 $"先看这台电脑能不能上网。如果别的网站都正常，可能是这个网络的 DNS 不认 {server.Host}，换个网络（比如手机热点）试试。");
 
-        if (http?.HttpRequestError == HttpRequestError.ProxyTunnelError)
+        // 代理的错误可能被包在外层里：自带 TLS 那条在 ConnectCallback 里抛，.NET 会再包一层"连接出错"
+        var tunnel = chain.OfType<HttpRequestException>().FirstOrDefault(e => e.HttpRequestError == HttpRequestError.ProxyTunnelError);
+
+        // 代理要登录（407）：自带 TLS 那条是 ProxyLoginException；系统 TLS 那条是 .NET 自己的"隧道请求失败，状态码 407"
+        if (tunnel is not null
+            && (tunnel is ProxyLoginException || tunnel.StatusCode == HttpStatusCode.ProxyAuthenticationRequired || tunnel.Message.Contains("'407'", StringComparison.Ordinal)))
+        {
+            var passwordOnly = tunnel is ProxyLoginException login && login.Message.Contains("用户名和密码", StringComparison.Ordinal);
+            return Problem(
+                "系统代理要求登录",
+                $"这台电脑设置了代理{(proxy.Length > 0 ? $"（{proxy}）" : "")}，它要先登录才放行。"
+                + (passwordOnly
+                    ? "这个代理要用户名和密码，程序没法替你填。"
+                    : "程序试了用这台电脑的 Windows 登录身份去登录，没有成功。")
+                + "问一下管理这个网络的人，或者在「设置 → 网络和 Internet → 代理」里关掉代理。");
+        }
+
+        if (tunnel is not null)
             return Problem(
                 "系统代理没有放行",
                 $"这台电脑设置了代理{(proxy.Length > 0 ? $"（{proxy}）" : "")}，它拒绝了连接。检查代理软件是不是在运行，或者在「设置 → 网络和 Internet → 代理」里关掉代理。");

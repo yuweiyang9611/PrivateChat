@@ -287,7 +287,8 @@ public sealed partial class SessionRunner : IVideoDesktopHost
 
     private AgentSessionTelemetry BuildTelemetry(SessionTelemetry telemetry, bool final)
     {
-        var report = telemetry.Build(final);
+        // 中继码率控制降了几次、线路空着没降几次（码率控制自己记着，见 NetworkEstimator.IdleShare）
+        var report = telemetry.Build(final) with { RelayRate = new(_net.Decreases, _net.IdleHolds) };
         if (_service is null) return report;
         lock (_desktop)
         {

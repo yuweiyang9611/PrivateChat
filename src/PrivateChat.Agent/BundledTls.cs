@@ -17,7 +17,7 @@ public enum TlsMode
 {
     /// <summary>Windows 自带的 TLS（Schannel）：.NET 的默认做法。</summary>
     System,
-    /// <summary>程序自带的 TLS 1.3（BouncyCastle）：系统没有 TLS 1.3 时用。</summary>
+    /// <summary>程序自带的 TLS 1.3（BouncyCastle，后量子混合密钥交换）：系统没有 TLS 1.3、或者系统 TLS 没开后量子时用。</summary>
     Bundled,
 }
 
@@ -26,7 +26,12 @@ public enum TlsMode
 ///
 /// .NET 在 Windows 上用的是系统自带的 TLS，而 Windows 10 及更早的系统没有 TLS 1.3：服务器只收 TLS 1.3 时，
 /// 这些电脑在申请设备码这一步就连不上。所以系统没有 TLS 1.3 时，改用程序自带的 TLS 1.3
-/// （BouncyCastle，纯托管代码），不降到 TLS 1.2。Windows 11 照旧用系统的。
+/// （BouncyCastle，纯托管代码），不降到 TLS 1.2。
+///
+/// 后量子迁移第 1 期起，自带的这一路首选后量子混合密钥交换 X25519MLKEM768（<see cref="PostQuantumTls"/>）。
+/// Windows 11 的系统 TLS 也能开这个组，但默认不开、家里人也不会去开：所以 Windows 11 只有系统 TLS 开了它
+/// （<see cref="SystemTlsProbe"/>）才用系统的，没开就和 Windows 10 一样用自带的。例外：系统代理不是 HTTP 代理时
+/// 自带的这一路用不了它，这时有 TLS 1.3 的系统仍用系统的（经典的密钥交换，但连得上）。
 ///
 /// 自带的这一路只做三件事以外的都不做：只说 TLS 1.3（服务器不支持就连不上，不回退）、不带客户端证书、
 /// 证书链和域名仍然交给 Windows / .NET 校验（同一套受信任根证书、同一套规则，吊销检查和 HttpClient 默认一样不做）。
@@ -37,7 +42,7 @@ public enum TlsMode
 /// </summary>
 public static class AgentTransport
 {
-    /// <summary>强制用哪一种（排查问题、自动化测试用）：bundled / system；不设就按系统有没有 TLS 1.3 决定。</summary>
+    /// <summary>强制用哪一种（排查问题、自动化测试用）：bundled / system；不设就按系统有没有 TLS 1.3、开没开后量子决定。</summary>
     public const string ModeVariable = "PRIVATECHAT_AGENT_TLS";
     /// <summary>自动化测试用（只在 PRIVATECHAT_AGENT_TEST=1 时生效）：只信任这个 PEM 文件里的根证书，好对着本机的测试服务器跑。</summary>
     public const string TestRootVariable = "PRIVATECHAT_AGENT_TEST_CA";
@@ -58,23 +63,41 @@ public static class AgentTransport
         => typeof(TlsClientProtocol).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion.Split('+')[0] ?? "?";
 
+    /// <summary>
+    /// 每台服务器只定一次、之后一直用它：处理器和改写后的地址（<see cref="Address"/>）是分开问的，
+    /// 中途换了答案（比如用户改了系统代理）就会出现"地址改成了 http://、处理器却是系统 TLS"——请求就明文发出去了。
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, TlsMode> Decided = new(StringComparer.OrdinalIgnoreCase);
+
     public static TlsMode ModeFor(Uri server)
     {
         // 明文 HTTP（局域网 8080 那种地址、本机测试）没有 TLS，谈不上哪一种
         if (server.Scheme is not ("https" or "wss")) return TlsMode.System;
-        return Environment.GetEnvironmentVariable(ModeVariable)?.Trim().ToLowerInvariant() switch
+        return Decided.GetOrAdd($"{server.IdnHost}:{server.Port}", _ => Environment.GetEnvironmentVariable(ModeVariable)?.Trim().ToLowerInvariant() switch
         {
             "bundled" => TlsMode.Bundled,
             "system" => TlsMode.System,
-            _ => ConnectionDiagnosis.SystemHasTls13 ? TlsMode.System : TlsMode.Bundled,
-        };
+            _ => PreferSystem(server) ? TlsMode.System : TlsMode.Bundled,
+        });
     }
 
-    public static string Describe(Uri server) => server.Scheme is not ("https" or "wss")
-        ? "不加密（http 地址）"
-        : ModeFor(server) == TlsMode.Bundled
-            ? $"程序自带的 TLS 1.3（BouncyCastle {LibraryVersion}，这台电脑的系统{(ConnectionDiagnosis.SystemHasTls13 ? "有" : "没有")} TLS 1.3）"
-            : "系统自带的 TLS";
+    /// <summary>
+    /// 系统有 TLS 1.3、而且开了后量子：用系统的。系统有 TLS 1.3、但系统代理不是 HTTP 代理（自带的这一路用不了）：也用系统的。
+    /// 别的都用自带的。没有 TLS 1.3 的系统（Windows 10）不去看开没开后量子。
+    /// </summary>
+    private static bool PreferSystem(Uri server)
+        => ConnectionDiagnosis.SystemHasTls13 && (SystemTlsProbe.OffersPostQuantum || SystemProxyFor(server) is { Scheme: not "http" });
+
+    public static string Describe(Uri server)
+    {
+        if (server.Scheme is not ("https" or "wss")) return "不加密（http 地址）";
+        if (ModeFor(server) == TlsMode.System)
+            return ConnectionDiagnosis.SystemHasTls13 && SystemTlsProbe.OffersPostQuantum ? "系统自带的 TLS（后量子 X25519MLKEM768）" : "系统自带的 TLS";
+        var why = !ConnectionDiagnosis.SystemHasTls13 ? "这台电脑的系统没有 TLS 1.3"
+            : !SystemTlsProbe.OffersPostQuantum ? "这台电脑的系统 TLS 没开后量子"
+            : "按设置强制使用";
+        return $"程序自带的 TLS 1.3（BouncyCastle {LibraryVersion}，首选后量子 X25519MLKEM768；{why}）";
+    }
 
     /// <summary>请求实际要用的地址：自带 TLS 时 https → http、wss → ws，端口由处理器决定；否则原样。</summary>
     public static Uri Address(Uri uri)
@@ -124,7 +147,7 @@ public static class AgentTransport
         var transport = await OpenTransportAsync(origin, ct).ConfigureAwait(false);
         try
         {
-            var client = new Tls13Client(new BcTlsCrypto(new SecureRandom()), origin);
+            var client = new Tls13Client(PostQuantumTls.Crypto(), origin);
             var protocol = new TlsClientProtocol(transport);
             // 握手是阻塞的：取消（超时）时把连接掐掉，它就会抛出来
             await using (ct.Register(transport.Dispose))
@@ -149,42 +172,37 @@ public static class AgentTransport
         }
     }
 
-    /// <summary>到服务器 TLS 端口的 TCP 通道：直连，或者经系统代理 CONNECT（和 .NET 默认一样跟随 Windows 的代理设置）。</summary>
+    /// <summary>
+    /// 到服务器 TLS 端口的 TCP 通道：直连，或者经系统代理 CONNECT（和 .NET 默认一样跟随 Windows 的代理设置）。
+    /// 代理要登录时用 Windows 集成登录（<see cref="ProxyTunnel"/>），和系统 TLS 那条一样。
+    /// </summary>
     private static async Task<Stream> OpenTransportAsync(Uri origin, CancellationToken ct)
     {
         var proxy = SystemProxyFor(origin);
         if (proxy is not null && proxy.Scheme != "http")
             throw new HttpRequestException(HttpRequestError.ProxyTunnelError, $"系统代理 {proxy} 不是 HTTP 代理，自带的 TLS 用不了它");
-        var socket = proxy is null
-            ? await ConnectSocketAsync(origin.IdnHost, origin.Port, ct).ConfigureAwait(false)
-            : await ConnectSocketAsync(proxy.IdnHost, proxy.Port, ct).ConfigureAwait(false);
-        try
-        {
-            if (proxy is null) return new NetworkStream(socket, ownsSocket: true);
-            var stream = new NetworkStream(socket, ownsSocket: true);
-            var target = $"{origin.IdnHost}:{origin.Port}";
-            await stream.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\n\r\n"), ct).ConfigureAwait(false);
-            // 一个字节一个字节读到空行为止：不能多读，后面紧跟着的就是 TLS 的数据
-            var head = new StringBuilder();
-            var one = new byte[1];
-            while (!head.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
-            {
-                if (head.Length > 8192 || await stream.ReadAsync(one, ct).ConfigureAwait(false) == 0)
-                    throw new HttpRequestException(HttpRequestError.ProxyTunnelError, $"系统代理 {proxy} 没有正常应答");
-                head.Append((char)one[0]);
-            }
-            var status = head.ToString().Split("\r\n")[0];
-            var parts = status.Split(' ');
-            if (parts.Length < 2 || parts[1] != "200")
-                throw new HttpRequestException(HttpRequestError.ProxyTunnelError, $"系统代理 {proxy} 拒绝了连接：{status}");
-            return stream;
-        }
-        catch
-        {
-            socket.Dispose();
-            throw;
-        }
+        if (proxy is null) return new NetworkStream(await ConnectSocketAsync(origin.IdnHost, origin.Port, ct).ConfigureAwait(false), ownsSocket: true);
+        return await ProxyTunnel.OpenAsync(
+            async token => new NetworkStream(await ConnectSocketAsync(proxy.IdnHost, proxy.Port, token).ConfigureAwait(false), ownsSocket: true),
+            proxy, $"{origin.IdnHost}:{origin.Port}", TestProxyCredential.Value is { } credential ? ProxyTunnel.IntegratedWith(credential) : ProxyTunnel.WindowsIntegrated,
+            ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// 自动化测试用（只在 PRIVATECHAT_AGENT_TEST=1 时生效）：代理要登录时用这个账户（"用户名:密码"）走真的 NTLM，不用当前 Windows 身份——
+    /// 用微软账户 + PIN 登录的测试机拿不出 NTLM 能用的凭据。
+    /// </summary>
+    public const string TestProxyCredentialVariable = "PRIVATECHAT_AGENT_TEST_PROXY_CREDENTIAL";
+
+    private static readonly Lazy<NetworkCredential?> TestProxyCredential = new(() =>
+    {
+        if (!Service.SessionWorker.TestSeamsAllowed()) return null;
+        var value = Environment.GetEnvironmentVariable(TestProxyCredentialVariable);
+        var colon = value?.IndexOf(':') ?? -1;
+        if (value is null || colon <= 0) return null;
+        AgentLog.Warn($"测试模式：代理登录用 {TestProxyCredentialVariable} 给的账户，不用当前 Windows 身份，不能用于正常使用");
+        return new NetworkCredential(value[..colon], value[(colon + 1)..]);
+    });
 
     /// <summary>
     /// 域名有多个地址（IPv6 + IPv4）时不挨个等：先连第一个，过 250 毫秒还没连上就同时试下一个，谁先通用谁。
@@ -256,10 +274,20 @@ public static class AgentTransport
     }
 }
 
-/// <summary>只说 TLS 1.3 的客户端：不带客户端证书，证书校验交给 <see cref="WindowsTrust"/>。</summary>
+/// <summary>
+/// 只说 TLS 1.3 的客户端：不带客户端证书，证书校验交给 <see cref="WindowsTrust"/>。
+/// 密钥交换首选后量子混合组 X25519MLKEM768、套件 AES-256 在前（<see cref="PostQuantumTls"/>）。
+/// </summary>
 internal sealed class Tls13Client(TlsCrypto crypto, Uri origin) : DefaultTlsClient(crypto)
 {
     protected override ProtocolVersion[] GetSupportedVersions() => ProtocolVersion.TLSv13.Only();
+
+    protected override IList<int> GetSupportedGroups(IList<int> namedGroupRoles)
+        => PostQuantumTls.Groups(base.GetSupportedGroups(namedGroupRoles), crypto.HasNamedGroup);
+
+    public override IList<int> GetEarlyKeyShareGroups() => PostQuantumTls.EarlyKeyShares(crypto.HasNamedGroup);
+
+    protected override int[] GetSupportedCipherSuites() => PostQuantumTls.CipherSuites();
 
     // 地址是 IP 的不发 SNI（规范不允许）
     protected override IList<ServerName>? GetSniServerNames()

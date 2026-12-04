@@ -68,7 +68,9 @@ public static class TelemetrySanitizer
             Reasons(d.PauseReasons), Reasons(d.UnknownCauses, unknown: true), Events(d.CaptureDeniedCount),
             Diagnostic(d.LastCaptureProblem), Events(d.DisplayWakeAttempts), Events(d.InputDroppedCount)) : null,
         t.Connection is { } c ? new AgentConnectionTelemetry(c.AgentMode is "service" or "user" ? c.AgentMode : null,
-            c.TlsMode is "managed" or "system" ? c.TlsMode : null, Events(c.WsReconnects), Seconds(c.AudioSeconds), Clamp(c.FirstFrameMs, 86_400_000)) : null);
+            c.TlsMode is "managed" or "system" ? c.TlsMode : null, Events(c.WsReconnects), Seconds(c.AudioSeconds), Clamp(c.FirstFrameMs, 86_400_000),
+            KeyExchange(c.Kex), Categories(c.WsCloses, WsClose)) : null,
+        t.RelayRate is { } rate ? new AgentRelayRateTelemetry(Events(rate.Decreases), Events(rate.IdleHolds)) : null);
 
     public static ViewerSessionTelemetry Viewer(ViewerSessionTelemetry v) => new(
         v.Final, Text(v.Browser, MaxBrowser), Text(v.Platform, MaxBrowser),
@@ -92,7 +94,33 @@ public static class TelemetrySanitizer
             NonnegativeOrNull(p.FastRetransmittedPackets), p.FastDecodeMs is { Samples: > 0 } ? Stat(p.FastDecodeMs) : null,
             p.RelayDecodeQueue is { Samples: > 0 } ? Stat(p.RelayDecodeQueue) : null, NonnegativeOrNull(p.RelaySkippedUntilKey)) : null,
         v.Desktop is { } d ? new ViewerDesktopTelemetry(Events(d.PauseCount), Clamp(d.PausedMs, 604_800_000), Reasons(d.PauseReasons),
-            Seconds(d.LockScreenSeconds), Seconds(d.SecurePromptSeconds)) : null, Events(v.RelayReconnects), Seconds(v.AudioSeconds));
+            Seconds(d.LockScreenSeconds), Seconds(d.SecurePromptSeconds)) : null, Events(v.RelayReconnects), Seconds(v.AudioSeconds),
+        KeyExchange(v.Kex),
+        v.Lines is { } l ? new ViewerLinesTelemetry(l.Initial is "relay" or "realtime" ? l.Initial : null,
+            Events(l.ToRealtime), Events(l.ToRelay), Events(l.OverlayToRelay),
+            l.FastSegmentMs is { Samples: > 0 } ? Stat(l.FastSegmentMs) : null, Categories(l.RelayCloses, RelayClose)) : null,
+        v.Network is { } n ? new ViewerNetworkTelemetry(n.EffectiveType is "slow-2g" or "2g" or "3g" or "4g" ? n.EffectiveType : null,
+            Clamp(n.DownlinkKbps, 10_000_000), Clamp(n.RttMs, 60_000), Events(n.Changes), Events(n.Offline)) : null);
+
+    /// <summary>被控端数据通道怎么断的："closed:1001"（对面关的，关闭码）、"error:ConnectionClosedPrematurely"（出错的种类）。</summary>
+    private static readonly System.Text.RegularExpressions.Regex WsClose = new(@"^(closed:\d{1,5}|error:[A-Za-z]{1,40})$");
+    /// <summary>控制端中继连接的关闭码："1006"，不是正常关闭的后面写"非正常"。</summary>
+    private static readonly System.Text.RegularExpressions.Regex RelayClose = new(@"^\d{1,5}( 非正常)?$");
+    private static readonly System.Text.RegularExpressions.Regex CountSuffix = new(@"^(?<text>.+)（(?<n>\d{1,9}) 次）$");
+    private static readonly System.Text.RegularExpressions.Regex Overflow = new(@"^另有 \d{1,9} 次别的问题$");
+
+    /// <summary>只收认得的类别（可以带"（N 次）"），加上满了之后的"另有 N 次别的问题"；最多 <see cref="MaxMessages"/> 条。</summary>
+    private static List<string>? Categories(IReadOnlyList<string>? list, System.Text.RegularExpressions.Regex allowed)
+    {
+        if (list is null) return null;
+        return list.Where(item => item is not null && item.Length <= 80
+                && (Overflow.IsMatch(item) || allowed.IsMatch(CountSuffix.Match(item) is { Success: true } m ? m.Groups["text"].Value : item)))
+            .Take(MaxMessages).ToList();
+    }
+
+    /// <summary>密钥交换的组名（如 X25519MLKEM768）或 "none"：只收字母、数字、下划线、连字符，最多 40 个。</summary>
+    private static string? KeyExchange(string? name) =>
+        name is { Length: > 0 and <= 40 } && name.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-') ? name : null;
 
     private static int? Clamp(int? value, int max) => value.HasValue ? Range(value.Value, max) : null;
     private static int? Seconds(int? value) => Clamp(value, 604_800);

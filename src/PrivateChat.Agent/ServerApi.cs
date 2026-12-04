@@ -149,6 +149,33 @@ public sealed class ServerApi(ServerInfo server) : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// 这条连接用的密钥交换（<see cref="KeyExchange"/>）：经和别的请求同一个处理器（同一种 TLS）问 Cloudflare 的 trace。
+    /// 服务器地址是 http 时直接是 <see cref="KeyExchange.Plaintext"/>；不经 Cloudflare、出错、超时返回 null。不带设备令牌。
+    /// </summary>
+    public async Task<string?> GetKeyExchangeAsync(CancellationToken ct)
+    {
+        if (!server.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return KeyExchange.Plaintext;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            using var res = await _http.SendAsync(Request(HttpMethod.Get, KeyExchange.TracePath, withToken: false),
+                HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (!res.IsSuccessStatusCode) return null;
+            await using var stream = await res.Content.ReadAsStreamAsync(timeout.Token);
+            var buffer = new byte[KeyExchange.MaxTraceBytes];
+            var length = 0;
+            int read;
+            while (length < buffer.Length && (read = await stream.ReadAsync(buffer.AsMemory(length), timeout.Token)) > 0) length += read;
+            return KeyExchange.FromTrace(System.Text.Encoding.UTF8.GetString(buffer, 0, length));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
     private static async Task EnsureAsync(HttpResponseMessage res)
     {
         if (res.IsSuccessStatusCode) return;

@@ -249,10 +249,10 @@ public partial class RemoteTelemetryTests
         var viewerAttempt = new ViewerFastAttemptTelemetry(1, "firstFrame", 1830, 1000, 830, 205, "srflx", "relay");
         var agentReport = TelemetrySamples.Agent() with {
             PublisherAttempts = [publisherAttempt], Desktop = new(Transitions: 3, LastCaptureProblem: "DuplicateOutput1：E_ACCESSDENIED (0x80070005)"),
-            Connection = new("service", "managed", 0, 45, 312)
+            Connection = new("service", "managed", 0, 45, 312, "X25519MLKEM768")
         };
         var viewerReport = TelemetrySamples.Viewer() with {
-            Desktop = new(2, 1500, ["Unknown（2 次）"], 8, 0), RelayReconnects = 1, AudioSeconds = 41,
+            Desktop = new(2, 1500, ["Unknown（2 次）"], 8, 0), RelayReconnects = 1, AudioSeconds = 41, Kex = "X25519",
             Startup = new(3000, 2100, "realtime", [viewerAttempt]),
             Playback = new(120, 3, 2, 5, TelemetrySamples.Stat(4), null, null)
         };
@@ -281,7 +281,7 @@ public partial class RemoteTelemetryTests
         Assert.Equal(agentReport.Connection, seen.Agent.Connection);
         Assert.Equal(agentReport.Desktop, seen.Agent.Desktop);
         Assert.Equal(["Unknown（2 次）"], seen.Viewer.Desktop!.PauseReasons);
-        Assert.Equal((1500, 1, 41), (seen.Viewer.Desktop.PausedMs, seen.Viewer.RelayReconnects, seen.Viewer.AudioSeconds));
+        Assert.Equal((1500, 1, 41, "X25519"), (seen.Viewer.Desktop.PausedMs, seen.Viewer.RelayReconnects, seen.Viewer.AudioSeconds, seen.Viewer.Kex));
         Assert.Equal(3000, seen.Viewer.Startup.RequestToFirstFrameMs);
         Assert.Equal(3, seen.Viewer.Playback!.FastFramesDropped);
         Assert.Equal((60, "Edge 131"), (seen.Agent!.VideoSeconds, seen.Viewer!.Browser));
@@ -615,6 +615,9 @@ public class TelemetrySanitizerTests
         Assert.Null(legacyViewer.Desktop);
         Assert.Null(legacyViewer.AudioSeconds);
         Assert.Null(legacyViewer.RelayReconnects);
+        Assert.Null(legacyViewer.Kex);
+        Assert.Equal("none", TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { Kex = "none" }).Kex);
+        Assert.Equal("SecP384r1MLKEM1024", TelemetrySanitizer.AgentSession(TelemetrySamples.Agent() with { Connection = new(Kex: "SecP384r1MLKEM1024") }).Connection!.Kex);
 
         var causes = Enumerable.Range(0, 32).Select(i => $"问不到会话的锁屏标志和连接状态（WTSSessionInfoEx），单独问到的连接状态是 {i}").ToList();
         causes.Insert(0, @"没见过的输入桌面 C:\Users\person\secret.txt");
@@ -622,7 +625,7 @@ public class TelemetrySanitizerTests
         {
             Desktop = new(-3, int.MaxValue, 42, 0, null, int.MaxValue, ["Unknown", "Unknown（2 次）", "not private", "LocalUser"],
                 causes, -1, @"failed C:\Users\Jane Doe\secret.txt", int.MaxValue, -9),
-            Connection = new("untrusted", "tls text", -3, int.MaxValue, int.MaxValue),
+            Connection = new("untrusted", "tls text", -3, int.MaxValue, int.MaxValue, "X25519MLKEM768<script>"),
             PublisherAttempts = [new(1, "failed", "all", 0, null, null, null, null, null, null, "C:\\Users", "error\0" + new string('x', 400))]
         });
         var d = a.Desktop!;
@@ -641,13 +644,39 @@ public class TelemetrySanitizerTests
         var v = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with
         {
             Desktop = new(-10, int.MaxValue, ["NotYet", "CannotFollow", "None", "12"], int.MaxValue, -4),
-            RelayReconnects = int.MaxValue, AudioSeconds = -1,
+            RelayReconnects = int.MaxValue, AudioSeconds = -1, Kex = new string('A', 41),
             Startup = new(null, null, null, [new(1, "failed", 10, 1, 9, -6, "host", "192.0.2.1", "failed /home/jane/docs/file")])
         });
         Assert.Equal((0, 604_800_000, 604_800, 0), (v.Desktop!.PauseCount, v.Desktop.PausedMs, v.Desktop.LockScreenSeconds, v.Desktop.SecurePromptSeconds));
         Assert.Equal(["NotYet", "CannotFollow"], v.Desktop.PauseReasons);
-        Assert.Equal((100_000_000, 0), (v.RelayReconnects, v.AudioSeconds));
+        Assert.Equal((100_000_000, 0, (string?)null), (v.RelayReconnects, v.AudioSeconds, v.Kex));
         Assert.Equal(new ViewerFastAttemptTelemetry(1, "failed", 10, 1, 9, 0, "host", null, "<已脱敏>"), Assert.Single(v.Startup!.Attempts));
+    }
+
+    [Fact]
+    public void Rate_control_close_reasons_lines_and_network_keep_only_known_shapes()
+    {
+        var a = TelemetrySanitizer.AgentSession(TelemetrySamples.Agent() with
+        {
+            Connection = new(WsCloses: ["closed:1001（3 次）", "error:ConnectionClosedPrematurely", @"error:C:\Users\jane", "closed:1001; drop table", "另有 4 次别的问题"]),
+            RelayRate = new(-5, int.MaxValue),
+        });
+        Assert.Equal(["closed:1001（3 次）", "error:ConnectionClosedPrematurely", "另有 4 次别的问题"], a.Connection!.WsCloses);
+        Assert.Equal(new AgentRelayRateTelemetry(0, 100_000_000), a.RelayRate);
+        Assert.Null(TelemetrySanitizer.AgentSession(TelemetrySamples.Agent()).RelayRate);
+
+        var v = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with
+        {
+            Lines = new("sideways", -1, 2, int.MaxValue, TelemetrySamples.Stat(4), ["1006 非正常（2 次）", "1001", "1006 <b>", "4002 非正常"]),
+            Network = new("5g", -10, 900_000, 3, -2),
+        });
+        Assert.Equal((null, 0, 2, 100_000_000), (v.Lines!.Initial, v.Lines.ToRealtime, v.Lines.ToRelay, v.Lines.OverlayToRelay));
+        Assert.Equal(60, v.Lines.FastSegmentMs!.Samples);
+        Assert.Equal(["1006 非正常（2 次）", "1001", "4002 非正常"], v.Lines.RelayCloses);
+        Assert.Equal(new ViewerNetworkTelemetry(null, 0, 60_000, 3, 0), v.Network);
+        var ok = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { Lines = new("realtime", FastSegmentMs: new(0, 0, 0, 0, 0, 0, 0)), Network = new("4g", 10_000, 120) });
+        Assert.Equal(("realtime", (TelemetryStat?)null), (ok.Lines!.Initial, ok.Lines.FastSegmentMs));
+        Assert.Equal("4g", ok.Network!.EffectiveType);
     }
 
     [Fact]

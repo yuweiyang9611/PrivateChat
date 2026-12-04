@@ -162,6 +162,26 @@ public sealed partial class SessionRunner : ISessionHost
 
     internal void Finish(string reason) => _finished.TrySetResult(reason);
 
+    /// <summary>
+    /// 遥测：这台电脑到服务器的连接用的是哪种密钥交换（后量子迁移第 0 期，见 <see cref="KeyExchange"/>）。
+    /// 等开头最忙的几秒过去再问，不和连数据通道、出第一帧抢；量不到就是 null。
+    /// </summary>
+    private async Task MeasureKeyExchangeAsync(SessionTelemetry telemetry, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            var kex = await _api.GetKeyExchangeAsync(ct);
+            telemetry.SetKeyExchange(kex);
+            AgentLog.Info($"到服务器的连接用的密钥交换：{kex ?? "没量到（不经 Cloudflare 或出错）"}");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"量密钥交换出错：{ex.Message}");
+        }
+    }
+
     // ---- 连接 ----
 
     private async Task RunAsync()
@@ -171,6 +191,7 @@ public sealed partial class SessionRunner : ISessionHost
         var delay = 500;
         // 一开始就问服务器这次能不能走快速线路，和连数据通道同时进行：采集线程要等这个结果才发第一份 VideoConfig
         _ = _realtime.ProbeRealtimeAsync(ct);
+        if (_telemetry is { } telemetry) _ = MeasureKeyExchangeAsync(telemetry, ct);
         var connectedBefore = false;
         try
         {
@@ -220,11 +241,16 @@ public sealed partial class SessionRunner : ISessionHost
                 try
                 {
                     closed = await ReceiveLoopAsync(socket, ct);
+                    if (!ct.IsCancellationRequested) _telemetry?.OnWsClosed($"closed:{(closed is { } status ? (int)status : 0)}");
                 }
                 catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException)
                 {
                     AgentLog.Warn($"远程数据通道断开：{ex.Message}");
-                    if (!ct.IsCancellationRequested) _telemetry?.OnError($"数据通道断开：{ex.Message}");
+                    if (!ct.IsCancellationRequested)
+                    {
+                        _telemetry?.OnError($"数据通道断开：{ex.Message}");
+                        _telemetry?.OnWsClosed($"error:{(ex is WebSocketException ws ? ws.WebSocketErrorCode.ToString() : ex.GetType().Name)}");
+                    }
                 }
                 _connection = null;
                 SetPeer(false);

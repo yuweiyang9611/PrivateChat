@@ -9,6 +9,8 @@
 // 免同意名单（勾上后不经同意直接连、移出后立即结束）、同意窗口没人点时取消 / 改用 PIN（窗口马上收起、PIN 立刻连上）、移除电脑。
 // 加 --agent-tls13：被控端不直连 compose 栈，而是经本机一个只收 TLS 1.3 的入口（e2e/tls13-proxy.cjs），
 // 并强制用程序自带的 TLS 1.3（Windows 10 上的做法）——同一套用例再跑一遍，另外断言三条连接都是 TLS 1.3。
+// 再加 --proxy-ntlm：被控端的系统代理（HTTPS_PROXY）指向本机一个要 NTLM 登录的代理（e2e/ntlm-proxy.cjs），
+// 断言每条通道都走完了 NTLM 的三步（同一条连接上；用测试账户，测试机的微软账户 + PIN 拿不出当前身份的 NTLM 凭据）。
 // 加 --realtime：快速线路——画面和声音经 Cloudflare Realtime（这里是本机的假 SFU，e2e/fake-sfu.cjs，用 Edge 起），不经我们的中继。
 // 脚本先把 api 指到假 SFU 上重建；网页默认选标准线路（原有用例照旧在中继上跑），中间插一段专门测快速线路：
 // 切过去之后画面 / 声音 / 键鼠、中继上不再有画面帧、故意丢包靠重发补上、掐断后不换线路而是自己重新接上、接不上时提示并手动切到标准线路。
@@ -35,6 +37,7 @@ const ROOT = path.resolve(__dirname, '../..')
 const COMPOSE = process.env.E2E_COMPOSE || `docker compose -f "${path.resolve(ROOT, 'deploy/docker-compose.yml')}"`
 const AGENT = path.resolve(ROOT, 'src/PrivateChat.Agent/bin/Debug/net11.0-windows/PrivateChat.Agent.exe')
 const TLS13 = process.argv.includes('--agent-tls13')
+const PROXY_NTLM = TLS13 && process.argv.includes('--proxy-ntlm')
 /** E2E_AGENT_MODE=service-dev：被控端按装成系统服务后的结构跑 */
 const SERVICE_DEV = process.env.E2E_AGENT_MODE === 'service-dev'
 // 共享测试栈由锁脚本启动，用环境变量只为服务模式选择同一个 --realtime 套件。
@@ -61,6 +64,8 @@ let sfuStoppedAt = null
 const agents = new Set()
 /** --agent-tls13 时：本机的 TLS 1.3 入口（被控端连它，它转给 compose 栈） */
 let tls = null
+/** --proxy-ntlm 时：本机要 NTLM 登录的代理（被控端经它连 TLS 入口） */
+let ntlm = null
 const results = []
 function check(name, ok, detail) {
   results.push({ name, ok: !!ok })
@@ -114,6 +119,9 @@ function startAgent(dir, consent, source = 'pattern', extraEnv = {}, extraArgs =
   else env.PRIVATECHAT_AGENT_REALTIME = 'off'
   // 强制走程序自带的 TLS 1.3，只信任测试入口那张临时证书
   if (tls) Object.assign(env, { PRIVATECHAT_AGENT_TLS: 'bundled', PRIVATECHAT_AGENT_TEST_CA: tls.cert })
+  // 系统代理：.NET 先看环境变量（Windows 上也是），没有才看 Windows 的代理设置
+  // 代理登录用测试账户走真的 NTLM：这台测试机用微软账户 + PIN 登录，拿不出当前身份的 NTLM 凭据（UnknownCredentials）
+  if (ntlm) Object.assign(env, { HTTPS_PROXY: ntlm.url, HTTP_PROXY: ntlm.url, NO_PROXY: '', PRIVATECHAT_AGENT_TEST_PROXY_CREDENTIAL: 'e2e-proxy-user:not-a-real-password' })
   if (ENCODER) env.PRIVATECHAT_AGENT_ENCODER = ENCODER
   Object.assign(env, extraEnv)
   const proc = spawn(AGENT, args, { env })
@@ -201,6 +209,7 @@ async function moveOnCanvas(page, fx, fy) {
   const cleanup = () => {
     try { agent?.proc.kill() } catch { /* 已退出 */ }
     try { tls?.close() } catch { /* 已关 */ }
+    try { ntlm?.close() } catch { /* 已关 */ }
     try { void sfu?.close() } catch { /* 已关 */ }
     // 数据目录里有（已吊销的）设备令牌：测完删掉
     for (const d of [dir, dir + '-real']) try { fs.rmSync(d, { recursive: true, force: true }) } catch { /* 进程还占着 */ }
@@ -232,6 +241,7 @@ async function moveOnCanvas(page, fx, fy) {
     { status: head.status, size: head.headers.get('content-length') })
 
   if (TLS13) tls = await require('./tls13-proxy.cjs').start(BASE)
+  if (PROXY_NTLM) ntlm = await require('./ntlm-proxy.cjs').start()
   if (REALTIME) {
     sfu = await require('./fake-sfu.cjs').startFakeSfu({ port: SFU_PORT, channel: 'msedge' })
     check('api 改连本机的假 SFU（当作 Cloudflare Realtime），能用', !!(await recreateApi()), FAKE_SFU_ENV.CF_REALTIME_BASE_URL)
@@ -334,9 +344,19 @@ async function moveOnCanvas(page, fx, fy) {
       hub: tls.seen.upgrades.some((u) => u.path === '/hubs/agent'),
       video: tls.seen.upgrades.some((u) => u.path.startsWith('/ws/remote/')),
     }
-    check('申请设备码、长连接、同意、远程画面通道都经过 TLS 入口，而且全是 TLS 1.3',
+    check('申请设备码、长连接、同意、远程画面通道都经过 TLS 入口，而且全是 TLS 1.3（入口只收后量子 X25519MLKEM768）',
       Object.values(paths).every(Boolean) && all.length > 0 && all.every((x) => x.tls === 'TLSv1.3'),
       { ...paths, versions: [...new Set(all.map((x) => x.tls))], hosts: [...new Set(all.map((x) => x.host))] })
+  }
+  if (ntlm) {
+    // 每条放行的通道：同一条连接上先有第一步（type 1）再有第三步（type 3，带 Windows 用户名和 NTLMv2 应答），目标是 TLS 入口
+    const { connects, tunnels } = ntlm.seen
+    const finished = connects.filter((c) => c.type === 3)
+    const ok = tunnels > 0 && finished.length === tunnels
+      && finished.every((c) => c.userLength > 0 && c.target === `localhost:${tls.port}`
+        && connects.some((o) => o.connection === c.connection && o.type === 1))
+    check('经要 NTLM 登录的系统代理：被控端每条通道都用 Windows 的 NTLM（测试账户）在同一条连接上走完三步', ok,
+      { tunnels, steps: connects.map((c) => `${c.connection}:${c.type ?? '-'}`).slice(0, 24), userLengths: [...new Set(finished.map((c) => c.userLength))] })
   }
   const stats = await until(async () => {
     const t = await admin.locator('[data-testid=remote-stats]').textContent()

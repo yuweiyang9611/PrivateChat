@@ -188,6 +188,7 @@ export class RemoteClient {
       }
       if (this.closed) return
       this.noteState()
+      this.telemetry?.relayClosed(e.code, e.wasClean)
       this.telemetry?.relayDropped()
       this.on.state?.('reconnecting')
       const delay = Math.min(5000, 500 * 2 ** this.retry++)
@@ -534,6 +535,7 @@ export class RemoteClient {
 
   private setLine(line: LineState, problem?: LineProblem): void {
     if (this.line === line && !problem) return
+    if ((this.line === 'realtime') !== (line === 'realtime')) this.telemetry?.fastShowing(performance.now(), line === 'realtime')
     this.line = line
     this.noteState()
     this.on.line?.(line, problem)
@@ -569,7 +571,10 @@ export class RemoteClient {
       this.governor.reset()
       this.telemetry?.maxFps(0)
       this.realtimeFailures = 0
-      this.line = this.onFastLine ? 'connecting' : 'relay'
+      const next = this.onFastLine ? 'connecting' : 'relay'
+      // 快速线路这一段到此为止（对面换了连接或走了）：直接改 line 不经过 setLine，这里单独记
+      if (this.line === 'realtime') this.telemetry?.fastShowing(performance.now(), false)
+      this.line = next
       this.noteState()
       this.on.line?.(this.line) // 之前提示过的问题也一并清掉
       if (this.peer) {

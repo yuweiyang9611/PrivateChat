@@ -15,6 +15,8 @@ vi.mock('./RemoteRealtime', async (load) => ({
       lastRealtimeEvents = on
     }
     async start() { realtimeStarts++ }
+    setAudio() {}
+    async report() { return null }
     close() {}
   },
 }))
@@ -311,4 +313,31 @@ it('旧被控端的配置不支持快速线路，取消提前请求和超时', (
   expect(telemetry.startup.snapshot(performance.now())?.attempts).toEqual([
     expect.objectContaining({ attempt: 1, outcome: 'cancelled', totalMs: 100 }),
   ])
+})
+
+it('快速线路每段的时长：对面走了、客户端关了都算这一段结束，中间的空档不算进去', () => {
+  const env = { browser: 'Edge 158', platform: 'Windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, hardwareConcurrency: 8 }
+  const segments = () => telemetry.snapshot(performance.now(), env, false).lines?.fastSegmentMs
+  // 第一段：出了画面 1 秒，对面走了 60 秒才回来
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+  lastRealtimeEvents?.first?.()
+  vi.advanceTimersByTime(1000)
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
+  vi.advanceTimersByTime(60_000)
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+  expect(segments()).toMatchObject({ samples: 1, max: 1000 })
+  // 第二段：又出了画面 1 秒，然后客户端关了，过 60 秒再看
+  agent.config()
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 2).buffer })
+  lastRealtimeEvents?.first?.()
+  vi.advanceTimersByTime(1000)
+  client.close()
+  vi.advanceTimersByTime(60_000)
+  expect(segments()).toMatchObject({ samples: 2, max: 1000 })
+})
+
+it('中继连接断了要重连：关闭码记进遥测，不是正常关闭的另外标出', () => {
+  const env = { browser: 'Edge 158', platform: 'Windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, hardwareConcurrency: 8 }
+  ;(agent as unknown as { onclose?: (e: { code: number; wasClean: boolean }) => void }).onclose?.({ code: 1006, wasClean: false })
+  expect(telemetry.snapshot(performance.now(), env, false).lines?.relayCloses).toEqual(['1006 非正常'])
 })

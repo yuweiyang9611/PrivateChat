@@ -95,6 +95,19 @@ describe('会话诊断详情', () => {
     expect(root.querySelector('[data-testid="diagnostics-desktop"]')).toBeNull()
   })
 
+  it('两端的密钥交换标出后量子、经典和未加密，没量到的控制端不显示', async () => {
+    const pq = await display({ connection: { agentMode: 'service', tlsMode: 'managed', kex: 'X25519MLKEM768' } }, { kex: 'X25519' })
+    expect(reading(pq, '被控端密钥交换')).toBe('X25519MLKEM768（后量子）')
+    expect(reading(pq, '控制端密钥交换')).toBe('X25519（经典，非后量子）')
+    const plain = await display({ connection: { agentMode: 'user', tlsMode: 'system', kex: 'none' } }, { kex: null })
+    expect(reading(plain, '被控端密钥交换')).toBe('未加密（http 地址）')
+    expect(reading(plain, '控制端密钥交换')).toBeNull()
+    const old = await display({ connection: { agentMode: 'user', tlsMode: 'system' } }, null)
+    expect(reading(old, '被控端密钥交换')).toBe('未记录')
+    const viewerOnly = await display({}, { kex: 'X25519MLKEM768' })
+    expect(viewerOnly.querySelector('[data-testid="diagnostics-viewer-kex"] dd')?.textContent).toBe('X25519MLKEM768（后量子）')
+  })
+
   it('保留未知模式，标记缺测模式，两端均未上报声音时省略说明', async () => {
     const root = await display({ connection: { agentMode: 'portable' as never, tlsMode: null } }, { relayReconnects: 0 })
     expect(reading(root, '程序运行模式')).toBe('portable')
@@ -140,5 +153,93 @@ describe('会话诊断详情', () => {
     expect(reading(root, '收到的重传包')).toBe('未记录')
     expect(reading(root, '每帧解码 ms P50 / P90')).toBe('未记录')
     expect(reading(root, '解码队列深度 P50 / P90')).toBe('0 / 0')
+  })
+
+  it('显示被控端通道断开和标准线路降码率次数，零次也显示，没上报时没有这几行', async () => {
+    const root = await display({
+      connection: { agentMode: 'service', tlsMode: 'managed', wsCloses: ['closed:1001', 'error:ConnectionClosedPrematurely（2 次）'] },
+      relayRate: { decreases: 3, idleHolds: 0 },
+    }, null)
+    expect(reading(root, '被控端通道断开')).toBe('closed:1001、error:ConnectionClosedPrematurely（2 次）')
+    expect(reading(root, '标准线路降码率次数')).toBe('3')
+    expect(reading(root, '线路空着没降次数')).toBe('0')
+    expect(root.querySelector('[data-testid="diagnostics-ws-closes"]')).not.toBeNull()
+    expect(root.querySelector('[data-testid="diagnostics-relay-decreases"]')).not.toBeNull()
+    expect(root.querySelector('[data-testid="diagnostics-relay-idle-holds"]')).not.toBeNull()
+    const old = await display({ connection: { agentMode: 'service', tlsMode: 'managed', wsCloses: [] } }, null)
+    expect(old.querySelector('[data-testid="diagnostics-ws-closes"]')).toBeNull()
+    expect(old.querySelector('[data-testid="diagnostics-relay-decreases"]')).toBeNull()
+    expect(old.querySelector('[data-testid="diagnostics-relay-idle-holds"]')).toBeNull()
+  })
+
+  it('线路与网络：开始线路、切换次数、快速线路时长、关闭码和控制端网络', async () => {
+    const root = await display(null, {
+      lines: {
+        initial: 'realtime', toRealtime: 2, toRelay: 1, overlayToRelay: 3,
+        fastSegmentMs: { ...zeroStat, samples: 4, p50: 800, max: 65_000 }, relayCloses: ['1006 非正常（2 次）', '1001'],
+      },
+      network: { effectiveType: '4g', downlinkKbps: 8500, rttMs: 50, changes: 2, offline: 1 },
+    })
+    expect(root.querySelector('[data-testid="diagnostics-lines"] h4')?.textContent).toBe('线路与网络')
+    expect(reading(root, '开始时的线路')).toBe('快速线路')
+    expect(reading(root, '菜单里切换（到快速 / 到标准）')).toBe('2 / 1')
+    expect(reading(root, '提示上点“用标准线路”')).toBe('3')
+    expect(reading(root, '快速线路每段时长')).toBe('4 段，中位 800 ms，最长 65 s')
+    expect(reading(root, '中继断开（关闭码）')).toBe('1006 非正常（2 次）、1001')
+    expect(reading(root, '控制端网络（浏览器估计）')).toBe('4g · 8.5 Mbps · 50 ms')
+    expect(reading(root, '网络变化 / 断网次数')).toBe('2 / 1')
+  })
+
+  it('快速线路没出过画面、没有关闭码、浏览器不报的网络项分别处理', async () => {
+    const root = await display(null, {
+      lines: { initial: 'relay', toRealtime: 0, toRelay: 0, overlayToRelay: 0, fastSegmentMs: null, relayCloses: [] },
+      network: { effectiveType: null, downlinkKbps: null, rttMs: null, changes: 0, offline: 0 },
+    })
+    expect(reading(root, '开始时的线路')).toBe('标准线路')
+    expect(reading(root, '快速线路每段时长')).toBe('没有出过画面')
+    expect(root.querySelector('[data-testid="diagnostics-relay-closes"]')).toBeNull()
+    expect(reading(root, '控制端网络（浏览器估计）')).toBe('未记录')
+    expect(reading(root, '网络变化 / 断网次数')).toBe('0 / 0')
+
+    const slow = await display(null, {
+      lines: { initial: null, fastSegmentMs: { ...zeroStat, samples: 0 } },
+      network: { effectiveType: '2g', downlinkKbps: 750, rttMs: 0 },
+    })
+    expect(reading(slow, '开始时的线路')).toBe('未记录')
+    expect(reading(slow, '快速线路每段时长')).toBe('没有出过画面')
+    expect(reading(slow, '控制端网络（浏览器估计）')).toBe('2g · 750 kbps · 0 ms')
+  })
+
+  it('线路和网络只报了一样时只显示那一样，两样都没报时整节不显示', async () => {
+    const onlyLines = await display(null, { lines: { initial: 'relay' } })
+    expect(reading(onlyLines, '开始时的线路')).toBe('标准线路')
+    expect(onlyLines.querySelector('[data-testid="diagnostics-network"]')).toBeNull()
+    const onlyNetwork = await display(null, { network: { effectiveType: '3g' } })
+    expect(reading(onlyNetwork, '控制端网络（浏览器估计）')).toBe('3g')
+    expect(reading(onlyNetwork, '开始时的线路')).toBeNull()
+    for (const viewer of [null, {}, { lines: null, network: null }]) {
+      const none = await display({}, viewer)
+      expect(none.querySelector('[data-testid="diagnostics-lines"]')).toBeNull()
+    }
+  })
+
+  it('英文界面的线路与网络一节', async () => {
+    const previous = i18n.global.locale.value
+    i18n.global.locale.value = 'en'
+    try {
+      const root = await display({ connection: { wsCloses: ['closed:1001'] }, relayRate: { decreases: 1, idleHolds: 2 } }, {
+        lines: { initial: 'realtime', toRealtime: 1, toRelay: 0, overlayToRelay: 0, fastSegmentMs: { ...zeroStat, samples: 2, p50: 1500, max: 3000 } },
+        network: { effectiveType: '4g', downlinkKbps: 10_000, rttMs: 100, changes: 0, offline: 0 },
+      })
+      expect(root.querySelector('[data-testid="diagnostics-lines"] h4')?.textContent).toBe('Lines and network')
+      expect(reading(root, 'Line at start')).toBe('Fast line')
+      expect(reading(root, 'Fast line segments')).toBe('2 segments, median 1.5 s, longest 3 s')
+      expect(reading(root, 'Viewer network (browser estimate)')).toBe('4g · 10 Mbps · 100 ms')
+      expect(reading(root, 'Agent channel closes')).toBe('closed:1001')
+      expect(reading(root, 'Standard line bitrate cuts')).toBe('1')
+      expect(reading(root, 'Cuts skipped while idle')).toBe('2')
+    } finally {
+      i18n.global.locale.value = previous
+    }
   })
 })

@@ -2,6 +2,7 @@ import { onMounted, onScopeDispose } from 'vue'
 import { telemetryApi } from './telemetryApi'
 import { requestTimeInDocument } from './viewerStartup'
 import { ViewerTelemetry, viewerEnvironment } from './viewerTelemetry'
+import { measureKeyExchange } from './keyExchange'
 
 const TELEMETRY_EVERY_MS = 60_000
 const TELEMETRY_SAVED_KEY = 'remote.telemetry.'
@@ -40,8 +41,13 @@ export function useViewerTelemetry({ isReplaced, isEnded }: ViewerTelemetryOptio
     } catch {
       // 无痕窗口等存不了、存的东西坏了：从头记
     }
+    // 这个浏览器到服务器用的密钥交换：量一次就行，第一份报告（60 秒后）之前早量完了
+    void measureKeyExchange()
+    // 浏览器报的网络情况（只有 Chromium 系有 navigator.connection）
+    const networkNow = connection()
     telemetry = { sessionId: id, data: data ?? new ViewerTelemetry(), off: false, sentRevision: -1, sentFinal: false }
     telemetry.data.startup.requested(requestTimeInDocument(window.history.state, id, performance.timeOrigin))
+    telemetry.data.networkInfo(networkNow)
     return telemetry.data
   }
 
@@ -84,7 +90,13 @@ export function useViewerTelemetry({ isReplaced, isEnded }: ViewerTelemetryOptio
     telemetry = null
   }
 
+  /** 网络变了 / 断网了：记到正在进行的这次远程上 */
+  const onNetworkChange = () => telemetry?.data.networkEvent('change')
+  const onOffline = () => telemetry?.data.networkEvent('offline')
+
   onMounted(() => {
+    window.addEventListener('offline', onOffline)
+    connection()?.addEventListener?.('change', onNetworkChange)
     window.addEventListener('pagehide', onPageHide)
     timer = window.setInterval(() => reportTelemetry(false), TELEMETRY_EVERY_MS)
   })
@@ -93,8 +105,21 @@ export function useViewerTelemetry({ isReplaced, isEnded }: ViewerTelemetryOptio
   onScopeDispose(() => {
     window.clearInterval(timer)
     window.removeEventListener('pagehide', onPageHide)
+    window.removeEventListener('offline', onOffline)
+    connection()?.removeEventListener?.('change', onNetworkChange)
     finishSession()
   })
 
   return { telemetryFor, reportTelemetry, finishSession }
+}
+
+interface NetworkInformationLike extends EventTarget {
+  effectiveType?: string
+  downlink?: number
+  rtt?: number
+}
+
+/** navigator.connection（Chromium 系才有；Firefox、Safari 没有就是 undefined） */
+function connection(): NetworkInformationLike | undefined {
+  return (navigator as Navigator & { connection?: NetworkInformationLike }).connection
 }

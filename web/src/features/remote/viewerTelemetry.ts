@@ -1,7 +1,8 @@
-import type { TelemetryStat, ViewerPlaybackTelemetry, ViewerSessionTelemetry } from './telemetry'
+import type { TelemetryStat, ViewerLinesTelemetry, ViewerNetworkTelemetry, ViewerPlaybackTelemetry, ViewerSessionTelemetry } from './telemetry'
 import type { FastPlaybackDelta } from './playbackCounters'
 import type { ViewerStartupTelemetry } from './telemetry'
 import { ViewerStartup } from './viewerStartup'
+import { currentKeyExchange } from './keyExchange'
 import { DesktopKind, DesktopReason, desktopReasonName } from './protocol'
 
 // 控制端这边的遥测（docs/DESIGN.md"远程协助遥测"）：这次远程里这个浏览器看到的画面怎么样——每秒解出几帧、卡住过几次、
@@ -165,12 +166,16 @@ export interface ViewerEnvironment {
   screenHeight: number
   devicePixelRatio: number
   hardwareConcurrency: number
+  /** 到服务器的连接用的密钥交换（keyExchange.ts），还没量到是 null */
+  kex?: string | null
 }
 
 /** 存到 sessionStorage 里的（刷新页面接着同一次远程时接着记） */
 interface SavedTelemetry {
   desktop?: { pauseCount: number; pausedMs: number; reasons: SavedNotes; lockMs: number; promptMs: number }
   relayReconnects?: number
+  lines?: { initial: 'relay' | 'realtime' | null; toRealtime: number; toRelay: number; overlayToRelay: number; fastSegmentMs: SavedSeries; relayCloses: SavedNotes }
+  network?: ViewerNetworkTelemetry
   audioMs?: number
   startup?: ViewerStartupTelemetry | null
   playback?: SavedPlayback
@@ -252,6 +257,88 @@ export class ViewerTelemetry {
 
   relayReconnected(): void { this.relayReconnects++; this.revision++ }
 
+  // ---- 线路和网络（0.8.18 起）----
+  private lineInitial: 'relay' | 'realtime' | null = null
+  private toRealtime = 0
+  private toRelay = 0
+  private overlayToRelay = 0
+  private fastSegmentMs = new Series()
+  /** 快速线路这一段从什么时候开始出画面的；不在快速线路上是 null（不存：刷新回来按新的一段算） */
+  private fastSince: number | null = null
+  private relayCloses = new Notes()
+  private network: ViewerNetworkTelemetry | null = null
+
+  /** 这次远程开始时用的哪条线路（用户上次的选择）；只记第一次 */
+  lineStarted(realtime: boolean): void {
+    if (this.lineInitial !== null) return
+    this.lineInitial = realtime ? 'realtime' : 'relay'
+    this.revision++
+  }
+
+  /** 用户切了线路：在菜单里（menu），还是在"没接上"的提示上点了"用标准线路"（overlay） */
+  lineChosen(realtime: boolean, source: 'menu' | 'overlay'): void {
+    if (source === 'overlay') this.overlayToRelay++
+    else if (realtime) this.toRealtime++
+    else this.toRelay++
+    this.revision++
+  }
+
+  /** 快速线路开始 / 不再出画面：每段撑了多久记一个样本 */
+  fastShowing(now: number, showing: boolean): void {
+    if (showing) {
+      this.fastSince ??= now
+      return
+    }
+    if (this.fastSince === null) return
+    this.fastSegmentMs.add(Math.max(0, now - this.fastSince))
+    this.fastSince = null
+    this.revision++
+  }
+
+  /** 中继连接断了（要重连的那种）：关闭码，不是正常关闭的另外标出来 */
+  relayClosed(code: number, clean: boolean): void {
+    this.relayCloses.add(`${Math.max(0, Math.floor(code)) || 0}${clean ? '' : ' 非正常'}`)
+    this.revision++
+  }
+
+  /** 开始时浏览器报的网络情况（只记第一次） */
+  networkInfo(info: { effectiveType?: string; downlink?: number; rtt?: number } | null | undefined): void {
+    if (this.network) return
+    const type = info?.effectiveType
+    this.network = {
+      effectiveType: type === 'slow-2g' || type === '2g' || type === '3g' || type === '4g' ? type : null,
+      downlinkKbps: typeof info?.downlink === 'number' && Number.isFinite(info.downlink) ? Math.round(info.downlink * 1000) : null,
+      rttMs: typeof info?.rtt === 'number' && Number.isFinite(info.rtt) ? Math.round(info.rtt) : null,
+      changes: 0,
+      offline: 0,
+    }
+    this.revision++
+  }
+
+  /** 浏览器说网络变了（navigator.connection 的 change） / 断网了（offline） */
+  networkEvent(kind: 'change' | 'offline'): void {
+    this.network ??= { effectiveType: null, downlinkKbps: null, rttMs: null, changes: 0, offline: 0 }
+    if (kind === 'change') this.network.changes = (this.network.changes ?? 0) + 1
+    else this.network.offline = (this.network.offline ?? 0) + 1
+    this.revision++
+  }
+
+  /** 已经结束的各段，加上还在快速线路上的这一段（只算到现在，不记下来：之后按实际的算） */
+  private segmentsUntil(now: number): Series {
+    if (this.fastSince === null) return this.fastSegmentMs
+    const segments = Series.from(this.fastSegmentMs.toJSON())
+    segments.add(Math.max(0, now - this.fastSince))
+    return segments
+  }
+
+  private linesSnapshot(now: number): ViewerLinesTelemetry {
+    const segments = this.segmentsUntil(now)
+    return {
+      initial: this.lineInitial, toRealtime: this.toRealtime, toRelay: this.toRelay, overlayToRelay: this.overlayToRelay,
+      fastSegmentMs: segments.samples ? segments.stat() : null, relayCloses: this.relayCloses.list(),
+    }
+  }
+
   audioPlayed(ms: number): void {
     if (!Number.isFinite(ms) || ms <= 0) return
     this.audioMs += ms
@@ -327,6 +414,8 @@ export class ViewerTelemetry {
 
   /** RemoteClient 关了（会话结束、被别的窗口顶掉、离开页面）：正停着的画面算到这里为止，时长也停在这里 */
   stop(now: number): void {
+    // 客户端关了：还在快速线路上的这一段到此为止（被接手后新客户端接着用同一份遥测，不能把中间这段空档也算进去）
+    this.fastShowing(now, false)
     this.update(now, { ...this.state, connected: false })
     this.accountedAt = null
     this.lastTickAt = null
@@ -459,6 +548,9 @@ export class ViewerTelemetry {
         securePromptSeconds: Math.floor(desktop.promptMs / 1000) },
       audioSeconds: Math.floor(this.audioMs / 1000), relayReconnects: this.relayReconnects,
       startup: this.startup.snapshot(now),
+      kex: env.kex ?? null,
+      lines: this.linesSnapshot(now),
+      network: this.network ? { ...this.network } : null,
       browser: env.browser,
       platform: env.platform,
       screenWidth: Math.round(num(env.screenWidth)),
@@ -493,6 +585,12 @@ export class ViewerTelemetry {
       v: 1,
       desktop: { pauseCount: this.pauseCount, reasons: this.pauseReasons.toJSON(), ...this.desktopTimes(now) },
       audioMs: this.audioMs, relayReconnects: this.relayReconnects,
+      lines: {
+        initial: this.lineInitial, toRealtime: this.toRealtime, toRelay: this.toRelay, overlayToRelay: this.overlayToRelay,
+        // 关页面 / 刷新时还在快速线路上：这一段到此为止（刷新回来重新接，算新的一段）
+        fastSegmentMs: this.segmentsUntil(now).toJSON(), relayCloses: this.relayCloses.toJSON(),
+      },
+      network: this.network ?? undefined,
       startup: this.startup.snapshot(now),
       playback: { ...this.playbackCounts(), fastDecodeMs: this.fastDecodeMs.toJSON(), relayDecodeQueue: this.relayDecodeQueue.toJSON() },
       decodedFps: this.decodedFps.toJSON(),
@@ -540,6 +638,21 @@ export class ViewerTelemetry {
     t.pauseReasons = Notes.from(o.desktop?.reasons, text => Object.hasOwn(DesktopReason, text))
     t.audioMs = Math.max(0, num(o.audioMs))
     t.relayReconnects = count(o.relayReconnects)
+    const lines = o.lines
+    t.lineInitial = lines?.initial === 'relay' || lines?.initial === 'realtime' ? lines.initial : null
+    t.toRealtime = count(lines?.toRealtime)
+    t.toRelay = count(lines?.toRelay)
+    t.overlayToRelay = count(lines?.overlayToRelay)
+    t.fastSegmentMs = Series.from(lines?.fastSegmentMs)
+    t.relayCloses = Notes.from(lines?.relayCloses, text => /^\d{1,5}( 非正常)?$/.test(text))
+    if (o.network && typeof o.network === 'object') {
+      const n = o.network
+      const opt = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null)
+      t.network = {
+        effectiveType: n.effectiveType === 'slow-2g' || n.effectiveType === '2g' || n.effectiveType === '3g' || n.effectiveType === '4g' ? n.effectiveType : null,
+        downlinkKbps: opt(n.downlinkKbps), rttMs: opt(n.rttMs), changes: count(n.changes), offline: count(n.offline),
+      }
+    }
     t.totalMs = Math.max(0, num(o.totalMs))
     t.relayMs = Math.max(0, num(o.relayMs))
     t.realtimeMs = Math.max(0, num(o.realtimeMs))
@@ -688,5 +801,6 @@ export function viewerEnvironment(): ViewerEnvironment {
     screenHeight: window.screen?.height ?? 0,
     devicePixelRatio: window.devicePixelRatio || 1,
     hardwareConcurrency: navigator.hardwareConcurrency || 0,
+    kex: currentKeyExchange(),
   }
 }

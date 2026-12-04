@@ -88,15 +88,21 @@ public sealed record AgentSessionTelemetry(
     int LineConnects, int LineFailures, IReadOnlyList<string> LineProblems,
     TelemetryStat? LossPermille, TelemetryStat? ReceivedKbps, TelemetryStat? JitterBufferMs, TelemetryStat? ViewerFps,
     IReadOnlyList<string> Errors, IReadOnlyList<PublisherAttemptTelemetry>? PublisherAttempts = null,
-    SecureDesktopSummary? Secure = null, AgentDesktopTelemetry? Desktop = null, AgentConnectionTelemetry? Connection = null);
+    SecureDesktopSummary? Secure = null, AgentDesktopTelemetry? Desktop = null, AgentConnectionTelemetry? Connection = null,
+    AgentRelayRateTelemetry? RelayRate = null);
 
 public sealed record AgentDesktopTelemetry(int? NormalSeconds = null, int? SecurePromptSeconds = null,
     int? LockScreenSeconds = null, int? SignInSeconds = null, int? UnknownSeconds = null, int? Transitions = null,
     IReadOnlyList<string>? PauseReasons = null, IReadOnlyList<string>? UnknownCauses = null, int? CaptureDeniedCount = null,
     string? LastCaptureProblem = null, int? DisplayWakeAttempts = null, int? InputDroppedCount = null);
 
+/// <param name="Kex">被控端到服务器这条连接用的密钥交换（Cloudflare 的 /cdn-cgi/trace 报的 kex，如 X25519MLKEM768）；
+/// 服务器地址是 http 时是 "none"，不经 Cloudflare、没量到时 null。</param>
 public sealed record AgentConnectionTelemetry(string? AgentMode = null, string? TlsMode = null,
-    int? WsReconnects = null, int? AudioSeconds = null, int? FirstFrameMs = null);
+    int? WsReconnects = null, int? AudioSeconds = null, int? FirstFrameMs = null, string? Kex = null, IReadOnlyList<string>? WsCloses = null);
+
+/// <summary>中继（标准线路）的码率控制（0.8.18 起）：降过几次；该降、但线路空着（最近一秒发的不到目标的四分之一）所以没降几次。</summary>
+public sealed record AgentRelayRateTelemetry(int? Decreases = null, int? IdleHolds = null);
 
 /// <summary>被控端上报的安全桌面使用情况，供会话记录参考。</summary>
 public sealed record SecureDesktopSummary(int UacSeeSeconds, int UacOperateSeconds, int LockSeconds, int SasPresses,
@@ -119,6 +125,7 @@ public sealed record TelemetrySizeUse(int Width, int Height, int Seconds);
 /// （每 60 秒一次，结束 / 关页面时用 sendBeacon 再发一次）。
 /// </summary>
 /// <param name="Freezes">该有画面却超过 500 ms 没出新帧算一次卡住：次数（最长一次、加起来多久见后两个）。</param>
+/// <param name="Kex">浏览器到服务器这条连接用的密钥交换，取值同 <see cref="AgentConnectionTelemetry.Kex"/>。</param>
 public sealed record ViewerSessionTelemetry(
     bool Final, string Browser, string Platform,
     int ScreenWidth, int ScreenHeight, double DevicePixelRatio, int HardwareConcurrency,
@@ -129,7 +136,22 @@ public sealed record ViewerSessionTelemetry(
     int RealtimeReconnects, IReadOnlyList<string> LineProblems,
     TelemetryStat? JitterBufferMs, TelemetryStat? LossPermille,
     IReadOnlyList<string> Errors, ViewerStartupTelemetry? Startup = null, ViewerPlaybackTelemetry? Playback = null,
-    ViewerDesktopTelemetry? Desktop = null, int? RelayReconnects = null, int? AudioSeconds = null);
+    ViewerDesktopTelemetry? Desktop = null, int? RelayReconnects = null, int? AudioSeconds = null, string? Kex = null,
+    ViewerLinesTelemetry? Lines = null, ViewerNetworkTelemetry? Network = null);
+
+/// <summary>
+/// 控制端的线路（0.8.18 起）。Initial：开始时用的哪条（relay / realtime，就是用户上次的选择）；ToRealtime / ToRelay：在菜单里手动切了几次；
+/// OverlayToRelay：在"快速线路没接上"的提示上点"用标准线路"几次；FastSegmentMs：快速线路每次出了画面之后撑了多久（每段一个样本）；
+/// RelayCloses：中继连接每次断开的关闭码（"1006"、"1001"……，不是正常关闭的后面写"非正常"）。
+/// </summary>
+public sealed record ViewerLinesTelemetry(string? Initial = null, int? ToRealtime = null, int? ToRelay = null, int? OverlayToRelay = null,
+    TelemetryStat? FastSegmentMs = null, IReadOnlyList<string>? RelayCloses = null);
+
+/// <summary>
+/// 控制端浏览器的网络（0.8.18 起）：开始时 navigator.connection 报的类型（slow-2g / 2g / 3g / 4g）、估计带宽和往返（只有 Chromium 系有），
+/// 之后它报了几次变化、页面收到几次"断网"（offline）。
+/// </summary>
+public sealed record ViewerNetworkTelemetry(string? EffectiveType = null, int? DownlinkKbps = null, int? RttMs = null, int? Changes = null, int? Offline = null);
 
 public sealed record ViewerDesktopTelemetry(int? PauseCount = null, int? PausedMs = null, IReadOnlyList<string>? PauseReasons = null,
     int? LockScreenSeconds = null, int? SecurePromptSeconds = null);

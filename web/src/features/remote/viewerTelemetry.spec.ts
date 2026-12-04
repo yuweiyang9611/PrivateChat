@@ -42,6 +42,12 @@ it('暂停遮罩按显示次数计数，切换原因、后台和刷新时正确�
   expect(ViewerTelemetry.restore(saved)!.snapshot(0, ENV, false)).toMatchObject({ desktop: { pauseCount: 0 }, relayReconnects: 0, audioSeconds: 0 })
 })
 
+it('报告带上这个浏览器到服务器的密钥交换，还没量到时是 null', () => {
+  const t = new ViewerTelemetry()
+  expect(t.snapshot(0, ENV, false).kex).toBeNull()
+  expect(t.snapshot(0, { ...ENV, kex: 'X25519MLKEM768' }, false).kex).toBe('X25519MLKEM768')
+})
+
 interface Play { interval?: number; offset?: number; state?: ViewerState; sent?: number }
 
 /**
@@ -447,5 +453,177 @@ describe('浏览器：只报品牌和大版本、系统', () => {
   it('不认识的 Chromium 系（没报自己的品牌）：按 User-Agent 里的 Chrome 报', () => {
     expect(describeBrowser({ userAgent: chromeUa(), userAgentData: { brands: [{ brand: 'Chromium', version: '140' }, { brand: 'Not.A/Brand', version: '24' }], platform: 'Linux' } }))
       .toEqual({ browser: 'Chrome 142', platform: 'Linux' })
+  })
+})
+
+describe('线路和网络', () => {
+  it('开始时的线路只记第一次', () => {
+    const t = new ViewerTelemetry()
+    expect(t.snapshot(0, ENV, false).lines?.initial).toBeNull()
+    t.lineStarted(true)
+    const revision = t.revision
+    t.lineStarted(false)
+    expect(t.revision).toBe(revision)
+    expect(t.snapshot(0, ENV, false).lines?.initial).toBe('realtime')
+    const relay = new ViewerTelemetry()
+    relay.lineStarted(false)
+    relay.lineStarted(true)
+    expect(relay.snapshot(0, ENV, false).lines?.initial).toBe('relay')
+  })
+
+  it('什么都没发生时：切换次数是 0、没有快速线路段和关闭码、没有网络信息', () => {
+    const snapshot = new ViewerTelemetry().snapshot(0, ENV, false)
+    expect(snapshot.lines).toEqual({ initial: null, toRealtime: 0, toRelay: 0, overlayToRelay: 0, fastSegmentMs: null, relayCloses: [] })
+    expect(snapshot.network).toBeNull()
+  })
+
+  it('菜单里的切换按方向分开记；提示上点的只记在 overlay 里', () => {
+    const t = new ViewerTelemetry()
+    t.lineChosen(true, 'menu')
+    t.lineChosen(false, 'menu')
+    t.lineChosen(true, 'menu')
+    t.lineChosen(false, 'overlay')
+    t.lineChosen(false, 'overlay')
+    expect(t.snapshot(0, ENV, false).lines).toMatchObject({ toRealtime: 2, toRelay: 1, overlayToRelay: 2 })
+    expect(t.revision).toBe(5)
+  })
+
+  it('快速线路每段撑了多久记一个样本；重复开始不重新起算，没开始就结束不记', () => {
+    const t = new ViewerTelemetry()
+    t.fastShowing(500, false)
+    expect(t.snapshot(500, ENV, false).lines?.fastSegmentMs).toBeNull()
+    t.fastShowing(1000, true)
+    t.fastShowing(2000, true)
+    t.fastShowing(3000, false)
+    t.fastShowing(3500, false)
+    t.fastShowing(10_000, true)
+    t.fastShowing(15_000, false)
+    t.fastShowing(20_000, true)
+    t.fastShowing(21_000, false)
+    expect(t.snapshot(60_000, ENV, true).lines?.fastSegmentMs).toMatchObject({ samples: 3, min: 1000, p50: 2000, max: 5000 })
+  })
+
+  it('还在快速线路上的这一段：报告和存档算到当时，但不记下来', () => {
+    const t = new ViewerTelemetry()
+    t.fastShowing(0, true)
+    t.fastShowing(1000, false)
+    t.fastShowing(2000, true)
+    expect(t.snapshot(5000, ENV, false).lines?.fastSegmentMs).toMatchObject({ samples: 2, max: 3000 })
+    expect(t.save(7000).lines?.fastSegmentMs).toMatchObject({ count: 2, max: 5000 })
+    expect(t.snapshot(9000, ENV, false).lines?.fastSegmentMs).toMatchObject({ samples: 2, max: 7000 })
+    t.fastShowing(10_000, false)
+    expect(t.snapshot(60_000, ENV, true).lines?.fastSegmentMs).toMatchObject({ samples: 2, min: 1000, max: 8000 })
+  })
+
+  it('中继断开按关闭码记，不是正常关闭的另外标出，重复的记次数', () => {
+    const t = new ViewerTelemetry()
+    t.relayClosed(1006, false)
+    t.relayClosed(1006, false)
+    t.relayClosed(1001, true)
+    t.relayClosed(1006, true)
+    expect(t.snapshot(0, ENV, false).lines?.relayCloses).toEqual(['1006 非正常（2 次）', '1001', '1006'])
+    expect(t.revision).toBe(4)
+  })
+
+  it('浏览器报的网络只记第一次：带宽换成 kbps，带宽和往返取整', () => {
+    const t = new ViewerTelemetry()
+    t.networkInfo({ effectiveType: '4g', downlink: 1.2345, rtt: 49.6 })
+    const revision = t.revision
+    t.networkInfo({ effectiveType: '2g', downlink: 0.1, rtt: 900 })
+    expect(t.revision).toBe(revision)
+    expect(t.snapshot(0, ENV, false).network).toEqual({ effectiveType: '4g', downlinkKbps: 1235, rttMs: 50, changes: 0, offline: 0 })
+  })
+
+  it('不认识的网络类型不记；浏览器没有 navigator.connection 时都是 null', () => {
+    for (const type of ['slow-2g', '2g', '3g', '4g'] as const) {
+      const t = new ViewerTelemetry()
+      t.networkInfo({ effectiveType: type })
+      expect(t.snapshot(0, ENV, false).network?.effectiveType).toBe(type)
+    }
+    const odd = new ViewerTelemetry()
+    odd.networkInfo({ effectiveType: '5g', downlink: Number.POSITIVE_INFINITY, rtt: Number.NaN })
+    expect(odd.snapshot(0, ENV, false).network).toEqual({ effectiveType: null, downlinkKbps: null, rttMs: null, changes: 0, offline: 0 })
+    const none = new ViewerTelemetry()
+    none.networkInfo(undefined)
+    expect(none.snapshot(0, ENV, false).network).toEqual({ effectiveType: null, downlinkKbps: null, rttMs: null, changes: 0, offline: 0 })
+  })
+
+  it('网络变化和断网分开计数；没记过开始时的网络也能记', () => {
+    const t = new ViewerTelemetry()
+    t.networkEvent('offline')
+    t.networkEvent('change')
+    t.networkEvent('change')
+    expect(t.snapshot(0, ENV, false).network).toEqual({ effectiveType: null, downlinkKbps: null, rttMs: null, changes: 2, offline: 1 })
+    expect(t.revision).toBe(3)
+  })
+
+  it('已经报出去的网络信息不会跟着之后的事件变', () => {
+    const t = new ViewerTelemetry()
+    t.networkInfo({ effectiveType: '4g' })
+    const before = t.snapshot(0, ENV, false)
+    t.networkEvent('change')
+    expect(before.network?.changes).toBe(0)
+  })
+
+  it('刷新页面：线路和网络存下来再读回来一样，接着记', () => {
+    const t = new ViewerTelemetry()
+    t.lineStarted(true)
+    t.lineChosen(true, 'menu')
+    t.lineChosen(false, 'menu')
+    t.lineChosen(false, 'overlay')
+    t.fastShowing(0, true)
+    t.fastShowing(4000, false)
+    t.fastShowing(5000, true)
+    t.relayClosed(1006, false)
+    t.relayClosed(1006, false)
+    t.relayClosed(1000, true)
+    t.networkInfo({ effectiveType: '3g', downlink: 0.75, rtt: 300 })
+    t.networkEvent('change')
+    t.networkEvent('offline')
+    const snapshot = t.snapshot(7000, ENV, false)
+    const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(7000))))!
+    // 存的时候还在快速线路上的那一段到存档时为止，读回来以后不再往上加
+    const after = restored.snapshot(60_000, ENV, false)
+    expect(after.lines).toEqual(snapshot.lines)
+    expect(after.network).toEqual(snapshot.network)
+    expect(after.lines?.fastSegmentMs).toMatchObject({ samples: 2, min: 2000, max: 4000 })
+
+    restored.lineStarted(false)
+    restored.networkInfo({ effectiveType: '4g' })
+    restored.fastShowing(70_000, true)
+    restored.fastShowing(71_000, false)
+    restored.relayClosed(1006, false)
+    restored.networkEvent('offline')
+    const next = restored.snapshot(72_000, ENV, true)
+    expect(next.lines).toMatchObject({ initial: 'realtime', fastSegmentMs: { samples: 3, min: 1000 }, relayCloses: ['1006 非正常（3 次）', '1000'] })
+    expect(next.network).toMatchObject({ effectiveType: '3g', downlinkKbps: 750, rttMs: 300, changes: 1, offline: 2 })
+  })
+
+  it('存档里不认识的线路和网络值不读', () => {
+    const restored = ViewerTelemetry.restore({
+      v: 1,
+      lines: {
+        initial: 'wifi', toRealtime: -3, toRelay: '2', overlayToRelay: 1.9, fastSegmentMs: { kept: ['x'], count: -1 },
+        relayCloses: { items: [
+          { text: '1006 非正常', count: 2 }, { text: '1001', count: 1 }, { text: '123456', count: 1 },
+          { text: '1006 别的话', count: 1 }, { text: 'https://example.invalid', count: 1 }, { text: 7, count: 1 },
+        ], others: 0 },
+      },
+      network: { effectiveType: '5g', downlinkKbps: -1, rttMs: '30', changes: -2, offline: 2.7 },
+    })!
+    const snapshot = restored.snapshot(0, ENV, false)
+    expect(snapshot.lines).toEqual({
+      initial: null, toRealtime: 0, toRelay: 0, overlayToRelay: 1, fastSegmentMs: null, relayCloses: ['1006 非正常（2 次）', '1001'],
+    })
+    expect(snapshot.network).toEqual({ effectiveType: null, downlinkKbps: null, rttMs: null, changes: 0, offline: 2 })
+  })
+
+  it('老版本的存档里没有线路和网络：按没记过算', () => {
+    const saved = new ViewerTelemetry().save(0)
+    delete saved.lines
+    delete saved.network
+    const snapshot = ViewerTelemetry.restore(saved)!.snapshot(0, ENV, false)
+    expect(snapshot.lines).toEqual({ initial: null, toRealtime: 0, toRelay: 0, overlayToRelay: 0, fastSegmentMs: null, relayCloses: [] })
+    expect(snapshot.network).toBeNull()
   })
 })

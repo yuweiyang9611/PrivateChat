@@ -91,6 +91,16 @@ export interface AgentConnectionTelemetry {
   wsReconnects?: number | null
   audioSeconds?: number | null
   firstFrameMs?: number | null
+  /** 被控端到服务器的连接用的密钥交换（如 X25519MLKEM768）；http 地址是 'none'，没量到是 null */
+  kex?: string | null
+  /** 数据通道每次怎么断的（"closed:1001"、"error:ConnectionClosedPrematurely"，可带"（N 次）"） */
+  wsCloses?: string[] | null
+}
+
+/** 中继码率控制：降过几次；该降、但线路空着所以没降几次（0.8.18 起） */
+export interface AgentRelayRateTelemetry {
+  decreases?: number | null
+  idleHolds?: number | null
 }
 
 export interface ViewerDesktopTelemetry {
@@ -180,6 +190,7 @@ export interface AgentSessionTelemetry {
   lineProblems: string[]
   desktop?: AgentDesktopTelemetry | null
   connection?: AgentConnectionTelemetry | null
+  relayRate?: AgentRelayRateTelemetry | null
   publisherAttempts?: PublisherAttemptTelemetry[] | null
   /** 快速线路上控制端每秒的回报；没走快速线路时是 null */
   lossPermille: TelemetryStat | null
@@ -217,6 +228,10 @@ export interface ViewerSessionTelemetry {
   desktop?: ViewerDesktopTelemetry | null
   relayReconnects?: number | null
   audioSeconds?: number | null
+  /** 浏览器到服务器的连接用的密钥交换，取值同 AgentConnectionTelemetry.kex */
+  kex?: string | null
+  lines?: ViewerLinesTelemetry | null
+  network?: ViewerNetworkTelemetry | null
   startup?: ViewerStartupTelemetry | null
   playback?: ViewerPlaybackTelemetry | null
   jitterBufferMs: TelemetryStat | null
@@ -259,4 +274,26 @@ export interface SessionTelemetryDto {
   updatedAt: string
   agent: AgentSessionTelemetry | null
   viewer: ViewerSessionTelemetry | null
+}
+
+/**
+ * 控制端的线路（0.8.18 起）：开始时用的哪条（用户上次的选择）、菜单里手动切了几次、在"没接上"的提示上点"用标准线路"几次、
+ * 快速线路每次出了画面之后撑了多久（每段一个样本）、中继连接每次断开的关闭码（"1006"，不是正常关闭的写"1006 非正常"）
+ */
+export interface ViewerLinesTelemetry {
+  initial?: 'relay' | 'realtime' | null
+  toRealtime?: number | null
+  toRelay?: number | null
+  overlayToRelay?: number | null
+  fastSegmentMs?: TelemetryStat | null
+  relayCloses?: string[] | null
+}
+
+/** 控制端浏览器的网络（0.8.18 起）：开始时 navigator.connection 报的类型、估计带宽和往返，之后变了几次、断网几次 */
+export interface ViewerNetworkTelemetry {
+  effectiveType?: 'slow-2g' | '2g' | '3g' | '4g' | null
+  downlinkKbps?: number | null
+  rttMs?: number | null
+  changes?: number | null
+  offline?: number | null
 }

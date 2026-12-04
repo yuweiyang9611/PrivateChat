@@ -69,7 +69,7 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
     private readonly Series _lossPermille = new(), _receivedKbps = new(), _jitterBufferMs = new(), _viewerFps = new();
     private readonly Uses<(RemoteVideoMode Mode, int MaxWidth, int MaxHeight, int Fps, int MaxKbps)> _settings = new();
     private readonly Uses<(int Width, int Height)> _sizes = new();
-    private readonly Notes _lineProblems = new(), _errors = new();
+    private readonly Notes _lineProblems = new(), _errors = new(), _wsCloses = new();
     private int _revision;
     private int _videoSeconds, _relaySeconds, _realtimeSeconds, _cpuBoundSeconds, _secureSeconds;
     private int _autoNetworkSteps, _autoCpuSteps, _autoCpuUndos;
@@ -82,6 +82,7 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
     private RemoteDesktopKind? _desktopKind;
     private long _desktopSince;
     private int _transitions, _captureDenied, _inputDropped, _displayWakeAttempts, _wsReconnects;
+    private string? _kex;
     private long _audioMs;
     private long? _firstPeerAt;
     private int _firstFrameMs = -1;
@@ -121,6 +122,27 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
     internal void OnInputDropped() => Interlocked.Increment(ref _inputDropped);
     internal void OnDisplayWakeAttempt() => Count(ref _displayWakeAttempts);
     internal void OnWsReconnect() => Count(ref _wsReconnects);
+
+    /// <summary>数据通道断了一次：怎么断的（"closed:1001" 是对面正常关的、带关闭码；"error:ConnectionClosedPrematurely" 之类是网络出错）。</summary>
+    internal void OnWsClosed(string how)
+    {
+        lock (_gate)
+        {
+            _wsCloses.Add(how);
+            _revision++;
+        }
+    }
+
+    /// <summary>量到了这条连接的密钥交换（<see cref="KeyExchange"/>）：每次远程开始时量一次。</summary>
+    internal void SetKeyExchange(string? kex)
+    {
+        lock (_gate)
+        {
+            if (kex == _kex) return;
+            _kex = kex;
+            _revision++;
+        }
+    }
     internal void OnAudioSent(int milliseconds) => Interlocked.Add(ref _audioMs, milliseconds);
 
     internal void PeerConnected()
@@ -379,7 +401,8 @@ public sealed class SessionTelemetry(string agentVersion, Func<long>? monotonicM
                 Desktop: new(Seconds(RemoteDesktopKind.Normal), Seconds(RemoteDesktopKind.SecurePrompt), Seconds(RemoteDesktopKind.LockScreen),
                     Seconds(RemoteDesktopKind.SignIn), Seconds(RemoteDesktopKind.Unknown), _transitions, _pauseReasons.ToList(), _unknownCauses.ToList(),
                     _captureDenied, _lastCaptureProblem, _displayWakeAttempts, Volatile.Read(ref _inputDropped)),
-                Connection: new(agentMode, tlsMode, _wsReconnects, (int)(Interlocked.Read(ref _audioMs) / 1000), _firstFrameMs < 0 ? null : _firstFrameMs));
+                Connection: new(agentMode, tlsMode, _wsReconnects, (int)(Interlocked.Read(ref _audioMs) / 1000), _firstFrameMs < 0 ? null : _firstFrameMs, _kex,
+                    _wsCloses.ToList()));
         }
         // 排序在锁外：采集线程、统计线程不用等
         var stats = series.Select(s => s.ToStat()).ToArray();

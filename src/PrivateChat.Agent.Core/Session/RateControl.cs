@@ -35,6 +35,7 @@ public interface IRateController
 ///   "本来的往返时间"有两个：线路本身的（小探测包量，它不带画面），和一帧画面从发出到确认的（小帧量，比前者多出控制端解码、
 ///   画出来的时间）。判断拥塞用后一个：手机解码慢是每一帧都慢，不是网络堵了，不能因此把码率压下去。
 /// - 降：连续多等超过阈值（至少两次、持续 100 ms 以上）就降到实测送达速率的九成（最少降两成；刚开始还在试探时降多少都行，之后一次最多降一半）；
+///   但最近一秒实际发出去的不到目标码率的四分之一时不降（线路空着，晚是线路自己的抖动，见 IdleShare）；
 ///   降过之后要等"降速之后发的帧"的确认回来才会再降。只看一次不算：解码器刚启动时第一帧会慢几百毫秒。
 /// - 在途的帧数也有上限（按往返时间算，够它本来该有的再多几帧）：控制端解码跟不上时，发得再小也没用，只能少发。
 /// - 升：只有真的把码率用起来过（发过够大的帧）而且没有多等，才每秒往上试一步；画面一直不动时不升——没有证据。
@@ -63,6 +64,13 @@ public sealed class NetworkEstimator : IRateController
     private const int ForgiveWindowMs = 5000;
     /// <summary>……之后这么久里确认来得晚也不降码率：控制端那里排着的帧要一会儿才消得下去。</summary>
     private const int DrainMs = 3000;
+    /// <summary>
+    /// 最近一秒实际发出去的不到目标码率的这么多，就算"线路空着"：这时确认来得晚是线路自己的起伏（跨境线路常有几百毫秒的抖动），
+    /// 不是我们发多了，降码率也不会让它变快，只会让下次画面动起来时又糊又小——不降，记一笔（<see cref="IdleHolds"/>）。
+    /// 真堵的时候画面在动、发得多，照样降。
+    /// </summary>
+    private const double IdleShare = 0.25;
+    private const int SentWindowMs = 1000;
 
     private readonly Lock _gate = new();
     private readonly Queue<Sent> _inFlight = new();
@@ -90,6 +98,11 @@ public sealed class NetworkEstimator : IRateController
     /// <summary>最近几次降码率：什么时候、降之前是多少（控制端说它跟不上时用来补回来）。</summary>
     private readonly Queue<(long At, double Before)> _decreases = new();
     private long _forgiveUntil = long.MinValue / 2;
+    /// <summary>最近 <see cref="SentWindowMs"/> 里发出去的（画面和声音）：什么时候、多少字节。</summary>
+    private readonly Queue<(long At, int Bytes)> _recent = new();
+    private long _recentBytes;
+    private int _decreaseCount;
+    private int _idleHolds;
 
     private readonly record struct Sent(uint Ts, long At, int Bytes, int ModelDelayMs, long AckedBytesAtSend);
 
@@ -107,6 +120,10 @@ public sealed class NetworkEstimator : IRateController
     /// <summary>线路本来的往返时间（还没量到是 0）。</summary>
     public int MinRttMs { get { lock (_gate) return MinRtt == int.MaxValue ? 0 : MinRtt; } }
     public int InFlight { get { lock (_gate) return _inFlight.Count; } }
+    /// <summary>这次远程里降过几次码率（遥测）。</summary>
+    public int Decreases { get { lock (_gate) return _decreaseCount; } }
+    /// <summary>该降、但线路空着所以没降的次数（遥测，见 <see cref="IdleShare"/>）。</summary>
+    public int IdleHolds { get { lock (_gate) return _idleHolds; } }
 
     private int MinRtt => Math.Min(_minRttCur, _minRttPrev);
 
@@ -141,8 +158,21 @@ public sealed class NetworkEstimator : IRateController
     /// <summary>按目标码率，这些字节要到什么时候才"发完"；返回从现在算起要多久。</summary>
     private int Charge(int bytes, long nowMs)
     {
+        _recent.Enqueue((nowMs, bytes));
+        _recentBytes += bytes;
         _virtualFreeMs = Math.Max(_virtualFreeMs, nowMs) + bytes * 8.0 / _targetKbps;
         return (int)(_virtualFreeMs - nowMs);
+    }
+
+    /// <summary>最近 <see cref="SentWindowMs"/> 里实际发出去的速率（kbps）。</summary>
+    private double RecentKbps(long nowMs)
+    {
+        while (_recent.TryPeek(out var s) && s.At <= nowMs - SentWindowMs)
+        {
+            _recent.Dequeue();
+            _recentBytes -= s.Bytes;
+        }
+        return _recentBytes * 8.0 / SentWindowMs;
     }
 
     /// <summary>探测包的往返时间（不带画面，量的是线路本身）。</summary>
@@ -207,7 +237,16 @@ public sealed class NetworkEstimator : IRateController
                 if (_overuseStreak++ == 0) _overuseSince = nowMs;
                 _lastOveruseAt = nowMs;
                 // 连着晚、而且晚了有一阵（按时间算，不按帧数：帧率高时两次确认只隔 33 ms，控制端那边偶尔慢一下就连成了两次）
-                if (_overuseStreak >= 2 && nowMs - _overuseSince >= OveruseForMs && frame.At >= _lastDecreaseAt) Decrease(nowMs);
+                if (_overuseStreak >= 2 && nowMs - _overuseSince >= OveruseForMs && frame.At >= _lastDecreaseAt)
+                {
+                    if (RecentKbps(nowMs) < _targetKbps * IdleShare)
+                    {
+                        // 线路空着：不降（见 IdleShare）；这一串算过了，下一串晚的再看
+                        _idleHolds++;
+                        _overuseStreak = 0;
+                    }
+                    else Decrease(nowMs);
+                }
             }
             else
             {
@@ -239,6 +278,7 @@ public sealed class NetworkEstimator : IRateController
 
     private void Decrease(long nowMs)
     {
+        _decreaseCount++;
         _decreases.Enqueue((nowMs, _targetKbps));
         while (_decreases.Count > 32) _decreases.Dequeue();
         var next = _targetKbps * 0.8;

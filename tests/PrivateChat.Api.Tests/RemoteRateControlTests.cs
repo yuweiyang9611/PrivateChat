@@ -245,6 +245,28 @@ public class RemoteRateControlTests
     }
 
     [Fact]
+    public void Delay_spikes_on_an_almost_idle_link_do_not_bring_the_bitrate_down()
+    {
+        // 跨境线路：单程 240 ms，时不时卡几百毫秒；画面基本不动（每帧 300 字节、每秒 20 帧 ≈ 50 kbps，不到目标的四十分之一）。
+        // 晚是线路自己的起伏，不是发多了：以前这里会一路降到最低档，画面动起来时又糊又小
+        var random = new Random(7);
+        var net = new NetworkEstimator(100, 2500, 2000);
+        var link = new Link(4000, 240, decodeJitter: () => random.Next(100) < 8 ? random.Next(300, 900) : 0);
+        Run(net, link, 0, 60_000, 0, fixedBytes: 300);
+        Assert.Equal(2000, net.TargetKbps);
+        Assert.Equal(0, net.Decreases);
+        Assert.True(net.IdleHolds > 0, "应该有几次该降、但线路空着所以没降");
+
+        // 同一条线路上画面一直在动、发得满：照样会降（这时晚可能真是发多了）
+        random = new Random(7);
+        net = new NetworkEstimator(100, 2500, 2000);
+        link = new Link(1000, 240, decodeJitter: () => random.Next(100) < 8 ? random.Next(300, 900) : 0);
+        Run(net, link, 0, 30_000, floorBytes: 3000);
+        Assert.True(net.Decreases > 0, "画面在动、线路只有 1 Mbps：应该降过");
+        Assert.True(net.TargetKbps < 2000, $"码率还在 {net.TargetKbps}");
+    }
+
+    [Fact]
     public void A_still_screen_does_not_raise_the_bitrate()
     {
         // 只有鼠标在动（每帧几百字节）：没有证据说明线路能传更多，不往上试

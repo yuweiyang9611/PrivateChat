@@ -107,7 +107,14 @@ public class SessionTelemetryTests
         t.VideoSent();
         now = 4_200;
         var final = t.Build(true);
-        Assert.Equal(new AgentConnectionTelemetry("service", "managed", 1, 1, 150), final.Connection);
+        Assert.Null(final.Connection!.Kex);
+        t.SetKeyExchange("X25519MLKEM768");
+        t.OnWsClosed("closed:1001");
+        t.OnWsClosed("error:ConnectionClosedPrematurely");
+        t.OnWsClosed("closed:1001");
+        var connection = t.Build(true).Connection!;
+        Assert.Equal(new AgentConnectionTelemetry("service", "managed", 1, 1, 150, "X25519MLKEM768"), connection with { WsCloses = null });
+        Assert.Equal(["closed:1001（2 次）", "error:ConnectionClosedPrematurely"], connection.WsCloses);
         var d = final.Desktop!;
         Assert.Equal((2, 2, 2, 2, 1, 1), (d.NormalSeconds, d.UnknownSeconds, d.Transitions, d.CaptureDeniedCount, d.DisplayWakeAttempts, d.InputDroppedCount));
         Assert.Equal(["Unknown（2 次）"], d.PauseReasons);

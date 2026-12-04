@@ -3685,6 +3685,8 @@ export interface components {
             audioSeconds?: null | number;
             /** Format: int32 */
             firstFrameMs?: null | number;
+            kex?: null | string;
+            wsCloses?: null | string[];
         };
         AgentDesktopTelemetry: {
             /** Format: int32 */
@@ -3708,6 +3710,12 @@ export interface components {
             displayWakeAttempts?: null | number;
             /** Format: int32 */
             inputDroppedCount?: null | number;
+        };
+        AgentRelayRateTelemetry: {
+            /** Format: int32 */
+            decreases?: null | number;
+            /** Format: int32 */
+            idleHolds?: null | number;
         };
         AgentSessionTelemetry: {
             agentVersion: string;
@@ -3764,6 +3772,7 @@ export interface components {
             secure?: null | components["schemas"]["SecureDesktopSummary"];
             desktop?: null | components["schemas"]["AgentDesktopTelemetry"];
             connection?: null | components["schemas"]["AgentConnectionTelemetry"];
+            relayRate?: null | components["schemas"]["AgentRelayRateTelemetry"];
         };
         AgentSetupDto: {
             serverUrl: string;
@@ -4926,6 +4935,28 @@ export interface components {
             remoteCandidateType?: null | string;
             failureReason?: null | string;
         };
+        ViewerLinesTelemetry: {
+            initial?: null | string;
+            /** Format: int32 */
+            toRealtime?: null | number;
+            /** Format: int32 */
+            toRelay?: null | number;
+            /** Format: int32 */
+            overlayToRelay?: null | number;
+            fastSegmentMs?: null | components["schemas"]["TelemetryStat"];
+            relayCloses?: null | string[];
+        };
+        ViewerNetworkTelemetry: {
+            effectiveType?: null | string;
+            /** Format: int32 */
+            downlinkKbps?: null | number;
+            /** Format: int32 */
+            rttMs?: null | number;
+            /** Format: int32 */
+            changes?: null | number;
+            /** Format: int32 */
+            offline?: null | number;
+        };
         ViewerPlaybackTelemetry: {
             /** Format: int32 */
             fastFramesDecoded: null | number;
@@ -4984,6 +5015,9 @@ export interface components {
             relayReconnects?: null | number;
             /** Format: int32 */
             audioSeconds?: null | number;
+            kex?: null | string;
+            lines?: null | components["schemas"]["ViewerLinesTelemetry"];
+            network?: null | components["schemas"]["ViewerNetworkTelemetry"];
         };
         ViewerStartupTelemetry: {
             /** Format: int32 */
