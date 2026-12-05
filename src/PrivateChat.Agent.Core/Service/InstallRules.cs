@@ -92,7 +92,9 @@ internal static class InstallFiles
         }
         if (scope == "update")
         {
-            var exe = name.EndsWith(".part", StringComparison.Ordinal) ? name[..^5] : name;
+            // 下载到一半的 .part 和它旁边的续传记号 .part.json（PartialDownload）
+            var exe = name.EndsWith(".part.json", StringComparison.Ordinal) ? name[..^10]
+                : name.EndsWith(".part", StringComparison.Ordinal) ? name[..^5] : name;
             const string prefix = "PrivateChat.Agent-";
             return exe.StartsWith(prefix, StringComparison.Ordinal) && exe.EndsWith(".exe", StringComparison.Ordinal)
                 && UpdateManifest.ParseVersion(exe[prefix.Length..^4]) is not null;

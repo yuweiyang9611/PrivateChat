@@ -33,12 +33,12 @@ internal sealed class AutoUpdateDisplay(Action<UpdateDisplay> show, Func<long>? 
                     if (_shown is not (null or UpdateDisplayStage.Downloading)) return;
                     var now = _clock();
                     if (_shown == UpdateDisplayStage.Downloading && now - _shownAt < MinIntervalMs) return;
-                    Show(new(_version, UpdateDisplayStage.Downloading, progress.BytesReceived, progress.TotalBytes, progress.BytesPerSecond), now);
+                    Show(new(_version, UpdateDisplayStage.Downloading, progress.DownloadedBytes, progress.TotalBytes, progress.BytesPerSecond), now);
                     break;
                 case UpdateStage.Verifying or UpdateStage.Verified:
                     // 只有刚下载完的才算（复用缓存的核对走 CheckingCache / CacheHit，不弹）
                     if (_shown != UpdateDisplayStage.Downloading) return;
-                    Show(new(_version, UpdateDisplayStage.Verifying, progress.BytesReceived, progress.TotalBytes));
+                    Show(new(_version, UpdateDisplayStage.Verifying, progress.DownloadedBytes, progress.TotalBytes));
                     break;
             }
         }

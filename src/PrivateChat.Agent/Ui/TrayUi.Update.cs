@@ -164,10 +164,11 @@ public sealed partial class TrayUi
             _transfer.Visible = downloading;
             if (downloading)
             {
-                var percent = p.TotalBytes > 0 ? (int)Math.Clamp(p.BytesReceived * 100d / p.TotalBytes, 0d, 100d) : 0;
+                // 断点续传时含以前已经下好的部分；速度只按这次从网络收到的算
+                var percent = p.TotalBytes > 0 ? (int)Math.Clamp(p.DownloadedBytes * 100d / p.TotalBytes, 0d, 100d) : 0;
                 _bar.Value = percent;
                 var speed = p.BytesPerSecond is { } rate ? $" · {FormatBytes(rate)}/秒" : "";
-                _transfer.Text = $"已接收 {p.BytesReceived:N0} / {p.TotalBytes:N0} 字节（{percent}%）{speed}";
+                _transfer.Text = $"已下载 {p.DownloadedBytes:N0} / {p.TotalBytes:N0} 字节（{percent}%）{speed}";
             }
             _status.Text = p.Stage switch
             {

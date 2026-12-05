@@ -29,7 +29,11 @@ public enum UpdateOutcome
 /// 怎么换：正在运行的 exe 在 Windows 上可以改名，所以先把自己改名成 .old，把新文件放到原来的位置
 /// （开机自启登记的就是这个路径，不用动），启动新版本，等它报"我起来了"才退出；它起不来就换回去接着跑。
 /// 只往高版本升；正在被远程的时候不换；只有发布出来的单文件程序才升级（开发时直接跑的不升）。
-/// 每次从网络下载安装包、以及读不到版本清单，都记进连接记录（connectionLog，关了遥测是 null）。
+/// 安装包断点续传（<see cref="InstallerDownload"/>）：断网、超时、取消都留着下了一半的 .part，下次（含重启以后）接着下。
+/// 请求走 REST 共用的长连接（<see cref="AgentTransport.SharedClient"/>），不再每次重新握手。
+/// 每次连网下载安装包、以及读不到版本清单，都记进连接记录（connectionLog，关了遥测是 null）。
+/// update 记录一条是一次连接：Bytes 是这次连接从网络收到的字节（续传时不含以前已经下好的部分），DurationMs 是这次连接用了多久，
+/// TotalBytes 是安装包的大小；一次下载中途断了几回就多几条 failed / download，最后一条是整次下载的结果。
 /// </summary>
 public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = null)
 {
@@ -39,7 +43,6 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
     public const string InstallerPath = "downloads/PrivateChat.Agent.exe";
 
     public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(6);
-    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(30);
 
     private string UpdateDir => Path.Combine(dataDir, "update");
@@ -66,11 +69,11 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
     public static string ReadySignalName(string dataDir)
         => @"Local\PrivateChat.Agent.Updated." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(dataDir).ToLowerInvariant())))[..16];
 
-    private static HttpClient Client(ServerInfo server) => new(AgentTransport.CreateHandler(new Uri(server.Url)))
-    {
-        BaseAddress = AgentTransport.Address(new Uri(server.Url.TrimEnd('/') + "/")),
-        Timeout = Timeout.InfiniteTimeSpan, // 安装包几十 MB，慢网络上要下很久；卡住不动由下面的 StallTimeout 管
-    };
+    /// <summary>
+    /// 和 REST 共用的连接（<see cref="AgentTransport.SharedClient"/>）。不设整体超时：安装包几十 MB，慢网络上要下很久；
+    /// 读清单自己限 30 秒，下载卡住不动由 <see cref="InstallerDownload.StallTimeout"/> 管。
+    /// </summary>
+    private static HttpClient Client(ServerInfo server) => AgentTransport.SharedClient(server, Timeout.InfiniteTimeSpan);
 
     /// <summary>服务器上现在发布的版本；那台服务器没有清单（旧版本的服务器）返回 null。</summary>
     public async Task<UpdateManifest?> FetchManifestAsync(ServerInfo server, CancellationToken ct)
@@ -115,8 +118,9 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
     }
 
     /// <summary>
-    /// 把清单里的那个版本下载到数据目录，核对大小和 SHA-256。对不上就删掉并报错，绝不留下一个没核对过的文件。
+    /// 把清单里的那个版本下载到数据目录，核对大小和 SHA-256。对不上就删掉并报错，绝不把没核对过的文件当成安装包。
     /// 之前下好、核对过的（当时正在被远程没换成）直接用，不重复下载。
+    /// 下了一半的（.part，旁边有续传记号 .part.json）接着下：断网、超时、取消都不删它，只有核对不过、清单变了才从头下。
     /// </summary>
     public async Task<string> DownloadAsync(ServerInfo server, UpdateManifest manifest, CancellationToken ct, IProgress<UpdateProgress>? progress = null)
     {
@@ -146,24 +150,23 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
         }
 
         var partial = target + ".part";
+        var download = new InstallerDownload(manifest, partial, InstallerPath);
         var clock = Stopwatch.StartNew();
-        var meter = new UpdateTransferMeter(manifest.Size);
+        var meter = new UpdateTransferMeter(manifest.Size, download.Resumable());
         var last = meter.Sample(0);
         progress?.Report(last);
-        // 连接记录：卡在哪一步、下载用了多久、为什么失败
+        // 连接记录：卡在哪一步、这次连接用了多久、为什么失败
         var stage = "download";
-        long? downloadMs = null;
         Exception? failure = null;
         try
         {
             using (var sampling = new CancellationTokenSource())
             {
                 var samples = progress is null ? Task.CompletedTask : ReportTransferAsync(meter, clock, progress, sampling.Token);
-                try { await ReceiveInstallerAsync(server, manifest.Size, partial, meter, clock, ct); }
+                try { await ReceiveInstallerAsync(server, manifest, download, meter, clock, ct); }
                 finally
                 {
                     var finishedAt = clock.ElapsedMilliseconds;
-                    downloadMs = finishedAt;
                     await sampling.CancelAsync();
                     await samples;
                     last = meter.Sample(finishedAt);
@@ -185,21 +188,29 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
                 progress?.Report(last);
             }
             File.Move(partial, target, overwrite: true);
+            TryDelete(download.Marker);
             progress?.Report(last with { Stage = UpdateStage.Verified });
             return target;
         }
         catch (Exception ex)
         {
             failure = ex;
+            // 只有内容不对（SHA-256 对不上、比清单大、大小不符）才丢掉下了一半的；断网、超时、取消都留着，下次接着下
+            if (ex is UpdateIntegrityException)
+            {
+                TryDelete(partial);
+                TryDelete(download.Marker);
+            }
             throw;
         }
         finally
         {
             static string Ms(long? value) => value is { } ms ? $"{ms} ms" : "—";
-            AgentLog.Info($"更新安装包来自网络，接收 {last.BytesReceived}/{manifest.Size} 字节，首字节 {Ms(last.FirstByteMs)}，传输 {Ms(last.TransferMs)}，核对 {Ms(last.VerifyMs)}");
+            AgentLog.Info($"更新安装包来自网络，续传前已有 {download.ResumedFrom} 字节，这次接收 {last.BytesReceived} 字节（连接 {download.Attempts} 次），"
+                + $"本机共 {last.DownloadedBytes}/{manifest.Size} 字节，首字节 {Ms(last.FirstByteMs)}，传输 {Ms(last.TransferMs)}，核对 {Ms(last.VerifyMs)}");
+            // 最后一次连接（前面断掉的那几次在 ReceiveInstallerAsync 里各记了一条）
             RecordUpdate(server, failure is null ? "ok" : ct.IsCancellationRequested ? "cancelled" : "failed", stage, failure,
-                downloadMs ?? clock.ElapsedMilliseconds, last.BytesReceived, manifest.Size);
-            TryDelete(partial);
+                download.LastAttemptMs, download.LastAttemptBytes, manifest.Size);
         }
     }
 
@@ -243,42 +254,18 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private static async Task ReceiveInstallerAsync(ServerInfo server, long expected, string partial, UpdateTransferMeter meter, Stopwatch clock, CancellationToken ct)
+    /// <summary>下到 .part 完整为止（断了接着下，见 <see cref="InstallerDownload"/>）；中途断掉的每次连接各记一条连接记录。</summary>
+    private async Task ReceiveInstallerAsync(ServerInfo server, UpdateManifest manifest, InstallerDownload download, UpdateTransferMeter meter,
+        Stopwatch clock, CancellationToken ct)
     {
+        // 这个壳整次下载都留着（正文读完以前不 Dispose 它）；底下是共用的连接
         using var http = Client(server);
-        using var request = new HttpRequestMessage(HttpMethod.Get, InstallerPath);
-        server.Apply(request.Headers, withToken: false);
-        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        stall.CancelAfter(StallTimeout);
-        try
-        {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stall.Token);
-            if (!response.IsSuccessStatusCode) throw new ServerException(response.StatusCode, "下载安装包失败");
-            if (response.Content.Headers.ContentLength is { } length && length != expected)
-                throw new UpdateIntegrityException($"安装包大小和清单对不上（{length} / {expected}）");
-
-            await using var source = await response.Content.ReadAsStreamAsync(stall.Token);
-            await using var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
-            var buffer = new byte[1 << 16];
-            long total = 0;
-            while (true)
+        await download.RunAsync((request, token) =>
             {
-                stall.CancelAfter(StallTimeout);
-                int read;
-                try { read = await source.ReadAsync(buffer, stall.Token); }
-                catch (IOException ex) { throw new HttpRequestException("读取安装包时网络连接中断", ex); }
-                if (read == 0) break;
-                meter.Received(read, clock.ElapsedMilliseconds);
-                total += read;
-                if (total > expected) throw new UpdateIntegrityException("安装包比清单里写的大");
-                await file.WriteAsync(buffer.AsMemory(0, read), ct);
-            }
-            if (total != expected) throw new UpdateIntegrityException($"安装包大小和清单对不上（{total} / {expected}）");
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new TimeoutException("下载安装包时一分钟没有收到数据");
-        }
+                server.Apply(request.Headers, withToken: false);
+                return http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            }, meter, clock,
+            (ex, ms, bytes) => RecordUpdate(server, "failed", "download", ex, ms, bytes, manifest.Size), ct);
     }
 
     /// <summary>
@@ -379,16 +366,19 @@ public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = n
         }
     }
 
-    /// <summary>拿到清单后清理下载残留。保留仍待安装的版本，DownloadAsync 使用前会重新核对文件。</summary>
+    /// <summary>
+    /// 拿到清单后清理下载残留。保留仍待安装的版本（下好的、下了一半的 .part 和它的续传记号），DownloadAsync 使用前会重新核对文件。
+    /// </summary>
     public void CleanUpDownloads(string? keepVersion)
     {
         if (!Directory.Exists(UpdateDir)) return;
         var keep = keepVersion is null ? null : $"PrivateChat.Agent-{keepVersion}.exe";
+        string[] kept = keep is null ? [] : [keep, keep + ".part", keep + ".part" + PartialDownload.Suffix];
         try
         {
             foreach (var file in Directory.EnumerateFiles(UpdateDir, "PrivateChat.Agent-*"))
             {
-                if (!string.Equals(Path.GetFileName(file), keep, StringComparison.OrdinalIgnoreCase))
+                if (!kept.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
                     TryDelete(file);
             }
         }

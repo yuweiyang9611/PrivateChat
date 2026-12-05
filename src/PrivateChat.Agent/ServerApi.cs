@@ -50,12 +50,9 @@ public sealed class ServerApi(ServerInfo server) : IDisposable
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
-    // 系统有 TLS 1.3 时和默认的 HttpClient 一样（只多记一下没通过校验的证书）；没有时走程序自带的 TLS 1.3
-    private readonly HttpClient _http = new(AgentTransport.CreateHandler(new Uri(server.Url)))
-    {
-        BaseAddress = AgentTransport.Address(new Uri(server.Url.TrimEnd('/') + "/")),
-        Timeout = TimeSpan.FromSeconds(20),
-    };
+    // 系统有 TLS 1.3 时和默认的 HttpClient 一样（只多记一下没通过校验的证书）；没有时走程序自带的 TLS 1.3。
+    // 底下是整个进程共用的处理器（连接放进池子里重复用，见 AgentTransport.SharedClient）：Dispose 只扔掉这个壳，超时也只管这个实例的请求
+    private readonly HttpClient _http = AgentTransport.SharedClient(server, TimeSpan.FromSeconds(20));
 
     private HttpRequestMessage Request(HttpMethod method, string path, object? body = null, bool withToken = true)
     {
@@ -163,7 +160,7 @@ public sealed class ServerApi(ServerInfo server) : IDisposable
     }
 
     /// <summary>
-    /// 这条连接用的密钥交换（<see cref="KeyExchange"/>）：经和别的请求同一个处理器（同一种 TLS）问 Cloudflare 的 trace。
+    /// 这条连接用的密钥交换（<see cref="KeyExchange"/>）：经和别的请求同一个共用处理器（同一种 TLS，多半就是同一条连接）问 Cloudflare 的 trace。
     /// 服务器地址是 http 时直接是 <see cref="KeyExchange.Plaintext"/>；不经 Cloudflare、出错、超时返回 null。不带设备令牌。
     /// </summary>
     public async Task<string?> GetKeyExchangeAsync(CancellationToken ct)

@@ -449,6 +449,8 @@ public sealed class InstallRulesTests
     [InlineData("runtime/PrivateChat.Agent", "1a2b", true, true)]
     [InlineData("runtime/PrivateChat.Agent", "unrelated", false, false)]
     [InlineData("update", "PrivateChat.Agent-0.8.13.exe.part", true, false)]
+    [InlineData("update", "PrivateChat.Agent-0.8.13.exe.part.json", true, false)]
+    [InlineData("update", "PrivateChat.Agent-0.8.13.exe.json", false, false)]
     public void Uninstall_only_descends_through_product_names(string scope, string name, bool expected, bool folder)
     {
         Assert.Equal(expected, InstallFiles.Known(scope, name, out var directory));

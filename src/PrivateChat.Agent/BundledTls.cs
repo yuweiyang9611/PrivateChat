@@ -109,19 +109,90 @@ public static class AgentTransport
         return new UriBuilder(uri) { Scheme = uri.Scheme == "wss" ? "ws" : "http", Port = -1 }.Uri;
     }
 
-    /// <summary>给这台服务器发 HTTP 请求用的处理器。两种方式都跟随系统代理；连不上时证书的问题都会记到 <see cref="TlsObserver"/>。</summary>
-    public static HttpMessageHandler CreateHandler(Uri server)
+    /// <summary>
+    /// 给这台服务器发 HTTP 请求用的新处理器（SignalR、远程画面的 WebSocket 用，用完由它们自己 Dispose）。
+    /// 两种方式都跟随系统代理；连不上时证书的问题都会记到 <see cref="TlsObserver"/>。REST 和升级下载用 <see cref="SharedClient"/>。
+    /// </summary>
+    public static HttpMessageHandler CreateHandler(Uri server) => CreateHandler(server, configure: null);
+
+    private static HttpMessageHandler CreateHandler(Uri server, Action<SocketsHttpHandler>? configure)
     {
-        if (ModeFor(server) != TlsMode.Bundled) return TlsObserver.CreateHandler();
+        if (ModeFor(server) != TlsMode.Bundled)
+        {
+            var system = TlsObserver.CreateHandler();
+            configure?.Invoke(system);
+            return system;
+        }
         var origin = new Uri(server.GetLeftPart(UriPartial.Authority));
-        return new OriginHandler(origin, new SocketsHttpHandler
+        var sockets = new SocketsHttpHandler
         {
             // 代理在 ConnectCallback 里自己走 CONNECT：交给 .NET 的话，http:// 的请求会被明文发给代理
             UseProxy = false,
             // 服务器自己从不重定向；出现重定向只可能是被登录页拦住了（这个处理器也连不了别的域名），原样交回去由上层说明
             AllowAutoRedirect = false,
             ConnectCallback = (context, ct) => ConnectAsync(origin, context.DnsEndPoint.Host, ct),
-        });
+        };
+        configure?.Invoke(sockets);
+        return new OriginHandler(origin, sockets);
+    }
+
+    // ---- REST 和升级下载共用的长连接 ----
+
+    /// <summary>池子里的连接空闲多久关掉：两分钟内的下一个请求（遥测、连接记录、同意应答……）不用重新握手。</summary>
+    internal static readonly TimeSpan PooledIdle = TimeSpan.FromMinutes(2);
+    /// <summary>一条连接最多用多久就换新的：服务器换了 IP（DNS）、系统代理改了，最迟这么久以后跟上。正在传的请求不受影响，传完才换。</summary>
+    internal static readonly TimeSpan PooledLifetime = TimeSpan.FromMinutes(10);
+    /// <summary>
+    /// 建一条新连接（DNS + TCP + 代理 + TLS 握手）最多等多久。以前处理器跟着请求一起 Dispose，连接的建立也就跟着请求的超时停下；
+    /// 共用以后连接不再属于哪个请求（请求超时走了，连接可能还在建，建好放进池子给下一个用），要有自己的上限。
+    /// </summary>
+    internal static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(30);
+
+    private static readonly Lock SharedGate = new();
+    /// <summary>每台服务器（scheme://host:port）一个；Key 是建它时的加密方式和 Access 凭据，变了就换新的。</summary>
+    private static readonly Dictionary<string, (string Key, HttpMessageHandler Handler)> Shared = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// REST（<see cref="ServerApi"/>）和自动升级（版本清单、安装包）用的 HttpClient：底下是整个进程共用的处理器，连接放进池子里重复用。
+    /// 以前每个请求都新建处理器、请求一完连接就关：弱网上每个请求都要重新付一遍 TCP 握手（丢了 SYN 就多等 1–3 秒）和 TLS 握手（两个来回）。
+    ///
+    /// 返回的 HttpClient 只是个壳：地址、超时是它自己的，用完照常 Dispose，不会关掉共用的处理器和池子里的连接。
+    /// 请求头（Access 服务令牌、设备令牌）都按请求带（<see cref="ServerInfo.Apply(System.Net.Http.Headers.HttpHeaders, bool)"/>），
+    /// 共用的处理器上什么凭据都不放；也不存 Cookie（UseCookies = false）——以前每个请求都是新处理器，本来就几乎不带 Cookie。
+    /// 证书校验、自带 TLS / 代理隧道 / IPv6 和 IPv4 并行试（ConnectCallback）都和 <see cref="CreateHandler(Uri)"/> 一模一样，只多了池子的设置。
+    /// </summary>
+    public static HttpClient SharedClient(ServerInfo server, TimeSpan timeout)
+    {
+        var uri = new Uri(server.Url);
+        return new HttpClient(SharedHandler(uri, server), disposeHandler: false)
+        {
+            BaseAddress = Address(new Uri(server.Url.TrimEnd('/') + "/")),
+            Timeout = timeout,
+        };
+    }
+
+    private static HttpMessageHandler SharedHandler(Uri server, ServerInfo info)
+    {
+        var origin = server.GetLeftPart(UriPartial.Authority);
+        // 加密方式每台服务器只定一次（ModeFor），写进来只是保险；Access 凭据换了（重新设置）也换一个新的，不和旧凭据时的连接混用
+        var key = $"{ModeFor(server)}|{info.AccessClientId}|{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(info.AccessClientSecret)))}";
+        lock (SharedGate)
+        {
+            if (Shared.TryGetValue(origin, out var current) && current.Key == key) return current.Handler;
+            // 换下来的旧处理器不 Dispose：别处可能还有请求在用它（正在下的安装包、会话里的 ServerApi）。
+            // 它池子里的连接空闲两分钟后自己关掉，之后整个处理器跟着被回收。服务器地址变了是另一个 origin，旧的同样这样放着。
+            var handler = CreateHandler(server, Pooled);
+            Shared[origin] = (key, handler);
+            return handler;
+        }
+    }
+
+    private static void Pooled(SocketsHttpHandler handler)
+    {
+        handler.PooledConnectionIdleTimeout = PooledIdle;
+        handler.PooledConnectionLifetime = PooledLifetime;
+        handler.ConnectTimeout = ConnectLimit;
+        handler.UseCookies = false;
     }
 
     /// <summary>WebSocket 用的调用器；系统 TLS 时返回 null（ClientWebSocket 自己连就行）。</summary>
