@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  codecFromAnnexB, CUSTOM_DEFAULT, CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, DesktopKind, desktopKindName, DesktopReason, desktopReasonName, encode, Features, FrameType,
+  codecFromAnnexB, CursorFlags, CursorKind, CUSTOM_DEFAULT, CUSTOM_FPS, CUSTOM_KBPS, CUSTOM_RESOLUTIONS, denormalizePoint, DesktopKind, desktopKindName, DesktopReason, desktopReasonName, encode, Features, FrameType,
   legacyQualityOf, MAX_TEXT_BYTES, modifiersOf, normalizePoint, normalizeVideoSettings, parseAgentFrame, Quality, scanCodeOf, SpecialKey, StatsFlags, Transport, TransportState,
   utf8Length, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode, ViewerFeatures, WheelAccumulator,
 } from './protocol'
@@ -40,6 +40,9 @@ function agentBytes(f: JsonFrame<AgentFrame>): number[] {
       const flags = Number(f.see) | Number(f.operate) << 1 | Number(f.sas) << 2 | Number(f.fresh) << 3 | Number(!!f.uac) << 4
       return [FrameType.Desktop, ...u16(f.epoch), f.kind, flags, f.reason, ...u32(f.fromTimestamp)]
     }
+    case 'cursorShape': return [FrameType.Cursor, 1, ...u32(f.id), ...u16(f.hotX), ...u16(f.hotY), ...u16(f.width), ...u16(f.height), ...f.png]
+    case 'cursorPosition': return [FrameType.Cursor, 2, ...u32(f.id), ...u16(f.x & 0xffff), ...u16(f.y & 0xffff), ...u16(f.frameWidth),
+      ...u16(f.frameHeight), Number(f.visible) | Number(f.inVideo) << 1]
   }
 }
 
@@ -106,7 +109,8 @@ describe('共享二进制协议向量', () => {
     const encoded = agentBytes(frame)
     expect(Buffer.from(encoded.slice(0, legacyLength)).toString('hex')).toBe(hex)
     const parsed = parseAgentFrame(Uint8Array.from(Buffer.from(hex, 'hex')).buffer)
-    const actual = parsed?.type === 'audio' || parsed?.type === 'video' ? { ...parsed, data: [...parsed.data] } : parsed
+    const actual = parsed?.type === 'audio' || parsed?.type === 'video' ? { ...parsed, data: [...parsed.data] }
+      : parsed?.type === 'cursorShape' ? { ...parsed, png: [...parsed.png] } : parsed
     expect(actual).toStrictEqual(frame)
   })
 
@@ -326,6 +330,37 @@ describe('坐标与滚轮', () => {
     expect(p.x).toBeCloseTo(1, 3)
     expect(p.y).toBeCloseTo(1, 3)
     expect(normalizePoint(1, 1, { left: 0, top: 0, width: 0, height: 0 }, 1920, 1080)).toBeNull()
+  })
+
+  it('denormalizePoint 是 normalizePoint 反过来（左右黑边、上下黑边都一样）', () => {
+    for (const box of [{ left: 10, top: 20, width: 1000, height: 500 }, { left: 0, top: 0, width: 400, height: 900 }]) {
+      for (const [x, y] of [[0, 0], [0.25, 0.75], [1, 1], [0.5, 0.5]] as const) {
+        const page = denormalizePoint(x, y, box, 1920, 1080)!
+        const back = normalizePoint(page.x, page.y, box, 1920, 1080)!
+        expect(back.x).toBeCloseTo(x, 6)
+        expect(back.y).toBeCloseTo(y, 6)
+      }
+    }
+    // 1000×500 里的 1920×1080：一个画面像素 = 500 / 1080 个 CSS 像素，左边 55.6 的黑边
+    const mid = denormalizePoint(0, 0.5, { left: 0, top: 0, width: 1000, height: 500 }, 1920, 1080)!
+    expect(mid.scale).toBeCloseTo(500 / 1080, 6)
+    expect(mid.x).toBeCloseTo((1000 - 1920 * 500 / 1080) / 2, 4)
+    expect(mid.y).toBeCloseTo(250, 6)
+    expect(denormalizePoint(0.5, 0.5, { left: 0, top: 0, width: 0, height: 10 }, 1920, 1080)).toBeNull()
+  })
+
+  it('Cursor 帧：形状、位置、画在画面里；不认识的种类和太短的帧不要', () => {
+    const shape = parseAgentFrame(buf([FrameType.Cursor, CursorKind.Shape, 1, 0, 0, 0x80, 4, 0, 5, 0, 32, 0, 48, 0, 0x89, 0x50, 0x4e, 0x47]))
+    expect(shape).toEqual({ type: 'cursorShape', id: 0x80000001, hotX: 4, hotY: 5, width: 32, height: 48, png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]) })
+    const position = parseAgentFrame(buf([FrameType.Cursor, CursorKind.Position, 1, 0, 0, 0x80, 0xfe, 0xff, 0x10, 0, 0x80, 0x07, 0x38, 0x04, CursorFlags.Visible | 0x80]))
+    expect(position).toEqual({ type: 'cursorPosition', id: 0x80000001, x: -2, y: 16, frameWidth: 1920, frameHeight: 1080, visible: true, inVideo: false })
+    expect(parseAgentFrame(buf([FrameType.Cursor, CursorKind.Position, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0xd0, 2, CursorFlags.InVideo])))
+      .toMatchObject({ visible: false, inVideo: true })
+    expect(parseAgentFrame(buf([FrameType.Cursor, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull()
+    expect(parseAgentFrame(buf([FrameType.Cursor, CursorKind.Position, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull()
+    expect(parseAgentFrame(buf([FrameType.Cursor, CursorKind.Shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull()
+    // 和被控端那份一样的功能位
+    expect([ViewerFeatures.LocalCursor, Features.LocalCursor, FrameType.Cursor]).toEqual([4, 32, 0x03])
   })
 
   it('滚轮按 120 一格换算，向上为正，零碎的累积', () => {

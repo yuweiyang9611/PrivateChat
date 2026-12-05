@@ -29,6 +29,17 @@ public sealed class GlobalExceptionFilter(ILogger<GlobalExceptionFilter> logger,
             return;
         }
 
+        // 请求本身有问题：正文没传完（客户端半路断了、弱网上传得太慢触发 MinRequestBodyDataRate）、格式不对。是客户端那边的事，
+        // 按 Kestrel 给的状态码（400 / 408 / 413）回，只记一条警告，不当成服务器错误（2026-12-05：被控端补报连接记录时被结束进程，记成了 500）
+        if (context.Exception is BadHttpRequestException bad)
+        {
+            logger.LogWarning("请求没有读完或格式不对 {Path}：{Message}", context.HttpContext.Request.Path, bad.Message);
+            context.Result = new ObjectResult(new ProblemDetails { Status = bad.StatusCode, Title = "请求无效", Extensions = { ["traceId"] = context.HttpContext.TraceIdentifier } })
+                { StatusCode = bad.StatusCode };
+            context.ExceptionHandled = true;
+            return;
+        }
+
         ProblemDetails problem;
         if (context.Exception is ApiException api)
         {

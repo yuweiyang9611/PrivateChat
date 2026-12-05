@@ -50,6 +50,20 @@ public interface IFrameSource : IDisposable
 
     /// <summary>系统确认在未锁定的平常桌面但截屏持续被拒时，请来源尝试一次完整重建（如重新枚举 DXGI 输出）。</summary>
     void RetryAfterDenial() { }
+
+    // ---- 本地画指针（见 LocalCursorPolicy）。默认：报不了指针，指针照旧画进画面（测试画面里本来就没有指针） ----
+
+    /// <summary>这个来源现在报不报得了指针（<see cref="Pointer"/> 可信）。报不了的一直把指针画进画面。</summary>
+    bool ReportsPointer => false;
+
+    /// <summary>true：不把指针画进画面（控制端自己画）；false：和以前一样画进画面。下一次采集起生效。</summary>
+    void SetLocalPointer(bool local) { }
+
+    /// <summary>最近一次采集或 <see cref="PollPointer"/> 时的指针。</summary>
+    PointerSnapshot Pointer => default;
+
+    /// <summary>不交画面、只看一眼指针（两次采集之间也让控制端那边的指针跟上；采集被码率挡住时也照样看）。不抛异常。</summary>
+    void PollPointer(ScreenInfo screen, int width, int height) { }
 }
 
 public static class FrameGeometry
@@ -117,8 +131,41 @@ public sealed class TestPatternSource : IFrameSource
     private (int Screen, int Width, int Height) _backgroundFor = (-1, 0, 0);
     private byte[] _buffer = [];
     private int _tick;
+    private PointerSnapshot _pointer;
 
     public IReadOnlyList<ScreenInfo> Screens() => Fake;
+
+    /// <summary>
+    /// 测试画面上的假指针（e2e 看本地画指针用）：一个 12×19 的箭头，热点停在画面的 (1/4, 1/4)，从来不画进画面（以前也没有）。
+    /// </summary>
+    public static readonly CursorShape Arrow = MakeArrow();
+
+    public bool ReportsPointer => true;
+
+    public PointerSnapshot Pointer => _pointer;
+
+    public void PollPointer(ScreenInfo screen, int width, int height) => _pointer = new(Arrow, true, width / 4, height / 4, width, height);
+
+    /// <summary>黑色箭头、白边（彩色指针，带不透明度），热点在尖上 (0, 0)。</summary>
+    private static CursorShape MakeArrow()
+    {
+        const int w = 12, h = 19;
+        var bgra = new byte[w * h * 4];
+        for (var y = 0; y < h; y++)
+        {
+            // 每行宽 y + 1（到第 12 行），下面是箭杆
+            var span = y < 12 ? y + 1 : y < 16 ? 4 : 0;
+            var start = y < 12 ? 0 : 4;
+            for (var x = start; x < start + span && x < w; x++)
+            {
+                var o = (y * w + x) * 4;
+                var edge = x == start || x == start + span - 1 || y == 11 && x < 7 || y == 15;
+                var v = edge ? (byte)255 : (byte)0;
+                (bgra[o], bgra[o + 1], bgra[o + 2], bgra[o + 3]) = (v, v, v, 255);
+            }
+        }
+        return CursorShape.FromDxgi(CursorShape.TypeColor, w, h, w * 4, 0, 0, bgra)!;
+    }
 
     public CapturedFrame Capture(ScreenInfo screen, int width, int height)
     {
@@ -143,6 +190,7 @@ public sealed class TestPatternSource : IFrameSource
         var blockWidth = Math.Min(32, width - blockX);
         for (var y = bandTop; y < bandBottom; y++)
             Paint.Pixels(_buffer.AsSpan(y * stride + blockX * 4, blockWidth * 4)).Fill(Paint.Black);
+        PollPointer(screen, width, height);
         return new CapturedFrame(_buffer, width, height, stride);
     }
 

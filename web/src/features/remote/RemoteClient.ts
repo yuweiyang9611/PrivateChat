@@ -1,6 +1,6 @@
 import {
   codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, Transport, TransportState, ViewerFeatures,
-  type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
+  type CursorFrame, type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
 import { DesktopSeenTracker } from './desktopSeen'
 import { RemoteAudio } from './RemoteAudio'
@@ -59,6 +59,11 @@ export interface RemoteClientEvents {
   /** 对方电脑现在在哪种界面上、为什么停了（被控端装成系统服务后才有；这边连上时说过 ViewerHello 才发） */
   desktop: (d: DesktopState) => void
   desktopSeen: (epoch: number) => void
+  /**
+   * 对方电脑的鼠标指针（本地画指针：被控端 0.8.21 起，这边说了 LocalCursor 才发）：形状、位置。
+   * null：对端换了一条连接或者走了，之前收到的形状、位置都作废（它会从头再发）
+   */
+  cursor: (f: CursorFrame | null) => void
 }
 
 /**
@@ -365,7 +370,8 @@ export class RemoteClient {
     if (!this.peer) return
     // 快速线路必须能辨认一幅实际送去显示的新帧。只会轮询播放位置的旧浏览器继续用暂停遮罩。
     const canAck = !this.onFastLine || typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function'
-    const features = ViewerFeatures.FollowsDesktop | (canAck ? ViewerFeatures.AcksDesktop : 0)
+    // 鼠标指针这边自己画（LocalCursor）：被控端支持的话不再把指针画进画面，改发形状和位置
+    const features = ViewerFeatures.FollowsDesktop | ViewerFeatures.LocalCursor | (canAck ? ViewerFeatures.AcksDesktop : 0)
     if (features === this.viewerFeatures) return
     this.viewerFeatures = features
     this.send(encode.viewerHello(features))
@@ -562,6 +568,8 @@ export class RemoteClient {
       this.peer = !!notice.connected
       this.viewerFeatures = 0
       this.seen.reset()
+      // 对面换了连接：它那边记着"这边见过哪些指针形状"也从头来，这边的一起清掉
+      this.on.cursor?.(null)
       if (this.decoder && this.decoder.state !== 'closed') this.decoder.close()
       this.decoder = null
       this.on.state?.(this.peer ? 'streaming' : 'waiting-agent')
@@ -669,6 +677,11 @@ export class RemoteClient {
           uac: f.uac ?? false,
         })
         this.seen.desktop(f, performance.now())
+        return
+      case 'cursorShape':
+      case 'cursorPosition':
+        // 走中继的控制通道（画面在快速线路上时也是）
+        this.on.cursor?.(f)
         return
     }
   }

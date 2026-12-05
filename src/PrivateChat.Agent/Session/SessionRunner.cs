@@ -370,6 +370,8 @@ public sealed partial class SessionRunner : ISessionHost
         _audioPipeline.Reset();
         // 帧率限制是上一个控制端要的（它的设备慢）；新来的会不会说、要不要限，等它自己说
         _videoPipeline.ResetFrameLimit();
+        // 本地画指针也是上一个控制端说的：新来的说了 ViewerHello 才用，没说（老网页）就照旧画进画面
+        _videoPipeline.ResetViewer();
         lock (_desktop)
         {
             _desktop.ResetPeer();
@@ -431,7 +433,9 @@ public sealed partial class SessionRunner : ISessionHost
             case null:
                 return;
             case ControlFrame.ViewerHello or ControlFrame.DesktopSeen:
-                // 服务模式才用得上；普通模式和老版本一样不理（老版本根本不认识这两种帧）
+                // 本地画指针两种模式都用得上
+                if (frame is ControlFrame.ViewerHello hello) _videoPipeline.SetViewerFeatures(hello.Features);
+                // 别的只有服务模式才用得上；普通模式和老版本一样不理（老版本根本不认识这两种帧）
                 if (_gate is { } gate) OnViewerFrame(gate, frame);
                 return;
             case ControlFrame.FrameAck ack:
@@ -727,7 +731,8 @@ public sealed partial class SessionRunner : ISessionHost
     }
 
     private RemoteFeatures Features()
-        => RemoteFeatures.Audio | RemoteFeatures.AdaptiveBitrate | RemoteFeatures.VideoSettings | (_realtime.Offered ? RemoteFeatures.Realtime : RemoteFeatures.None)
+        => RemoteFeatures.Audio | RemoteFeatures.AdaptiveBitrate | RemoteFeatures.VideoSettings | RemoteFeatures.LocalCursor
+            | (_realtime.Offered ? RemoteFeatures.Realtime : RemoteFeatures.None)
             | SecureAttentionFeature();
 
     private void NoteAudioSent() => _telemetry?.OnAudioSent(AudioFormat.FrameSamples * 1000 / AudioFormat.SampleRate);

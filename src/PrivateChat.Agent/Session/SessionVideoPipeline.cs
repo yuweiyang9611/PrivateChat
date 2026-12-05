@@ -123,6 +123,10 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
     private volatile bool _videoSettingsSeen;
     private volatile ScreenInfo? _current;
     private volatile bool _resendConfig;
+    /// <summary>这个控制端在 ViewerHello 里说的（RemoteViewerFeatures）；换了控制端清掉，等新来的自己说。</summary>
+    private volatile int _viewerFeatures;
+    /// <summary>本地画指针要从头发（换了控制端、它又说了一遍 ViewerHello）。采集线程看到后清掉。</summary>
+    private volatile bool _cursorReset;
 
     public VideoSettings Settings => _settings;
     public bool SettingsSeen => _videoSettingsSeen;
@@ -138,6 +142,23 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
         _announce = true;
         _keyRequested = true;
         _videoSettingsSeen = false;
+    }
+
+    /// <summary>换了控制端（或者它走了）：它说过的功能作废（本地画指针先停，照旧画进画面），等新来的说 ViewerHello。</summary>
+    public void ResetViewer()
+    {
+        _viewerFeatures = 0;
+        _cursorReset = true;
+    }
+
+    /// <summary>控制端说了它能做什么（ViewerHello，每次连上都说一遍）。说了 LocalCursor 的，指针由它自己画（见 LocalCursorPolicy）。</summary>
+    public void SetViewerFeatures(RemoteViewerFeatures features)
+    {
+        var local = (features & RemoteViewerFeatures.LocalCursor) != 0;
+        if (local != ((_viewerFeatures & (int)RemoteViewerFeatures.LocalCursor) != 0))
+            AgentLog.Info(local ? "控制端自己画鼠标指针：改发指针的形状和位置，指针不再画进画面" : "控制端不自己画鼠标指针：指针画进画面");
+        _viewerFeatures = (int)features;
+        _cursorReset = true;
     }
 
     public void SetVideo(ControlFrame.SetVideo v)
@@ -246,6 +267,11 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
         private bool _needEpochKey;
         private int _forcedFrames;
         private long _freshAt;
+        // 本地画指针（见 LocalCursorPolicy）：现在怎么给、往控制端发什么
+        private readonly LocalCursorSender _cursor = new();
+        private LocalCursorMode _cursorMode = LocalCursorMode.Off;
+        /// <summary>报指针时出了意外的错：这次远程里指针都画进画面（InVideo），不让它把采集带崩。</summary>
+        private bool _cursorBroken;
 
         public void Run()
         {
@@ -277,6 +303,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             }
             finally
             {
+                if (_cursor.ShapesSent > 0 || _cursor.PositionsSent > 0)
+                    AgentLog.Info($"本地画指针：这次远程发了 {_cursor.ShapesSent} 个指针形状、{_cursor.PositionsSent} 次指针位置");
                 _displayPower?.Dispose();
                 if (fineTimer) timeEndPeriod(1);
                 // 这里抛出去就是整个程序崩掉（线程上没人接）：显卡驱动关的时候出错也只记一笔
@@ -297,6 +325,7 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 media.Counters.SetSize(0, 0);
                 _hasPrevious = false;
                 _denialWarning.ResetInterval();
+                _cursor.Reset();
                 Thread.Sleep(50);
                 return;
             }
@@ -328,6 +357,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             var now = media.Clock.ElapsedMilliseconds;
             if (now < _nextDue)
             {
+                // 两帧之间也看一眼指针（本地画指针时控制端那边的指针跟得上，不受帧率、码率限制）
+                if (!_secure) UpdateCursor(now);
                 Thread.Sleep((int)Math.Min(Math.Ceiling(_nextDue - now), 20));
                 return;
             }
@@ -355,6 +386,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 KeepPausedLineAlive(settings, now);
                 return;
             }
+            // 采集之前：要不要把指针画进画面这一帧就按新的来，"画在画面里"也先于这一帧告诉控制端
+            UpdateCursor(now);
 
             var line = media.Realtime.Current;
             var lineOnly = line is { Confirmed: true };
@@ -377,6 +410,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 _forcedFrames = 0;
                 _hasPrevious = _nv12Valid = false;
                 _needEpochKey = controls._keyRequested = true;
+                // 换了一段界面：指针的形状、位置从头发（这一段要是画进画面，UpdateCursor 会告诉控制端）
+                _cursor.Reset();
                 // 软件编码器可能晚一轮才交出上一帧。换段时清掉旧段的缓存。
                 if (_encoder is { IsHardware: false } oldEncoder)
                 {
@@ -513,6 +548,48 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                         _rebuildWanted = true;
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// 本地画指针（见 LocalCursorPolicy）：按控制端说过的、现在在哪种界面上、来源报不报得了指针定怎么给，告诉来源画不画进画面；
+        /// 不画的时候看一眼指针，把形状和位置发给控制端（LocalCursorSender 管发什么、多久发一次）。
+        /// Cursor 帧走中继的控制通道（和剪贴板、统计一样），画面在快速线路上时也是。还没采过画面（不知道画面多大）时不发。
+        /// </summary>
+        private void UpdateCursor(long now)
+        {
+            if (controls._cursorReset)
+            {
+                controls._cursorReset = false;
+                _cursor.Reset();
+            }
+            var normalDesktop = !desktop.ServiceMode || _desktopEpoch.Kind == RemoteDesktopKind.Normal;
+            var mode = LocalCursorPolicy.Decide((RemoteViewerFeatures)controls._viewerFeatures, normalDesktop, _source.ReportsPointer && !_cursorBroken);
+            if (mode != _cursorMode)
+            {
+                if (mode == LocalCursorMode.InVideo || _cursorMode == LocalCursorMode.InVideo)
+                    AgentLog.Info(mode == LocalCursorMode.InVideo
+                        ? $"本地画指针：{(normalDesktop ? $"截屏（{_source.Name}）报不了指针" : "Windows 安全界面 / 锁屏上")}，指针照旧画进画面"
+                        : "本地画指针：回到平常的桌面，指针不再画进画面");
+                _cursorMode = mode;
+                _source.SetLocalPointer(mode == LocalCursorMode.Local);
+            }
+            if (_lastTarget is not { } target)
+            {
+                _cursor.Reset();
+                return;
+            }
+            try
+            {
+                if (mode == LocalCursorMode.Local) _source.PollPointer(target.Screen, target.Width, target.Height);
+                _cursor.Update(mode, _source.Pointer, now, media.Send);
+            }
+            catch (Exception ex)
+            {
+                // 下一轮按 InVideo：指针画回画面里，并告诉控制端别自己画
+                _cursorBroken = true;
+                AgentLog.Error("本地画指针出错，这次远程改回把指针画进画面", ex);
+                media.Telemetry?.OnError($"本地画指针出错：{ex.GetType().Name}：{ex.Message}");
             }
         }
 
@@ -654,6 +731,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 _nv12Valid = false;
                 controls._resendConfig = false;
                 media.Send(RemoteFrames.VideoConfig(new VideoConfigFrame(RemoteVideoCodec.H264, width, height, settings.Fps, screen.Index, features())));
+                // 换了显示器、分辨率：指针的形状和位置跟着新配置重新发
+                _cursor.Reset();
                 if (controls._announce || !screens.SequenceEqual(_announced))
                 {
                     media.Send(RemoteFrames.Monitors([.. screens.Select(s => new MonitorInfo(s.Index, s.Bounds.Width, s.Bounds.Height, s.IsPrimary))]));

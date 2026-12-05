@@ -42,6 +42,103 @@ public sealed class GdiScreenSource : IFrameSource
 
     public string Name => GdiName;
 
+    // 本地画指针：不画进画面，只报（见 LocalCursorPolicy）
+    private bool _localPointer;
+    private PointerSnapshot _pointer;
+    private IntPtr _shapeHandle;
+    private CursorShape? _shape;
+    private long _shapeReadAt;
+    /// <summary>同一个光标句柄隔这么久重新读一次形状（句柄可能被放掉后又分给了别的光标）。</summary>
+    private const int ShapeRefreshMs = 1000;
+
+    /// <summary>GetCursorInfo 在调用线程的桌面是输入桌面时才给得出来；给不出来时 <see cref="Pointer"/> 停在上一次。</summary>
+    public bool ReportsPointer => true;
+
+    public PointerSnapshot Pointer => _pointer;
+
+    public void SetLocalPointer(bool local) => _localPointer = local;
+
+    /// <summary>
+    /// 现在的指针：位置（物理像素，进程是 Per-Monitor V2）按比例换算到 width × height 的画面上，形状从光标句柄读（GetIconInfo + GetDIBits，
+    /// 和 DrawCursor 画进画面的是同一个、原始大小）。指针不在这块显示器上、藏着时报藏着；问不到（桌面换了）时不变。
+    /// </summary>
+    public void PollPointer(ScreenInfo screen, int width, int height)
+    {
+        try
+        {
+            var info = new Native.CURSORINFO { cbSize = Marshal.SizeOf<Native.CURSORINFO>() };
+            if (!Native.GetCursorInfo(ref info)) return;
+            var bounds = screen.Bounds;
+            if ((info.flags & Native.CURSOR_SHOWING) == 0 || info.hCursor == IntPtr.Zero || !bounds.Contains(info.ptScreenPos.X, info.ptScreenPos.Y))
+            {
+                _pointer = new(null, false, 0, 0, width, height);
+                return;
+            }
+            var now = Environment.TickCount64;
+            if (info.hCursor != _shapeHandle || now - _shapeReadAt >= ShapeRefreshMs)
+            {
+                var shape = ReadShape(info.hCursor);
+                // 同一个句柄、读出来一样：留着原来那个对象（它转好的图不用再转）
+                if (info.hCursor != _shapeHandle || shape is null || _shape is null || !shape.SameAs(_shape)) _shape = shape;
+                (_shapeHandle, _shapeReadAt) = (info.hCursor, now);
+            }
+            var (x, y) = PointerSnapshot.Scale(info.ptScreenPos.X - bounds.X, info.ptScreenPos.Y - bounds.Y, bounds.Width, bounds.Height, width, height);
+            _pointer = new(_shape, _shape is not null, x, y, width, height);
+        }
+        catch (Exception)
+        {
+            // 指针只是好看：读不出来就停在上一次
+        }
+    }
+
+    /// <summary>光标句柄 → 形状（<see cref="CursorShape.FromGdi"/>）；读不出来 null。</summary>
+    private static CursorShape? ReadShape(IntPtr cursor)
+    {
+        if (!Native.GetIconInfo(cursor, out var icon)) return null;
+        try
+        {
+            if (icon.hbmMask == IntPtr.Zero || Native.GetObject(icon.hbmMask, Marshal.SizeOf<Native.BITMAP>(), out var bitmap) == 0) return null;
+            var width = bitmap.bmWidth;
+            var maskHeight = bitmap.bmHeight;
+            var height = icon.hbmColor == IntPtr.Zero ? maskHeight / 2 : maskHeight;
+            if (width <= 0 || height <= 0 || width > 1024 || maskHeight > 2048) return null;
+            var pitch = (width + 31) / 32 * 4;
+            var mask = new byte[pitch * maskHeight];
+            byte[] color = icon.hbmColor == IntPtr.Zero ? [] : new byte[width * height * 4];
+            var dc = Native.GetDC(IntPtr.Zero);
+            try
+            {
+                if (!ReadBits(dc, icon.hbmMask, width, maskHeight, 1, mask)) return null;
+                if (color.Length > 0 && !ReadBits(dc, icon.hbmColor, width, height, 32, color)) return null;
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, dc);
+            }
+            return CursorShape.FromGdi(width, height, icon.xHotspot, icon.yHotspot, mask, pitch, color);
+        }
+        finally
+        {
+            if (icon.hbmMask != IntPtr.Zero) Native.DeleteObject(icon.hbmMask);
+            if (icon.hbmColor != IntPtr.Zero) Native.DeleteObject(icon.hbmColor);
+        }
+    }
+
+    /// <summary>把位图读成自上而下的 DIB（1 位或 32 位）。BITMAPINFO 后面留够颜色表的地方（1 位的要写两项）。</summary>
+    private static unsafe bool ReadBits(IntPtr dc, IntPtr bitmap, int width, int height, int bits, byte[] buffer)
+    {
+        var info = stackalloc byte[Marshal.SizeOf<Native.BITMAPINFOHEADER>() + 256 * 4];
+        new Span<byte>(info, Marshal.SizeOf<Native.BITMAPINFOHEADER>() + 256 * 4).Clear();
+        var header = (Native.BITMAPINFOHEADER*)info;
+        header->biSize = Marshal.SizeOf<Native.BITMAPINFOHEADER>();
+        header->biWidth = width;
+        header->biHeight = -height; // 自上而下
+        header->biPlanes = 1;
+        header->biBitCount = (short)bits;
+        fixed (byte* pixels = buffer)
+            return Native.GetDIBits(dc, bitmap, 0, (uint)height, pixels, info, 0) == height;
+    }
+
     public CapturedFrame Capture(ScreenInfo screen, int width, int height)
     {
         EnsureBitmap(width, height);
@@ -69,7 +166,8 @@ public sealed class GdiScreenSource : IFrameSource
                 return new CapturedFrame(_buffer, width, height, width * 4);
             }
             ContentEpoch = _epoch;
-            DrawCursor(_memDc, b, width, height);
+            if (!_localPointer) DrawCursor(_memDc, b, width, height);
+            else PollPointer(screen, width, height);
         }
         finally
         {
@@ -163,6 +261,13 @@ public sealed class GdiScreenSource : IFrameSource
         public struct ICONINFO { public bool fIcon; public int xHotspot; public int yHotspot; public IntPtr hbmMask; public IntPtr hbmColor; }
 
         [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAP
+        {
+            public int bmType; public int bmWidth; public int bmHeight; public int bmWidthBytes;
+            public short bmPlanes; public short bmBitsPixel; public IntPtr bmBits;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct BITMAPINFOHEADER
         {
             public int biSize; public int biWidth; public int biHeight; public short biPlanes; public short biBitCount;
@@ -185,5 +290,7 @@ public sealed class GdiScreenSource : IFrameSource
         [DllImport("gdi32.dll")] public static extern int SetStretchBltMode(IntPtr hdc, int mode);
         [DllImport("gdi32.dll")] public static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr old);
         [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+        [DllImport("gdi32.dll", EntryPoint = "GetObjectW")] public static extern int GetObject(IntPtr obj, int size, out BITMAP bitmap);
+        [DllImport("gdi32.dll")] public static extern unsafe int GetDIBits(IntPtr hdc, IntPtr bitmap, uint start, uint lines, byte* bits, byte* info, uint usage);
     }
 }

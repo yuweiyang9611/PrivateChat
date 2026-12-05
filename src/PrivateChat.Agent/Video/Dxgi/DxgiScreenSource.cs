@@ -84,6 +84,9 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     private bool _pointerChanged;
     private Rectangle _cursorTarget;
     private Rectangle _drawn;
+    // 本地画指针：不画进画面，只报（见 LocalCursorPolicy）
+    private bool _localPointer;
+    private PointerSnapshot _pointerSnapshot;
 
     // 交出去的画面：干净的（没有指针）、画了指针的（交出去的就是它）、变化提示
     private byte[] _clean = [];
@@ -176,6 +179,55 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             }
             return _denied;
         }
+    }
+
+    /// <summary>指针的形状、位置是桌面复制给的（AcquireNextFrame 的指针信息），在能用的时候都报得了。</summary>
+    public bool ReportsPointer => _broken is null && !_disposed;
+
+    public PointerSnapshot Pointer => _pointerSnapshot;
+
+    /// <summary>local 时不再把指针画进画面；切换后的第一帧把画上的擦掉 / 补画上（<see cref="Produce"/> 按指针区域标变化）。</summary>
+    public void SetLocalPointer(bool local) => _localPointer = local;
+
+    /// <summary>
+    /// 两次采集之间看一眼指针：AcquireNextFrame(0) 一次（有新画面也照常记下，下一次 Capture 再转），不读回画面。
+    /// 换了显示器、复制还没建好、刚建好还在等第一幅画面时不看。出了错不抛：记下来，下一次 Capture 照常处理（退回 GDI 等）。
+    /// </summary>
+    public void PollPointer(ScreenInfo screen, int width, int height)
+    {
+        if (_disposed || _broken is not null || _duplication == 0 || _firstAcquire
+            || !string.Equals(screen.DeviceName, _deviceName, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            AcquireOnce(0);
+        }
+        catch (CaptureDeviceLostException ex)
+        {
+            try { LoseDevice(ex.Message); }
+            catch (CaptureFallbackException) { }
+        }
+        catch (CaptureFallbackException ex)
+        {
+            _broken ??= ex.Message;
+        }
+        catch (Exception ex)
+        {
+            LastProblem = _broken ??= $"桌面复制出错：{ex.GetType().Name}：{ex.Message}";
+        }
+        UpdatePointerSnapshot(_width, _height);
+    }
+
+    /// <summary>按现在的指针信息算一次 <see cref="Pointer"/>：热点按比例换算到 width × height 的画面上。</summary>
+    private void UpdatePointerSnapshot(int width, int height)
+    {
+        var (sourceWidth, sourceHeight) = CaptureTiles.Rotated(_rotation, (int)_desktopDesc.Width, (int)_desktopDesc.Height);
+        if (!_pointerVisible || _shape is not { } shape || sourceWidth <= 0 || sourceHeight <= 0 || width <= 0 || height <= 0)
+        {
+            _pointerSnapshot = new(null, false, 0, 0, width, height);
+            return;
+        }
+        var (x, y) = PointerSnapshot.Scale(_pointerX + shape.HotX, _pointerY + shape.HotY, sourceWidth, sourceHeight, width, height);
+        _pointerSnapshot = new(shape, true, x, y, width, height);
     }
 
     /// <summary>拿到过几幅新的桌面画面（探测、自检用：建好了复制却一幅都没拿到也算不能用）。</summary>
@@ -626,7 +678,8 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     private void CollectRects(in OutduplFrameInfo info)
     {
         if (_allDirty) return;
-        if (info.TotalMetadataBufferSize == 0)
+        // 采集被码率挡住时 PollPointer 还在一幅幅地取：攒了太多就当整幅都变了
+        if (info.TotalMetadataBufferSize == 0 || _dirty.Count > 512)
         {
             _allDirty = true;
             return;
@@ -723,9 +776,9 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             _allDirty = false;
         }
 
-        // 指针：位置、形状、显示与否变了，或者画面重新转过，都重画
+        // 指针：位置、形状、显示与否变了，或者画面重新转过，都重画。本地画指针时不画（之前画上的这一次擦掉）
         var target = Rectangle.Empty;
-        if (_pointerVisible && _shape is { } shape && _cleanState == Clean.Image && sourceWidth > 0 && sourceHeight > 0)
+        if (!_localPointer && _pointerVisible && _shape is { } shape && _cleanState == Clean.Image && sourceWidth > 0 && sourceHeight > 0)
         {
             var at = CursorOverlay.Place(_pointerX, _pointerY, shape.HotX, shape.HotY, sourceWidth, sourceHeight, width, height);
             target = new Rectangle(at.X, at.Y, shape.Width, shape.Height);
@@ -746,6 +799,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
         _pointerChanged = false;
         _cursorTarget = target;
         _returned = (_deviceName, width, height);
+        UpdatePointerSnapshot(width, height);
         return new CapturedFrame(_frame, width, height, width, FrameFormat.Nv12, hint);
     }
 

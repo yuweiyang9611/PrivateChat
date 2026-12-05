@@ -59,6 +59,18 @@
     {
       "name": "Desktop / normal", "hex": "0bcdab00070000000000",
       "frame": {"type": "desktop", "epoch": 43981, "kind": 0, "see": true, "operate": true, "sas": true, "fresh": false, "uac": false, "reason": 0, "fromTimestamp": 0}
+    },
+    {
+      "name": "Cursor / shape", "hex": "030178563412030004000200010089504e47",
+      "frame": {"type": "cursorShape", "id": 305419896, "hotX": 3, "hotY": 4, "width": 2, "height": 1, "png": [137, 80, 78, 71]}
+    },
+    {
+      "name": "Cursor / position", "hex": "030278563412fbff2c018007380401",
+      "frame": {"type": "cursorPosition", "id": 305419896, "x": -5, "y": 300, "frameWidth": 1920, "frameHeight": 1080, "visible": true, "inVideo": false}
+    },
+    {
+      "name": "Cursor / in video", "hex": "030200000000000000000005d00202",
+      "frame": {"type": "cursorPosition", "id": 0, "x": 0, "y": 0, "frameWidth": 1280, "frameHeight": 720, "visible": false, "inVideo": true}
     }
   ],
   "controllerToAgent": [
@@ -145,6 +157,10 @@
     {
       "name": "ViewerHello", "hex": "2103",
       "frame": {"type": "viewerHello", "features": 3}
+    },
+    {
+      "name": "ViewerHello / local cursor", "hex": "2107",
+      "frame": {"type": "viewerHello", "features": 7}
     },
     {
       "name": "DesktopSeen", "hex": "22cdab",

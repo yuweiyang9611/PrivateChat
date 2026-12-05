@@ -42,6 +42,42 @@ public sealed class CursorShape
     /// <summary>每个像素的 BGRA（B 在最低字节）。</summary>
     internal uint[] Pixels { get; }
 
+    private CursorImage? _image;
+
+    /// <summary>和另一个形状的大小、热点、每个像素都一样。</summary>
+    public bool SameAs(CursorShape other) => Width == other.Width && Height == other.Height && HotX == other.HotX && HotY == other.HotY
+        && Ops.AsSpan().SequenceEqual(other.Ops) && Pixels.AsSpan().SequenceEqual(other.Pixels);
+
+    /// <summary>发给控制端的图（本地画指针；第一次用时才转，之后一直用这一份。只在采集线程上用）。</summary>
+    public CursorImage Image => _image ??= CursorImage.From(this);
+
+    /// <summary>
+    /// 从 GDI 的光标转过来（GetIconInfo + GetDIBits 读出的位图，都是自上而下）：mask 是 1 位的 AND 掩码，每行 maskPitch 字节。
+    /// color 为空：单色光标，mask 有 2 × height 行（上半 AND、下半 XOR，和桌面复制的单色格式一样）。
+    /// color 不为空：32 位 BGRA（每行 width × 4）；有不透明度的按彩色（掩码不看），不透明度全是 0 的老式彩色光标按"带掩码的彩色"
+    /// （AND = 1 的像素和屏幕异或，黑色就是不画）。格式不对时 null。
+    /// </summary>
+    public static CursorShape? FromGdi(int width, int height, int hotX, int hotY, ReadOnlySpan<byte> mask, int maskPitch, ReadOnlySpan<byte> color)
+    {
+        if (width <= 0 || height <= 0 || width > 1024 || height > 1024 || maskPitch * 8 < width) return null;
+        if (color.IsEmpty) return FromDxgi(TypeMonochrome, width, height * 2, maskPitch, hotX, hotY, mask);
+        var size = width * height * 4;
+        if (color.Length < size) return null;
+        var alpha = false;
+        for (var i = 3; i < size && !alpha; i += 4) alpha = color[i] != 0;
+        if (alpha) return FromDxgi(TypeColor, width, height, width * 4, hotX, hotY, color);
+        if (mask.Length < maskPitch * height) return null;
+        var masked = new byte[size];
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+            {
+                var o = (y * width + x) * 4;
+                color.Slice(o, 3).CopyTo(masked.AsSpan(o));
+                masked[o + 3] = (mask[y * maskPitch + (x >> 3)] & (0x80 >> (x & 7))) != 0 ? (byte)0xFF : (byte)0;
+            }
+        return FromDxgi(TypeMaskedColor, width, height, width * 4, hotX, hotY, masked);
+    }
+
     /// <summary>从桌面复制给的形状（DXGI_OUTDUPL_POINTER_SHAPE_INFO + 缓冲区）转过来；格式不认识或者缓冲区不够大时 null（不画指针）。</summary>
     public static CursorShape? FromDxgi(int type, int width, int height, int pitch, int hotX, int hotY, ReadOnlySpan<byte> buffer)
     {

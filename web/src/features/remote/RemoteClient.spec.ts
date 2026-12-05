@@ -50,11 +50,12 @@ let agent: AgentSocket
 const line = vi.fn()
 const desktop = vi.fn()
 const desktopSeen = vi.fn()
+const cursor = vi.fn()
 function connectBeforeVideoConfig(): void {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
-  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen }, telemetry)
+  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen, cursor }, telemetry)
   client.setTransport(true)
   client.connect()
   agent = AgentSocket.current
@@ -79,6 +80,7 @@ afterEach(() => {
   line.mockClear()
   desktop.mockClear()
   desktopSeen.mockClear()
+  cursor.mockClear()
   realtimeStarts = 0
   lastRealtimeEvents = undefined
 })
@@ -219,9 +221,9 @@ it('快速线路没有逐帧显示回调时继续暂停，切回中继重新声�
   Reflect.deleteProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback')
   agent.config()
   const last = () => agent.frames.filter(f => f[0] === FrameType.ViewerHello).at(-1)
-  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop])
+  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.LocalCursor])
   client.setTransport(false)
-  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop])
+  expect(last()).toEqual([FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop | ViewerFeatures.LocalCursor])
 })
 
 it('旧对端的解码回调晚到，不能替新对端确认已经看到画面', () => {
@@ -247,7 +249,7 @@ it('旧对端的解码回调晚到，不能替新对端确认已经看到画面'
 
 it('对端每次连上都说一遍这边认得 Desktop 帧（ViewerHello），收到的 Desktop 帧交给页面', () => {
   const hellos = () => agent.frames.filter((f) => f[0] === FrameType.ViewerHello)
-  expect(hellos()).toEqual([[FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop]])
+  expect(hellos()).toEqual([[FrameType.ViewerHello, ViewerFeatures.FollowsDesktop | ViewerFeatures.AcksDesktop | ViewerFeatures.LocalCursor]])
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
   expect(hellos()).toHaveLength(2)
@@ -340,4 +342,14 @@ it('中继连接断了要重连：关闭码记进遥测，不是正常关闭的�
   const env = { browser: 'Edge 158', platform: 'Windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, hardwareConcurrency: 8 }
   ;(agent as unknown as { onclose?: (e: { code: number; wasClean: boolean }) => void }).onclose?.({ code: 1006, wasClean: false })
   expect(telemetry.snapshot(performance.now(), env, false).lines?.relayCloses).toEqual(['1006 非正常'])
+})
+
+it('指针的形状、位置交给页面（画面在快速线路上也走中继）；对端换了连接时先说一声作废', () => {
+  cursor.mockClear()
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Cursor, 1, 7, 0, 0, 0, 2, 0, 3, 0, 4, 0, 5, 0, 0x89, 0x50).buffer })
+  expect(cursor).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'cursorShape', id: 7, hotX: 2, hotY: 3, width: 4, height: 5 }))
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Cursor, 2, 7, 0, 0, 0, 10, 0, 20, 0, 0x80, 0x02, 0xe0, 0x01, 1).buffer })
+  expect(cursor).toHaveBeenLastCalledWith({ type: 'cursorPosition', id: 7, x: 10, y: 20, frameWidth: 640, frameHeight: 480, visible: true, inVideo: false })
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
+  expect(cursor).toHaveBeenLastCalledWith(null)
 })

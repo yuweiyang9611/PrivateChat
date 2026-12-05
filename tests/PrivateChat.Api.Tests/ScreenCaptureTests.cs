@@ -123,6 +123,11 @@ namespace PrivateChat.Agent.Video
         }
         public (int VendorId, string Adapter)? Adapter(string name) => null;
         public int AdapterVendorId(ScreenInfo screen) => 0;
+        public bool LocalPointer { get; private set; }
+        public bool ReportsPointer => true;
+        public PointerSnapshot Pointer { get; set; }
+        public void SetLocalPointer(bool local) => LocalPointer = local;
+        public void PollPointer(ScreenInfo screen, int width, int height) { }
         public void Dispose() => Disposed = true;
     }
 
@@ -133,6 +138,11 @@ namespace PrivateChat.Agent.Video
         public IReadOnlyList<ScreenInfo> Screens() => [];
         public void DesktopChanged(int epoch, RemoteDesktopKind kind) => ContentEpoch = epoch;
         public CapturedFrame Capture(ScreenInfo screen, int width, int height) => new([], width, height, width * 4);
+        public bool LocalPointer { get; private set; }
+        public bool ReportsPointer => true;
+        public PointerSnapshot Pointer { get; set; }
+        public void SetLocalPointer(bool local) => LocalPointer = local;
+        public void PollPointer(ScreenInfo screen, int width, int height) { }
         public void Dispose() { }
     }
 

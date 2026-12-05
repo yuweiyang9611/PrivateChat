@@ -457,3 +457,67 @@ it('UAC 提示上输入文字的框也不显示打的字；换了界面、关上
     root.remove()
   }
 })
+
+it('鼠标移动合并着发，按键、滚轮之前先发；对方的指针：控制时换成它的形状，鼠标离开画面后叠在它报的位置上', async () => {
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 300, height: 150, fps: 30, monitor: 0, features: Features.LocalCursor })
+    await nextTick()
+    const stage = byId('remote-stage')!
+    const canvas = byId('remote-canvas')! as HTMLCanvasElement
+    // jsdom 不排版：画布按 300×150 摆在 (0, 0)，和它的像素一样大
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 300, height: 150, right: 300, bottom: 150, x: 0, y: 0, toJSON: () => ({}) })
+    send.mockClear()
+    const move = (x: number, y: number) => canvas.dispatchEvent(new MouseEvent('pointermove', { clientX: x, clientY: y }))
+    move(30, 15)
+    move(150, 75)
+    expect(send).not.toHaveBeenCalled()
+    stage.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyA' }))
+    expect(send.mock.calls.map(([frame]) => (frame as Uint8Array)[0])).toEqual([FrameType.MouseMove, FrameType.Key])
+    const sentMove = new DataView((send.mock.calls[0]![0] as Uint8Array).buffer)
+    expect([sentMove.getFloat32(1, true), sentMove.getFloat32(5, true)]).toEqual([0.5, 0.5]) // 只发了最后那个
+    send.mockClear()
+    move(75, 75)
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 }))
+    expect(send.mock.calls.map(([frame]) => (frame as Uint8Array)[0])).toEqual([FrameType.MouseMove, FrameType.Wheel])
+
+    // 对方发来指针的形状和位置：鼠标在画面上、正在控制 → 画布的 CSS cursor 就是它（画面 1:1 显示，原图原样用）
+    expect(canvas.dataset.localCursor).toBe('off')
+    events.cursor({ type: 'cursorShape', id: 5, hotX: 1, hotY: 2, width: 12, height: 19, png: Uint8Array.of(1, 2, 3) })
+    events.cursor({ type: 'cursorPosition', id: 5, x: 150, y: 75, frameWidth: 300, frameHeight: 150, visible: true, inVideo: false })
+    await nextTick()
+    expect(canvas.dataset.localCursor).toBe('local')
+    expect(canvas.style.cursor).toContain('data:image/png;base64,AQID')
+    expect(byId('remote-cursor')).toBeNull() // 这边刚动过：不叠
+    // 鼠标离开画面：叠在对方报的位置上（热点对准 (150, 75)）
+    canvas.dispatchEvent(new MouseEvent('pointerleave'))
+    await nextTick()
+    const overlay = byId('remote-cursor') as HTMLImageElement
+    expect(overlay.getAttribute('src')).toBe('data:image/png;base64,AQID')
+    expect(overlay.style.transform).toBe('translate(149px, 73px)')
+    expect([overlay.style.width, overlay.style.height]).toEqual(['12px', '19px'])
+    // 对方的指针藏起来了：不叠；回到画面上时用普通箭头（不跟着藏，弱网上要等一个往返对方才重新显示）
+    events.cursor({ type: 'cursorPosition', id: 0, x: 0, y: 0, frameWidth: 300, frameHeight: 150, visible: false, inVideo: false })
+    move(100, 100)
+    await nextTick()
+    expect(byId('remote-cursor')).toBeNull()
+    expect(canvas.style.cursor).toBe('default')
+    // 指针画在画面里了（Windows 安全界面等）：这边什么都不画
+    events.cursor({ type: 'cursorPosition', id: 0, x: 0, y: 0, frameWidth: 300, frameHeight: 150, visible: false, inVideo: true })
+    await nextTick()
+    expect(canvas.dataset.localCursor).toBe('video')
+    expect(canvas.style.cursor).toBe('')
+    // 对端换了连接：作废
+    events.cursor({ type: 'cursorPosition', id: 5, x: 1, y: 1, frameWidth: 300, frameHeight: 150, visible: true, inVideo: false })
+    events.cursor(null)
+    await nextTick()
+    expect(canvas.dataset.localCursor).toBe('off')
+  } finally {
+    app.unmount()
+    root.remove()
+  }
+})

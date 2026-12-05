@@ -13,7 +13,7 @@ public enum RemoteFrameType : byte
     // Agent → 控制端
     VideoConfig = 0x01,
     VideoFrame = 0x02,
-    Cursor = 0x03,      // 预留：v1 指针直接画进画面
+    Cursor = 0x03,      // 鼠标指针的形状 / 位置（本地画指针，见 RemoteCursorKind；只发给 ViewerHello 里说了 LocalCursor 的控制端）
     Monitors = 0x04,
     Clipboard = 0x05,   // 双向
     Stats = 0x06,
@@ -75,9 +75,32 @@ public enum RemoteDesktopFlags : byte { None = 0, See = 1, Operate = 2, Sas = 4,
 /// 控制端说自己能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方电脑在哪种界面上、为什么停了）。
 /// AcksDesktop：画出了一段的新画面会回 DesktopSeen。被控端只给说过它的控制端看、操作 Windows 安全界面（围栏要它来开）；
 /// 只说了 FollowsDesktop 的在平常桌面以外一律看不了，以后被控端放开了 UAC，它也不会因为不回 DesktopSeen 被围栏挡住。真回 DesktopSeen 的网页才设这一位。
+/// LocalCursor：认得 Cursor 帧，鼠标指针由网页自己画（被控端也带着 <see cref="RemoteFeatures.LocalCursor"/> 时，指针不再画进画面）。
 /// </summary>
 [Flags]
-public enum RemoteViewerFeatures : byte { None = 0, FollowsDesktop = 1, AcksDesktop = 2 }
+public enum RemoteViewerFeatures : byte { None = 0, FollowsDesktop = 1, AcksDesktop = 2, LocalCursor = 4 }
+
+/// <summary>Cursor 帧的第 2 个字节：这一帧是形状还是位置。</summary>
+public enum RemoteCursorKind : byte { Shape = 1, Position = 2 }
+
+/// <summary>
+/// Cursor 位置帧的标志。Visible：指针显示在 (X, Y)，形状是 Id 那个；没有这一位是对方电脑上指针藏着（打字时、游戏里）或者不在这块显示器上。
+/// InVideo：指针现在画在画面里（Windows 安全界面、截屏方式报不了指针……），网页不要自己画；其余字段不用看。
+/// </summary>
+[Flags]
+public enum RemoteCursorFlags : byte { None = 0, Visible = 1, InVideo = 2 }
+
+/// <summary>
+/// 指针的样子：Id（形状的像素和热点算出来的，同一个形状总是同一个数，不会是 0）、热点、宽高（指针原始大小，1 个形状像素 = 1 个画面像素，
+/// 和以前画进画面时一样大）、PNG（RGBA，宽高和上面一样）。
+/// </summary>
+public sealed record CursorShapeFrame(uint Id, int HotX, int HotY, int Width, int Height, byte[] Png);
+
+/// <summary>
+/// 指针在哪：Id 是现在的形状（0 = 不知道形状），X / Y 是热点在画面上的位置（画面像素：被控端缩放之后的、FrameWidth × FrameHeight 那一幅，
+/// 和控制端换算鼠标坐标用的是同一幅画面），标志见 <see cref="RemoteCursorFlags"/>。
+/// </summary>
+public sealed record CursorPositionFrame(uint Id, int X, int Y, int FrameWidth, int FrameHeight, RemoteCursorFlags Flags);
 
 /// <summary>Desktop 帧：第几段（u16，换一次界面加一，会绕回 0）、哪种界面、标志、停了的原因、这一段第一帧新画面的时间戳（和视频帧同一个时钟）。</summary>
 public sealed record DesktopFrame(int Epoch, RemoteDesktopKind Kind, RemoteDesktopFlags Flags, RemoteDesktopReason Reason, uint FromTimestamp = 0);
@@ -114,6 +137,11 @@ public enum RemoteFeatures : byte
     VideoSettings = 8,
     /// <summary>这次远程允许请求 Windows 安全注意序列。</summary>
     SecureAttention = 16,
+    /// <summary>
+    /// 能发 Cursor 帧（本地画指针，总是带着）。控制端在 ViewerHello 里也说了 LocalCursor 时才真用：被控端改发指针的形状和位置、
+    /// 不再把指针画进画面（画不了的界面发 InVideo，照旧画进画面）；有一边是老版本就和以前一样画进画面。
+    /// </summary>
+    LocalCursor = 32,
 }
 
 /// <summary>老的两档画质（SetQuality）。被控端 0.8.6 起换成 SetVideo，这个只留给老版本：流畅 → 流畅档，清晰 → 清晰档。</summary>
@@ -305,6 +333,54 @@ public static class RemoteFrames
     }
 
     public static byte[] Clipboard(string text) => WithText(RemoteFrameType.Clipboard, text);
+
+    /// <summary>Cursor 形状帧：0x03、0x01、id(u32)、hotX(u16)、hotY(u16)、width(u16)、height(u16)、PNG。</summary>
+    public static byte[] CursorShape(CursorShapeFrame f)
+    {
+        var b = new byte[14 + f.Png.Length];
+        b[0] = (byte)RemoteFrameType.Cursor;
+        b[1] = (byte)RemoteCursorKind.Shape;
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(2), f.Id);
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(6), (ushort)Math.Clamp(f.HotX, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(8), (ushort)Math.Clamp(f.HotY, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(10), (ushort)Math.Clamp(f.Width, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(12), (ushort)Math.Clamp(f.Height, 0, ushort.MaxValue));
+        f.Png.CopyTo(b.AsSpan(14));
+        return b;
+    }
+
+    /// <summary>Cursor 位置帧：0x03、0x02、id(u32)、x(i16)、y(i16)、frameWidth(u16)、frameHeight(u16)、flags(u8)，共 15 字节。</summary>
+    public static byte[] CursorPosition(CursorPositionFrame f)
+    {
+        var b = new byte[15];
+        b[0] = (byte)RemoteFrameType.Cursor;
+        b[1] = (byte)RemoteCursorKind.Position;
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(2), f.Id);
+        BinaryPrimitives.WriteInt16LittleEndian(b.AsSpan(6), (short)Math.Clamp(f.X, short.MinValue, short.MaxValue));
+        BinaryPrimitives.WriteInt16LittleEndian(b.AsSpan(8), (short)Math.Clamp(f.Y, short.MinValue, short.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(10), (ushort)Math.Clamp(f.FrameWidth, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(12), (ushort)Math.Clamp(f.FrameHeight, 0, ushort.MaxValue));
+        b[14] = (byte)f.Flags;
+        return b;
+    }
+
+    /// <summary>解析 Cursor 形状帧（测试用；网页那份在 protocol.ts）。</summary>
+    public static CursorShapeFrame? ParseCursorShape(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 14 || b[0] != (byte)RemoteFrameType.Cursor || b[1] != (byte)RemoteCursorKind.Shape) return null;
+        return new CursorShapeFrame(BinaryPrimitives.ReadUInt32LittleEndian(b[2..]), BinaryPrimitives.ReadUInt16LittleEndian(b[6..]),
+            BinaryPrimitives.ReadUInt16LittleEndian(b[8..]), BinaryPrimitives.ReadUInt16LittleEndian(b[10..]),
+            BinaryPrimitives.ReadUInt16LittleEndian(b[12..]), b[14..].ToArray());
+    }
+
+    /// <summary>解析 Cursor 位置帧（测试用；网页那份在 protocol.ts）。不认识的标志位原样留着。</summary>
+    public static CursorPositionFrame? ParseCursorPosition(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 15 || b[0] != (byte)RemoteFrameType.Cursor || b[1] != (byte)RemoteCursorKind.Position) return null;
+        return new CursorPositionFrame(BinaryPrimitives.ReadUInt32LittleEndian(b[2..]), BinaryPrimitives.ReadInt16LittleEndian(b[6..]),
+            BinaryPrimitives.ReadInt16LittleEndian(b[8..]), BinaryPrimitives.ReadUInt16LittleEndian(b[10..]),
+            BinaryPrimitives.ReadUInt16LittleEndian(b[12..]), (RemoteCursorFlags)b[14]);
+    }
 
     /// <summary>对方电脑现在在哪种界面上：epoch(u16)、kind(u8)、flags(u8)、reason(u8)、fromTimestamp(u32)，共 10 字节。</summary>
     public static byte[] Desktop(DesktopFrame f)

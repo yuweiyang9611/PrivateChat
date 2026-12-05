@@ -104,6 +104,10 @@ public class RemoteFramesTests
                 Flag("see", RemoteDesktopFlags.See) | Flag("operate", RemoteDesktopFlags.Operate) | Flag("sas", RemoteDesktopFlags.Sas)
                 | Flag("fresh", RemoteDesktopFlags.Fresh) | Flag("uac", RemoteDesktopFlags.UacPrompt),
                 (RemoteDesktopReason)Number("reason"), Timestamp("fromTimestamp"))),
+            "cursorShape" => RemoteFrames.CursorShape(new(Timestamp("id"), Number("hotX"), Number("hotY"), Number("width"), Number("height"),
+                f["png"]!.AsArray().Select(b => (byte)b!).ToArray())),
+            "cursorPosition" => RemoteFrames.CursorPosition(new(Timestamp("id"), Number("x"), Number("y"), Number("frameWidth"), Number("frameHeight"),
+                ((bool)f["visible"]! ? RemoteCursorFlags.Visible : RemoteCursorFlags.None) | ((bool)f["inVideo"]! ? RemoteCursorFlags.InVideo : RemoteCursorFlags.None))),
             _ => throw new InvalidDataException($"Unknown Agent frame: {f}"),
         };
     }
@@ -151,6 +155,14 @@ public class RemoteFramesTests
                     operate = d.Flags.HasFlag(RemoteDesktopFlags.Operate), sas = d.Flags.HasFlag(RemoteDesktopFlags.Sas),
                     fresh = d.Flags.HasFlag(RemoteDesktopFlags.Fresh), uac = d.Flags.HasFlag(RemoteDesktopFlags.UacPrompt),
                     d.Reason, d.FromTimestamp };
+            case RemoteFrameType.Cursor when wire[1] == (byte)RemoteCursorKind.Shape:
+                var s = Assert.IsType<CursorShapeFrame>(RemoteFrames.ParseCursorShape(wire));
+                return new { type = "cursorShape", id = s.Id, hotX = s.HotX, hotY = s.HotY, width = s.Width, height = s.Height,
+                    png = Array.ConvertAll(s.Png, b => (int)b) };
+            case RemoteFrameType.Cursor:
+                var p = Assert.IsType<CursorPositionFrame>(RemoteFrames.ParseCursorPosition(wire));
+                return new { type = "cursorPosition", id = p.Id, x = p.X, y = p.Y, frameWidth = p.FrameWidth, frameHeight = p.FrameHeight,
+                    visible = p.Flags.HasFlag(RemoteCursorFlags.Visible), inVideo = p.Flags.HasFlag(RemoteCursorFlags.InVideo) };
             default: throw new InvalidDataException($"Unknown Agent opcode {wire[0]:X2}");
         }
     }

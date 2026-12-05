@@ -6,6 +6,7 @@
 export const FrameType = {
   VideoConfig: 0x01,
   VideoFrame: 0x02,
+  Cursor: 0x03,
   Monitors: 0x04,
   Clipboard: 0x05,
   Stats: 0x06,
@@ -55,8 +56,18 @@ export const DesktopFlags = { See: 1, Operate: 2, Sas: 4, Fresh: 8, UacPrompt: 1
 /**
  * 这个页面能做什么（ViewerHello）。FollowsDesktop：认得 Desktop 帧（知道对方在哪种界面上、为什么停了）。
  * AcksDesktop：画出了一段的新画面会回 DesktopSeen；被控端只给说过它的页面看、操作 Windows 安全界面。
+ * LocalCursor：认得 Cursor 帧，鼠标指针由这个页面自己画（被控端也支持时，指针不再画进画面）。
  */
-export const ViewerFeatures = { FollowsDesktop: 1, AcksDesktop: 2 } as const
+export const ViewerFeatures = { FollowsDesktop: 1, AcksDesktop: 2, LocalCursor: 4 } as const
+
+/** Cursor 帧的第 2 个字节：形状还是位置 */
+export const CursorKind = { Shape: 1, Position: 2 } as const
+
+/**
+ * Cursor 位置帧的标志。Visible：指针显示在 (x, y)，形状是 id 那个（没有这一位：对方电脑上指针藏着，或者不在这块显示器上）。
+ * InVideo：指针现在画在画面里（Windows 安全界面等），这边不要自己画。
+ */
+export const CursorFlags = { Visible: 1, InVideo: 2 } as const
 
 /** 界面、原因的名字（e2e 的 data- 属性用）；不认识的数就是数本身 */
 export function desktopKindName(kind: number): string {
@@ -71,7 +82,8 @@ export function desktopReasonName(reason: number): string {
 export interface DesktopState { epoch: number; kind: number; see: boolean; operate: boolean; sas: boolean; fresh: boolean; reason: number; fromTimestamp: number; uac?: boolean }
 
 /** 被控端支持的可选功能（VideoConfig 的最后一个字节；老版本没有，按 0 算）。VideoSettings：认识 SetVideo（被控端 0.8.6 起） */
-export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8, SecureAttention: 16 } as const
+/** LocalCursor：会发 Cursor 帧（这边在 ViewerHello 里也说了 LocalCursor 时，指针改由这边画） */
+export const Features = { Audio: 1, AdaptiveBitrate: 2, Realtime: 4, VideoSettings: 8, SecureAttention: 16, LocalCursor: 32 } as const
 
 /** Stats 的标志位（被控端 0.8.6 起）。LoweredForNetwork / LoweredForCpu：自动画质因为网络慢 / 电脑忙不过来降了分辨率；CpuBound：这一阵采集加编码一帧要花掉一帧的大部分时间 */
 export const StatsFlags = { LoweredForNetwork: 1, LoweredForCpu: 2, CpuBound: 4 } as const
@@ -175,6 +187,23 @@ export type AgentFrame =
   | { type: 'status'; code: number; message: string }
   | { type: 'transport'; state: number; generation: number; detail: string }
   | ({ type: 'desktop' } & DesktopState)
+  | CursorShapeFrame
+  | CursorPositionFrame
+
+/**
+ * 指针的样子：id（同一个形状总是同一个数，不是 0）、热点、宽高（1 个形状像素 = 1 个画面像素，和以前画进画面时一样大）、
+ * png（RGBA，宽高同上）。按 id 存着，这边（这次连上以来）没收到过的才发
+ */
+export interface CursorShapeFrame { type: 'cursorShape'; id: number; hotX: number; hotY: number; width: number; height: number; png: Uint8Array }
+
+/**
+ * 指针在哪：id 是现在的形状（0 = 不知道），x / y 是热点在画面上的位置（画面像素，那一幅画面是 frameWidth × frameHeight，
+ * 和这边换算鼠标坐标用的是同一幅）。visible = false：藏着；inVideo：指针画在画面里，这边别画
+ */
+export interface CursorPositionFrame {
+  type: 'cursorPosition'; id: number; x: number; y: number; frameWidth: number; frameHeight: number; visible: boolean; inVideo: boolean
+}
+export type CursorFrame = CursorShapeFrame | CursorPositionFrame
 
 const utf8 = new TextDecoder()
 const utf8Encoder = new TextEncoder()
@@ -235,6 +264,22 @@ export function parseAgentFrame(buffer: ArrayBuffer): AgentFrame | null {
         sas: (flags & DesktopFlags.Sas) !== 0, fresh: (flags & DesktopFlags.Fresh) !== 0, uac: (flags & DesktopFlags.UacPrompt) !== 0,
       }
     }
+    case FrameType.Cursor:
+      // 形状：kind(1)、id(u32)、hotX、hotY、width、height(u16)、PNG；位置：kind(2)、id(u32)、x、y(i16)、frameWidth、frameHeight(u16)、flags(u8)
+      if (b[1] === CursorKind.Shape && b.length >= 14) {
+        return {
+          type: 'cursorShape', id: v.getUint32(2, true), hotX: v.getUint16(6, true), hotY: v.getUint16(8, true),
+          width: v.getUint16(10, true), height: v.getUint16(12, true), png: b.subarray(14),
+        }
+      }
+      if (b[1] === CursorKind.Position && b.length >= 15) {
+        return {
+          type: 'cursorPosition', id: v.getUint32(2, true), x: v.getInt16(6, true), y: v.getInt16(8, true),
+          frameWidth: v.getUint16(10, true), frameHeight: v.getUint16(12, true),
+          visible: (b[14]! & CursorFlags.Visible) !== 0, inVideo: (b[14]! & CursorFlags.InVideo) !== 0,
+        }
+      }
+      return null
     default:
       return null
   }
@@ -383,6 +428,18 @@ export function normalizePoint(clientX: number, clientY: number, box: Box, video
   const ey = 1 / shownH
   if (x < -ex || x > 1 + ex || y < -ey || y > 1 + ey) return null
   return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }
+}
+
+/**
+ * {@link normalizePoint} 反过来：远端画面里的 0..1 坐标 → 页面上的点（同样按 object-fit: contain 算黑边）。
+ * scale：画布上的 1 个像素在页面上是多少 CSS 像素。框或画面是空的时 null
+ */
+export function denormalizePoint(x: number, y: number, box: Box, videoWidth: number, videoHeight: number): { x: number; y: number; scale: number } | null {
+  if (box.width <= 0 || box.height <= 0 || videoWidth <= 0 || videoHeight <= 0) return null
+  const scale = Math.min(box.width / videoWidth, box.height / videoHeight)
+  const shownW = videoWidth * scale
+  const shownH = videoHeight * scale
+  return { x: box.left + (box.width - shownW) / 2 + x * shownW, y: box.top + (box.height - shownH) / 2 + y * shownH, scale }
 }
 
 /**

@@ -5,6 +5,7 @@ import {
   DesktopKind, encode, Features, MAX_TEXT_BYTES, modifiersOf, normalizePoint, scanCodeOf, SpecialKey,
   utf8Length, WheelAccumulator, type DesktopState,
 } from './protocol'
+import { MoveCoalescer } from './moveCoalescer'
 
 type InputSession = Pick<components['schemas']['RemoteSessionDto'], 'state' | 'mode'>
 
@@ -73,6 +74,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
   function special(command: string): void {
     if (!canOperate.value || (command === 'ctrlAltDel' && !canSas.value)) return
     const id = { ctrlAltDel: SpecialKey.CtrlAltDel, win: SpecialKey.Win, taskManager: SpecialKey.TaskManager, altTab: SpecialKey.AltTab, printScreen: SpecialKey.PrintScreen }[command]
+    flushMove()
     if (id) getClient()?.send(encode.specialKey(id))
     stage.value?.focus()
   }
@@ -81,6 +83,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
     if (!canOperate.value || (e as KeyboardEvent | undefined)?.isComposing) return
     if (textValue.value) {
       if (utf8Length(textValue.value) > MAX_TEXT_BYTES) notify('warning', 'remote.viewer.textTruncated')
+      flushMove()
       getClient()?.send(encode.text(textValue.value))
     }
     textValue.value = ''
@@ -89,8 +92,10 @@ export function useRemoteInput(options: RemoteInputOptions) {
   // ---- 鼠标 / 触摸 ----
 
   const wheel = new WheelAccumulator()
-  let pendingMove: { x: number; y: number } | null = null
-  let moveFrame = 0
+  /** 鼠标移动一帧最多发一个（最新的）；点击、滚轮、按键之前先把它发出去（flushMove），对方电脑上的顺序不乱 */
+  const moves = new MoveCoalescer((p) => {
+    if (canOperate.value) getClient()?.send(encode.mouseMove(p.x, p.y), true)
+  })
   /** 已经发给对方"按下"的鼠标键（协议编号）；按 PointerEvent.buttons 的位图同步，同时按住两个键也不会漏掉松开 */
   const sentButtons = new Set<number>()
 
@@ -101,10 +106,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
   }
 
   function flushMove(): void {
-    if (moveFrame) cancelAnimationFrame(moveFrame)
-    moveFrame = 0
-    if (pendingMove && canOperate.value) getClient()?.send(encode.mouseMove(pendingMove.x, pendingMove.y), true)
-    pendingMove = null
+    moves.flush()
   }
 
   /** 按 e.buttons 发按下 / 松开；allowPress=false 时只松开（指针在黑边上不新按下任何键） */
@@ -124,10 +126,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
   function onPointerMove(e: PointerEvent): void {
     if (!canOperate.value) return
     const p = point(e)
-    if (p) {
-      pendingMove = p
-      moveFrame ||= requestAnimationFrame(flushMove)
-    }
+    if (p) moves.push(p)
     // 按住一个键时再按 / 松另一个键，浏览器只发 pointermove
     if (sentButtons.size || e.buttons) {
       if (p) flushMove()
@@ -144,7 +143,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
     // 点在画面外的黑边上：不在对方电脑上点击（否则会点在对方鼠标上一次停留的地方）
     if (!p && !sentButtons.size) return
     canvas.value?.setPointerCapture(e.pointerId)
-    if (p) pendingMove = p
+    if (p) moves.push(p)
     flushMove()
     syncButtons(e.buttons, !!p)
   }
@@ -154,7 +153,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
     // 鼠标侧键（后退 / 前进）在松开时会让浏览器后退，拦下来：它是发给对方电脑的
     e.preventDefault()
     const p = point(e)
-    if (p) pendingMove = p
+    if (p) moves.push(p)
     flushMove()
     syncButtons(e.type === 'pointercancel' ? 0 : e.buttons, false)
   }
@@ -167,7 +166,10 @@ export function useRemoteInput(options: RemoteInputOptions) {
     if (!canOperate.value) return
     e.preventDefault()
     const r = wheel.push(e)
-    if (r) getClient()?.send(encode.wheel(r.dx, r.dy))
+    if (!r) return
+    // 滚在哪儿：先让对方的指针到这里
+    flushMove()
+    getClient()?.send(encode.wheel(r.dx, r.dy))
   }
 
   // ---- 键盘 ----
@@ -205,6 +207,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
       return
     }
     e.preventDefault()
+    flushMove()
     getClient()?.send(encode.key(scan, true, modifiersOf(e)))
     if (tapsOnly(e)) getClient()?.send(encode.key(scan, false, modifiersOf(e)))
   }
@@ -215,6 +218,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
     if (scan === undefined) return
     if (pendingPaste === scan) flushPaste()
     e.preventDefault()
+    flushMove()
     getClient()?.send(encode.key(scan, false, modifiersOf(e)))
   }
 
@@ -235,6 +239,7 @@ export function useRemoteInput(options: RemoteInputOptions) {
     const text = e.clipboardData?.getData('text/plain')
     if (text) {
       if (utf8Length(text) > MAX_TEXT_BYTES) notify('warning', 'remote.viewer.textTruncated')
+      flushMove()
       client.send(encode.clipboard(text))
     }
     flushPaste()
@@ -243,15 +248,14 @@ export function useRemoteInput(options: RemoteInputOptions) {
   function flushPaste(): void {
     window.clearTimeout(pasteTimer)
     if (pendingPaste === null || !canOperate.value) return
+    flushMove()
     getClient()?.send(encode.key(pendingPaste, true, 2))
     if (isMac) getClient()?.send(encode.key(pendingPaste, false, 2))
     pendingPaste = null
   }
 
   function clearPendingInput(): void {
-    if (moveFrame) cancelAnimationFrame(moveFrame)
-    moveFrame = 0
-    pendingMove = null
+    moves.clear()
     window.clearTimeout(pasteTimer)
     pendingPaste = null
     sentButtons.clear()

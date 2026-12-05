@@ -11,6 +11,10 @@ internal sealed class DesktopPatternSource(IFrameSource pattern, int holdMs) : I
     private long _freshAt;
     public int ContentEpoch { get; private set; } = -1;
     public IReadOnlyList<ScreenInfo> Screens() => pattern.Screens();
+    public bool ReportsPointer => pattern.ReportsPointer;
+    public PointerSnapshot Pointer => pattern.Pointer;
+    public void SetLocalPointer(bool local) => pattern.SetLocalPointer(local);
+    public void PollPointer(ScreenInfo screen, int width, int height) => pattern.PollPointer(screen, width, height);
 
     public void DesktopChanged(int epoch, RemoteDesktopKind kind)
     {

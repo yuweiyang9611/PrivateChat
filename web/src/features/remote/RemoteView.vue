@@ -16,6 +16,7 @@ import {
 } from './protocol'
 import { formatKbps } from './format'
 import { useRemoteInput } from './useRemoteInput'
+import { useRemoteCursor } from './useRemoteCursor'
 import { useViewerTelemetry } from './useViewerTelemetry'
 import { requestedSessionRoute } from './viewerStartup'
 
@@ -87,6 +88,14 @@ const {
   desktop, canOperate: control, canSas, maskText, textOpen, textValue,
   special, sendText, onPointerMove, onPointerDown, onPointerUp, onMouseUp, onWheel, onKeyDown, onKeyUp, releaseAll,
 } = input
+/** 鼠标指针这边自己画（对方 0.8.21 起）：控制时换成对方的指针形状，不用等一个来回；只看时叠在对方报的位置上 */
+const remoteCursor = useRemoteCursor({ canvas, stage, controlling: control, features })
+const { mode: cursorMode, cursorCss, overlay: cursorOverlay } = remoteCursor
+
+function onCanvasPointerMove(e: PointerEvent): void {
+  onPointerMove(e)
+  remoteCursor.onPointerMove(e)
+}
 
 /** 对方能说清暂停原因时显示对应提示。 */
 const DESKTOP_HINTS: Partial<Record<number, string>> = {
@@ -272,6 +281,7 @@ watch(() => props.id, (id, old) => {
   stats.value = null
   blocked.value = null
   input.resetDesktop()
+  remoteCursor.reset()
   textOpen.value = false
   customOpen.value = false
   void remote.get(id).catch(() => (notFound.value = true))
@@ -296,6 +306,7 @@ function startClient(): void {
   line.value = 'relay'
   lineProblem.value = null
   input.resetDesktop()
+  remoteCursor.reset()
   const data = telemetryFor(props.id)
   data.lineStarted(fast.value)
   function noteDesktop() {
@@ -349,6 +360,9 @@ function startClient(): void {
     clipboard: (text) => {
       if (client === c) input.receiveClipboard(text)
     },
+    cursor: (f) => {
+      if (client === c) remoteCursor.onFrame(f)
+    },
     ended: (why) => {
       if (client !== c) return
       client = null
@@ -383,6 +397,7 @@ function stopClient(): void {
   client.close()
   client = null
   input.clearPendingInput()
+  remoteCursor.reset()
 }
 
 /** 在这个窗口接着用（把别处的控制连接顶掉） */
@@ -688,9 +703,11 @@ function onFullscreenChange(): void {
         v-show="state === 'Active' && !replaced && !secureDesktop"
         ref="canvas"
         class="h-full w-full"
-        :style="{ objectFit: 'contain', touchAction: control ? 'none' : 'auto' }"
+        :style="{ objectFit: 'contain', touchAction: control ? 'none' : 'auto', cursor: cursorCss }"
+        :data-local-cursor="cursorMode"
         data-testid="remote-canvas"
-        @pointermove="onPointerMove"
+        @pointermove="onCanvasPointerMove"
+        @pointerleave="remoteCursor.onPointerLeave"
         @pointerdown="onPointerDown"
         @pointerup="onPointerUp"
         @pointercancel="onPointerUp"
@@ -698,6 +715,17 @@ function onFullscreenChange(): void {
         @auxclick.prevent
         @wheel="onWheel"
         @contextmenu.prevent
+      />
+      <!-- 对方报的指针位置（只看、鼠标不在画面上、或者对方电脑前的人在动鼠标时） -->
+      <img
+        v-if="cursorOverlay && state === 'Active' && !replaced && !secureDesktop"
+        :src="cursorOverlay.url"
+        alt=""
+        aria-hidden="true"
+        draggable="false"
+        class="pointer-events-none absolute left-0 top-0 max-w-none select-none"
+        :style="{ width: `${cursorOverlay.width}px`, height: `${cursorOverlay.height}px`, transform: `translate(${cursorOverlay.left}px, ${cursorOverlay.top}px)` }"
+        data-testid="remote-cursor"
       />
 
       <div v-if="notFound" class="absolute inset-0 flex flex-col items-center justify-center gap-4 p-6 text-center">

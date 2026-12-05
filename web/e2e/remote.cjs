@@ -261,14 +261,16 @@ async function moveOnCanvas(page, fx, fy) {
   await standardLine(adminCtx)
   await standardLine(bobCtx)
   const admin = await adminCtx.newPage()
-  // 管理员这个页面的中继连接上收到了多少画面帧（0x02）、声音帧（0x08）：用来确认切到快速线路之后它们不再经中继
-  const relayed = { video: 0, audio: 0 }
+  // 管理员这个页面的中继连接上收到了多少画面帧（0x02）、声音帧（0x08）：用来确认切到快速线路之后它们不再经中继。
+  // 指针帧（0x03，本地画指针）不管画面走哪条线路都经中继
+  const relayed = { video: 0, audio: 0, cursor: 0 }
   admin.on('websocket', (ws) => {
     if (!ws.url().endsWith('/controller')) return
     ws.on('framereceived', ({ payload }) => {
       if (!Buffer.isBuffer(payload)) return
       if (payload[0] === 0x02) relayed.video++
       if (payload[0] === 0x08) relayed.audio++
+      if (payload[0] === 0x03) relayed.cursor++
     })
   })
   const bob = await bobCtx.newPage()
@@ -748,6 +750,16 @@ async function moveOnCanvas(page, fx, fy) {
   const events = got ?? inputs(agent).slice(before)
   const move = [...events].reverse().find((e) => e.t === 'move')
   check('鼠标移到画面中央 → 对方电脑上 (640, 360) 附近', !!move && Math.abs(move.x - 640) <= 4 && Math.abs(move.y - 360) <= 4, move)
+  // 本地画指针：新网页 + 新被控端，指针不画进画面（测试画面里本来就没有），被控端发形状和位置（测试画面的假箭头）；
+  // 正在控制、鼠标在画面上时，画布的 CSS cursor 就是对方的指针。画面走快速线路时指针帧照样经中继
+  await moveOnCanvas(admin, 0.5, 0.5)
+  const localCursor = await until(async () => {
+    const s = await admin.locator('[data-testid=remote-canvas]').evaluate((c) => ({ mode: c.dataset.localCursor, cursor: c.style.cursor }))
+    return s.mode === 'local' && s.cursor.includes('data:image/png') ? s : null
+  }, 5000)
+  check('本地画指针：控制时画布上的鼠标指针换成对方电脑的指针形状（Cursor 帧经中继），被控端说了指针不再画进画面',
+    !!localCursor && relayed.cursor > 0 && agent.out.includes('控制端自己画鼠标指针'),
+    { localCursor, cursorFrames: relayed.cursor, line: agent.out.match(/[^\r\n]*鼠标指针[^\r\n]*/)?.[0] })
   check('点击：左键按下、松开', events.some((e) => e.t === 'button' && e.button === 'Left' && e.down) && events.some((e) => e.t === 'button' && e.button === 'Left' && !e.down))
   check('滚轮向下一格 → -120', events.some((e) => e.t === 'wheel' && e.dy === -120), events.filter((e) => e.t === 'wheel'))
   check('按键按物理键位发扫描码：A=0x1E、Shift=0x2A、←=0xE04B（扩展键）',
@@ -974,6 +986,19 @@ async function moveOnCanvas(page, fx, fy) {
   await admin.waitForURL(/\/remote\//)
   const viewStreaming = await until(async () => (await admin.locator('[data-testid=remote-stats]').textContent().catch(() => '')).includes('fps'), 20000)
   check('只看模式也能看到画面', !!viewStreaming, viewStreaming ? undefined : agent.out.slice(videoMark).slice(-2500))
+  // 本地画指针（只看）：对方的指针由这边叠在它报的位置上——测试画面的假箭头热点（尖）在画面的 (1/4, 1/4)
+  const overlayAt = await until(async () => {
+    const shown = await admin.locator('[data-testid=remote-cursor]').boundingBox({ timeout: 500 }).catch(() => null)
+    if (!shown) return null
+    const box = await admin.locator('[data-testid=remote-canvas]').boundingBox()
+    const size = await admin.evaluate(() => { const c = document.querySelector('[data-testid=remote-canvas]'); return [c.width, c.height] })
+    const scale = Math.min(box.width / size[0], box.height / size[1])
+    const left = box.x + (box.width - size[0] * scale) / 2
+    const top = box.y + (box.height - size[1] * scale) / 2
+    return { dx: Math.round(shown.x - (left + size[0] * scale / 4)), dy: Math.round(shown.y - (top + size[1] * scale / 4)), w: shown.width }
+  }, 8000)
+  check('只看模式：对方的指针叠在画面上它报的位置（测试画面的假指针在 1/4、1/4 处）',
+    !!overlayAt && Math.abs(overlayAt.dx) <= 3 && Math.abs(overlayAt.dy) <= 3, overlayAt)
   const before3 = inputs(agent).length
   await moveOnCanvas(admin, 0.3, 0.3)
   await admin.mouse.down()
@@ -1395,10 +1420,12 @@ async function moveOnCanvas(page, fx, fy) {
       }
     })
     let oldDesktopFrames = 0
+    let oldCursorFrames = 0
     old.on('websocket', (ws) => {
       if (!ws.url().endsWith('/controller')) return
       ws.on('framereceived', ({ payload }) => {
         if (Buffer.isBuffer(payload) && payload[0] === 0x0b) oldDesktopFrames++
+        if (Buffer.isBuffer(payload) && payload[0] === 0x03) oldCursorFrames++
       })
     })
     const oldMark = agent.out.length
@@ -1415,6 +1442,7 @@ async function moveOnCanvas(page, fx, fy) {
       !!oldStreaming && !!oldCover.got && oldCover.got.kind === null && oldCover.got.reason === null && oldCover.got.hint.includes(defaultHint)
         && oldDesktopFrames === 0 && !agent.out.slice(oldMark).includes('控制端认得对方电脑的界面'),
       { streaming: !!oldStreaming, ms: oldCover.ms, cover: oldCover.got, oldDesktopFrames })
+    check('没说 ViewerHello 的老网页：被控端也不发指针帧（指针照旧画进画面）', oldCursorFrames === 0, { oldCursorFrames })
     setDesktop()
     check('老网页：回到平常的桌面后画面接着出', !!(await waitResumed(old)))
     await old.locator('[data-testid=remote-end]').click()

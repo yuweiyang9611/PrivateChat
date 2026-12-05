@@ -88,6 +88,24 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
     public string? LastProblem => _dxgi?.LastProblem ?? _fallbackProblem;
     public int CaptureDeniedCount => _previousDenials + (_dxgi?.CaptureDeniedCount ?? 0);
 
+    // 本地画指针：交给现在用着的那一个（桌面复制或 GDI）；两个都记着画不画，中途换了也一样
+    private bool _localPointer;
+    public bool ReportsPointer => _usingDxgi && _dxgi is { } dxgi ? dxgi.ReportsPointer : _gdi.ReportsPointer;
+    public PointerSnapshot Pointer => _usingDxgi && _dxgi is { } dxgi ? dxgi.Pointer : _gdi.Pointer;
+
+    public void SetLocalPointer(bool local)
+    {
+        _localPointer = local;
+        _dxgi?.SetLocalPointer(local);
+        _gdi.SetLocalPointer(local);
+    }
+
+    public void PollPointer(ScreenInfo screen, int width, int height)
+    {
+        if (_usingDxgi && _dxgi is { } dxgi) dxgi.PollPointer(screen, width, height);
+        else _gdi.PollPointer(screen, width, height);
+    }
+
     /// <summary>用着桌面复制、而且它被拒了（锁屏、UAC）。GDI 看不出来（截到的是黑屏），采集循环另外查输入桌面。</summary>
     public bool SecureDesktop => _usingDxgi && _dxgi is { } dxgi && (_epoch < 0 ? dxgi.SecureDesktop : dxgi.Denied);
 
@@ -126,6 +144,7 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
             try
             {
                 _dxgi ??= new DxgiScreenSource();
+                _dxgi.SetLocalPointer(_localPointer);
                 if (_secure) _firstAttempt ??= Environment.TickCount64;
                 var frame = _dxgi.Capture(screen, width, height);
                 if (_secure && _dxgi.Denied) throw new CaptureFallbackException("Windows 安全界面上不能复制桌面");
