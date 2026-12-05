@@ -18,12 +18,14 @@ namespace PrivateChat.Api.Features.Remote;
 /// - 默认要被控端点同意（30 秒）；输入设备的无人值守 PIN 则直接开始。PIN 连错 5 次锁 15 分钟。
 /// - 免同意名单（主人或管理员按人勾选，默认为空）：名单里的人不用同意也不用 PIN，点了就开始。只能是主人自己或远程名单里的人。
 /// - 状态迁移都是带条件的 UPDATE（WHERE 还没结束 / 还在等同意），同意、超时、挂断同时发生也只会有一个生效。
-/// - 进行中的会话任一端断开超过 30 秒就结束（RemoteMaintenanceWorker）。
+/// - 进行中的会话控制端断开超过 30 秒、被控端断开超过 90 秒就结束（RemoteMaintenanceWorker；被控端那边要扛住弱网上 90 秒以内的中断，见 AgentKeepAlive）。
 /// </summary>
 public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteRelay relay, RemoteRealtimeStore realtime, RemoteNotifier notifier, ILogger<RemoteService> logger)
 {
     public static readonly TimeSpan ConsentTimeout = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan AbsentTimeout = TimeSpan.FromSeconds(30);
+    /// <summary>被控端的数据通道断开多久会话才结束（0.8.21 起 90 秒，和被控端重连的时限 SessionRunner.ReconnectWindow 一样长）。</summary>
+    public static readonly TimeSpan AgentAbsentTimeout = TimeSpan.FromSeconds(90);
     public const int MaxPinFailures = 5;
     public static readonly TimeSpan PinLockout = TimeSpan.FromMinutes(15);
     private static readonly PasswordHasher<Device> PinHasher = new();
@@ -496,7 +498,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         foreach (var s in active)
         {
             var p = relay.Track(s.Id, s.Mode);
-            if ((!p.Agent && now - p.AgentAbsentSince > AbsentTimeout) || (!p.Controller && now - p.ControllerAbsentSince > AbsentTimeout))
+            if ((!p.Agent && now - p.AgentAbsentSince > AgentAbsentTimeout) || (!p.Controller && now - p.ControllerAbsentSince > AbsentTimeout))
                 await EndCoreAsync(s.Id, "disconnected");
         }
 

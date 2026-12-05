@@ -279,58 +279,31 @@ public static class AgentTransport
     });
 
     /// <summary>
-    /// 域名有多个地址（IPv6 + IPv4）时不挨个等：先连第一个，过 250 毫秒还没连上就同时试下一个，谁先通用谁。
-    /// 有的网络发了 IPv6 地址却走不通，挨个试的话每条新连接都要先白等二十来秒；浏览器也是这样并行试的。
+    /// 到服务器 / 代理的 TCP 连接：IPv6、IPv4 并行试（谁先通用谁），连上以后设 TCP_MAXRT（断网 90 秒以内不掐连接）。
+    /// 系统 TLS 那一路也用同一套（<see cref="TcpConnector"/>，在 Agent.Core 里：TlsObserver.CreateHandler 也要用）。
     /// </summary>
-    internal static async Task<Socket> ConnectSocketAsync(string host, int port, CancellationToken ct)
-    {
-        var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
-        if (addresses.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+    internal static Task<Socket> ConnectSocketAsync(string host, int port, CancellationToken ct) => TcpConnector.ConnectAsync(host, port, ct);
 
-        using var attemptsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var attempts = new List<Task<Socket>>();
-        Exception? last = null;
-        var next = 0;
-        try
-        {
-            while (true)
-            {
-                if (next < addresses.Length) attempts.Add(AttemptAsync(addresses[next++], port, attemptsCts.Token));
-                if (attempts.Count == 0) throw last ?? new SocketException((int)SocketError.HostUnreachable);
-                // 还有没试过的地址：最多等 250 毫秒就加一路；都试上了：等其中一路出结果
-                var stagger = next < addresses.Length ? Task.Delay(250, attemptsCts.Token) : Task.Delay(Timeout.Infinite, attemptsCts.Token);
-                var done = await Task.WhenAny(attempts.Cast<Task>().Append(stagger)).ConfigureAwait(false);
-                ct.ThrowIfCancellationRequested();
-                if (done == stagger) continue;
-                var attempt = (Task<Socket>)done;
-                attempts.Remove(attempt);
-                if (attempt.IsCompletedSuccessfully) return attempt.Result;
-                last = attempt.Exception?.InnerException ?? last;
-            }
-        }
-        finally
-        {
-            // 其余的不要了：还没连上的取消掉，碰巧也连上了的关掉
-            foreach (var other in attempts)
-                _ = other.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); }, TaskScheduler.Default);
-            attemptsCts.Cancel();
-        }
-    }
+    /// <summary>
+    /// 系统 TLS 时 WebSocket（/hubs/agent、远程数据通道）用的调用器。和 ClientWebSocket 不给调用器时自己建的一样：跟随系统代理
+    /// （要登录时用 Program 里给 HttpClient.DefaultProxy 设的 Windows 集成登录）、系统 TLS、不存 Cookie、连接不复用；只多两样：
+    /// TCP 连接由 <see cref="TcpConnector"/> 建（设 TCP_MAXRT、IPv6 / IPv4 并行试；有系统代理时它连的是代理，CONNECT 和 TLS 仍由 .NET 做），
+    /// 没通过校验的证书记到 <see cref="TlsObserver"/>（校验结果不变）。
+    /// 大家共用一个、不释放：WebSocket 的连接升级以后就不归它管了，它自己不留任何状态。
+    /// </summary>
+    public static HttpMessageInvoker SystemWebSocketInvoker => SharedSystemWebSocketInvoker.Value;
 
-    private static async Task<Socket> AttemptAsync(IPAddress address, int port, CancellationToken ct)
+    private static readonly Lazy<HttpMessageInvoker> SharedSystemWebSocketInvoker = new(() =>
     {
-        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        try
+        var handler = new SocketsHttpHandler
         {
-            await socket.ConnectAsync(address, port, ct).ConfigureAwait(false);
-            return socket;
-        }
-        catch
-        {
-            socket.Dispose();
-            throw;
-        }
-    }
+            UseCookies = false,
+            PooledConnectionLifetime = TimeSpan.Zero,
+            ConnectCallback = TcpConnector.ConnectCallbackAsync,
+        };
+        handler.SslOptions.RemoteCertificateValidationCallback = TlsObserver.Validate;
+        return new HttpMessageInvoker(handler);
+    });
 
     private static Uri? SystemProxyFor(Uri origin)
     {

@@ -1,8 +1,13 @@
 using System.Collections.Frozen;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.Http.Connections.Client;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Win32;
 using PrivateChat.Agent.Audio;
 using PrivateChat.Agent.Input;
@@ -414,11 +419,13 @@ public sealed partial class AgentService
     /// SignalR 自带的重连试 1 分钟左右就放弃，交给外层：外层重新 Start，能分辨出令牌是否已被吊销（401）。
     /// 每次重连失败的原因只有这里看得到（SignalR 问下次隔多久时带着）：顺手记进连接记录。
     /// </summary>
-    private sealed class RetryPolicy(ConnectionTracker? tracker) : IRetryPolicy
+    private sealed class RetryPolicy(ConnectionTracker? tracker, HubTransportPolicy transports) : IRetryPolicy
     {
         private static readonly int[] Delays = [0, 2, 5, 10, 20, 30];
         public TimeSpan? NextRetryDelay(RetryContext context)
         {
+            // 下一次重连用哪些传输方式：看这次为什么断 / 为什么没连上（WebSocket 被明确拒绝才放开 SSE / 长轮询）
+            transports.Observe(context.RetryReason);
             TimeSpan? delay = context.PreviousRetryCount < Delays.Length ? TimeSpan.FromSeconds(Delays[context.PreviousRetryCount]) : null;
             tracker?.RetryDecided((int)Math.Min(context.PreviousRetryCount, int.MaxValue), context.RetryReason, delay);
             return delay;
@@ -435,7 +442,9 @@ public sealed partial class AgentService
         var tracker = _connectionLog is null ? null : new ConnectionTracker(_connectionLog, AgentTransport.LogName(serverUri));
         // 系统没有 TLS 1.3 时：SignalR 的 HTTP 请求和 WebSocket 都经程序自带的 TLS 1.3（地址改成 http://，见 AgentTransport）
         using var invoker = AgentTransport.CreateInvoker(serverUri);
-        await using var hub = new HubConnectionBuilder()
+        // WebSocket 都由 ConnectHubSocketAsync 自己建：自带 TLS 时经上面的调用器，系统 TLS 时经 SystemWebSocketInvoker（TCP 由我们建，设了 TCP_MAXRT）
+        var socketInvoker = invoker ?? AgentTransport.SystemWebSocketInvoker;
+        var builder = new HubConnectionBuilder()
             .WithUrl(AgentTransport.Address(new Uri(server.Url.TrimEnd('/') + "/hubs/agent")), o =>
             {
                 if (server.AccessClientId.Length > 0)
@@ -444,42 +453,24 @@ public sealed partial class AgentService
                     o.Headers["CF-Access-Client-Secret"] = server.AccessClientSecret;
                 }
                 o.AccessTokenProvider = () => Task.FromResult<string?>(server.DeviceToken);
-                if (invoker is not null)
-                {
-                    o.HttpMessageHandlerFactory = _ => AgentTransport.CreateHandler(serverUri);
-                    // 自己建 WebSocket：SignalR 默认的做法会走系统 TLS。请求头和令牌照它原来的样子带上
-                    o.WebSocketFactory = async (context, cancel) =>
-                    {
-                        var socket = new System.Net.WebSockets.ClientWebSocket();
-                        try
-                        {
-                            foreach (var (name, value) in context.Options.Headers) socket.Options.SetRequestHeader(name, value);
-                            if (context.Options.AccessTokenProvider is { } provider && await provider() is { Length: > 0 } token)
-                                socket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
-                            await socket.ConnectAsync(context.Uri, invoker, cancel);
-                            return socket;
-                        }
-                        catch
-                        {
-                            socket.Dispose();
-                            throw;
-                        }
-                    };
-                }
-                else
-                {
-                    // 校验结果不变，只多记一下没通过校验的证书（连不上时好说清楚原因）
-                    o.HttpMessageHandlerFactory = handler =>
-                    {
-                        if (handler is HttpClientHandler h) h.ServerCertificateCustomValidationCallback = (_, cert, chain, errors) => TlsObserver.Validate(null, cert, chain, errors);
-                        return handler;
-                    };
-                    o.WebSocketConfiguration = ws => ws.RemoteCertificateValidationCallback = TlsObserver.Validate;
-                }
+                // 默认只用 WebSocket、不先协商；每次连接前 TransportSwitch 按 HubTransportPolicy 再定
+                o.Transports = HttpTransportType.WebSockets;
+                o.SkipNegotiation = true;
+                // 协商、SSE、长轮询的 HTTP 请求（只在 WebSocket 被明确拒绝后的那一次连接里用到）：两种 TLS 都用 AgentTransport 的处理器
+                // （系统 TLS 时是 TlsObserver.CreateHandler：记证书、TCP_MAXRT，跟随系统代理）
+                o.HttpMessageHandlerFactory = _ => AgentTransport.CreateHandler(serverUri);
+                o.WebSocketFactory = (context, cancel) => ConnectHubSocketAsync(context, socketInvoker, cancel);
             })
             .AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()))
-            .WithAutomaticReconnect(new RetryPolicy(tracker))
-            .Build();
+            .WithAutomaticReconnect(new RetryPolicy(tracker, _hubTransports));
+        // 换掉 WithUrl 注册的连接工厂（后注册的生效）：每次连接前现定传输方式
+        builder.Services.AddSingleton<IConnectionFactory>(sp => new TransportSwitch(
+            sp.GetRequiredService<IOptions<HttpConnectionOptions>>().Value, sp.GetRequiredService<ILoggerFactory>(), _hubTransports));
+        await using var hub = builder.Build();
+        // 90 秒收不到服务器的任何消息才算断（默认 30 秒）：有的家里的网络会整段断 20 秒到几分钟，TCP 重传（TCP_MAXRT）、
+        // 服务器那边的 ClientTimeoutInterval 和 WebSocket Ping 超时也都放宽到了 90 秒。15 秒一次 Ping 不变（默认值，写明）
+        hub.ServerTimeout = HubServerTimeout;
+        hub.KeepAliveInterval = TimeSpan.FromSeconds(15);
         var revoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // 处理函数必须立刻返回（花括号写法，不把 Task 交回去）：SignalR 按顺序一个一个处理通知，会等上一个的 Task 结束。
@@ -522,7 +513,9 @@ public sealed partial class AgentService
         catch (Exception ex)
         {
             tracker?.StartFailed(ex, cancelledByUs: ct.IsCancellationRequested);
-            if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized })
+            if (!ct.IsCancellationRequested) _hubTransports.Observe(ex);
+            // 不先协商以后，令牌被吊销时是 WebSocket 握手回 401（WebSocketRefusedException，也是带状态码的 HttpRequestException）
+            if (HubTransportPolicy.Unauthorized(ex))
                 return _hooks.RecordConnection?.Invoke(_config, server, false) == true ? Outcome.Retry : Outcome.Revoked;
             if (ct.IsCancellationRequested) throw;
             // 已经添加过的电脑：断网、服务器重启都会到这里，不弹窗，原因写在托盘上。10 秒后外层重新连
@@ -567,6 +560,63 @@ public sealed partial class AgentService
             if (!_options.Headless) SystemEvents.DisplaySettingsChanged -= displayChanged;
             _telemetry?.Disconnected();
             _connectionLogReporter?.Disconnected();
+        }
+    }
+
+    /// <summary>被控端 SignalR 的 ServerTimeout：这么久收不到服务器的任何消息（含 15 秒一次的 Ping）才算断。</summary>
+    internal static readonly TimeSpan HubServerTimeout = TimeSpan.FromSeconds(TcpConnector.MaxRetransmitSeconds);
+
+    /// <summary>/hubs/agent 下一次连接用哪些传输方式（只用 WebSocket，还是被明确拒绝后放开一次 SSE / 长轮询）。跨 HubConnection 保留。</summary>
+    private readonly HubTransportPolicy _hubTransports = new();
+
+    /// <summary>
+    /// 每次连 /hubs/agent（第一次连、SignalR 自动重连的每一次）之前按 <see cref="HubTransportPolicy"/> 定这次用哪些传输方式。
+    /// SignalR 的连接选项是建 HubConnection 时给的，自动重连也一直用它，所以换掉连接工厂：每次连接现改选项、现建一个 HttpConnectionFactory
+    /// （它在连接时才读选项）。开始和自动重连不会同时进行，一次只有一个连接在建，改选项不会和别的连接打架。
+    /// </summary>
+    private sealed class TransportSwitch(HttpConnectionOptions options, ILoggerFactory loggers, HubTransportPolicy policy) : IConnectionFactory
+    {
+        public ValueTask<ConnectionContext> ConnectAsync(System.Net.EndPoint endpoint, CancellationToken cancellationToken = default)
+        {
+            var fallback = policy.AllowFallback;
+            options.Transports = fallback ? HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling : HttpTransportType.WebSockets;
+            // SignalR 只允许"只用 WebSocket"时不协商；放开别的方式就要先协商
+            options.SkipNegotiation = !fallback;
+            if (fallback) AgentLog.Info("上次连 WebSocket 被明确拒绝了：这次先协商，WebSocket 不行就退到 SSE / 长轮询");
+            return new HttpConnectionFactory(Microsoft.Extensions.Options.Options.Create(options), loggers).ConnectAsync(endpoint, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// /hubs/agent 的 WebSocket 由我们自己建（SignalR 默认的做法由 .NET 自己建 TCP、自己套系统 TLS）：自带 TLS 时经它的调用器，
+    /// 系统 TLS 时经 <see cref="AgentTransport.SystemWebSocketInvoker"/>（TCP_MAXRT；系统代理、证书校验和以前一样）。
+    /// 请求头和令牌照 SignalR 原来的样子带上（不先协商时它们是 WebSocket 握手请求上唯一的认证：Access 服务令牌头 + 设备令牌 Bearer）。
+    /// 握手收到了 HTTP 回应但不是 101 的，换成带状态码的 <see cref="WebSocketRefusedException"/>：401 照旧认得出令牌被吊销，
+    /// 别的拒绝让下一次连接可以退到 SSE / 长轮询（<see cref="HubTransportPolicy"/>）；没收到回应的（超时、断网）原样抛出。
+    /// </summary>
+    private static async ValueTask<System.Net.WebSockets.WebSocket> ConnectHubSocketAsync(WebSocketConnectionContext context, HttpMessageInvoker invoker, CancellationToken cancel)
+    {
+        var socket = new System.Net.WebSockets.ClientWebSocket();
+        try
+        {
+            socket.Options.CollectHttpResponseDetails = true;
+            foreach (var (name, value) in context.Options.Headers) socket.Options.SetRequestHeader(name, value);
+            if (context.Options.AccessTokenProvider is { } provider && await provider() is { Length: > 0 } token)
+                socket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
+            try
+            {
+                await socket.ConnectAsync(context.Uri, invoker, cancel);
+            }
+            catch (System.Net.WebSockets.WebSocketException ex) when (socket.HttpStatusCode is not (0 or System.Net.HttpStatusCode.SwitchingProtocols))
+            {
+                throw new WebSocketRefusedException(socket.HttpStatusCode, ex);
+            }
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
         }
     }
 

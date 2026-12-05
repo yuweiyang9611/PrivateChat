@@ -104,7 +104,9 @@ builder.Services.ConfigureHttpJsonOptions(o =>
     // 默认 AllowReadingFromString 会让文档里的 long 变成 integer | string，前端类型随之变脏
     o.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict;
 });
-builder.Services.AddSignalR().AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
+builder.Services.AddSignalR().AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()))
+    // 被控端的 /hubs/agent：90 秒收不到它的任何消息才算掉线（默认 30 秒，见 AgentKeepAlive）；网页用的 /hubs/chat 不变
+    .AddHubOptions<AgentHub>(o => o.ClientTimeoutInterval = AgentKeepAlive.AgentTimeout);
 builder.Services.AddOpenApi("v1");
 builder.Services.AddHealthChecks().AddNpgSql(connectionString, name: "postgres");
 builder.Services.AddSingleton<TurnIceCache>();
@@ -155,9 +157,13 @@ builder.Services.AddHostedService<RemoteTelemetryRetentionWorker>();
 var app = builder.Build();
 
 app.UseForwardedHeaders();
-// 远程控制数据面（/ws/remote）：15 秒一次 ping（Cloudflare 约 100 秒空闲就断）；30 秒收不到 pong 就当对端已经没了
-// （手机掉线、笔记本合盖时不会有 FIN，不设超时的话连接会一直挂着，会话永远是"进行中"）
-app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(15), KeepAliveTimeout = TimeSpan.FromSeconds(30) });
+// WebSocket（/hubs、/ws/remote）：15 秒一次 ping（Cloudflare 约 100 秒空闲就断）；收不到 pong 就当对端已经没了
+// （手机掉线、笔记本合盖时不会有 FIN，不设超时的话连接会一直挂着，会话永远是"进行中"）。
+// 等多久分两种（AgentKeepAlive）：被控端的 /hubs/agent、/ws/remote/{会话}/agent 等 90 秒（熬过家里网络整段断网），网页的照旧 30 秒。
+// 两个分支互斥，每个请求只经过一个 UseWebSockets：不依赖"中间件注册两次时谁说了算"
+// （按 WebSocketMiddleware 的源码，它只在请求上还没有 IHttpWebSocketFeature 时才装自己的，叠着注册的话应该是外层的生效）
+app.UseWhen(c => AgentKeepAlive.IsAgentPath(c.Request.Path), b => b.UseWebSockets(AgentKeepAlive.WebSocketOptionsFor(agent: true)));
+app.UseWhen(c => !AgentKeepAlive.IsAgentPath(c.Request.Path), b => b.UseWebSockets(AgentKeepAlive.WebSocketOptionsFor(agent: false)));
 app.UseSerilogRequestLogging();
 // 浏览器在请求途中跳走 / 关页面：和 GlobalExceptionFilter 一样当成 499、不记成错误。
 // 取消也可能发生在进控制器之前（登录 cookie 校验要查库），那里的异常过滤器管不到，日志里就成了一条"responded 500"的 ERR

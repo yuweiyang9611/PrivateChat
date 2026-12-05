@@ -96,7 +96,7 @@ public sealed class DeviceConnectionLogService(AppDbContext db, ILogger<DeviceCo
     /// 下线的原因（OnDisconnectedAsync 拿到的异常）：
     /// - 没有异常：被控端正常关的（发了关闭消息 / WebSocket 关闭帧）是 "closed"；这个连接已经被同一台设备的新连接顶掉了（服务器把旧的断掉）是 "replaced"。
     ///   注意 TCP 被对面重置、WebSocket 没走完关闭握手就断了、WebSocket 层的 Ping 超时（KeepAliveTimeout），SignalR 的传输层都吞掉了，这里也是没有异常（"closed"）。
-    /// - 超时 "timeout"：ClientTimeoutInterval（默认 30 秒）里没收到被控端任何消息 / Ping，SignalR 给的是
+    /// - 超时 "timeout"：ClientTimeoutInterval（/hubs/agent 设成了 90 秒，见 <see cref="AgentKeepAlive"/>）里没收到被控端任何消息 / Ping，SignalR 给的是
     ///   OperationCanceledException("Client hasn't sent a message/ping within the configured ClientTimeoutInterval.")；
     ///   别的 OperationCanceledException、TimeoutException、说明里带 timeout / timed out 的（包括内层异常）也算。
     /// - 别的都是 "error"。

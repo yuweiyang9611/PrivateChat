@@ -75,10 +75,13 @@ public static class TlsObserver
         }
     }
 
-    /// <summary>和 new HttpClient() 默认的行为一样（跟随系统代理、自动跳转），只多了记证书。</summary>
+    /// <summary>
+    /// 和 new HttpClient() 默认的行为一样（跟随系统代理、自动跳转），只多了记证书，以及 TCP 连接由 <see cref="TcpConnector"/> 建
+    /// （设 TCP_MAXRT、IPv6 / IPv4 并行试；有系统代理时连的是代理，CONNECT 和系统 TLS 仍由 .NET 做）。
+    /// </summary>
     public static SocketsHttpHandler CreateHandler()
     {
-        var handler = new SocketsHttpHandler();
+        var handler = new SocketsHttpHandler { ConnectCallback = TcpConnector.ConnectCallbackAsync };
         handler.SslOptions.RemoteCertificateValidationCallback = Validate;
         return handler;
     }
@@ -127,10 +130,12 @@ public static class ConnectionDiagnosis
         var win32 = chain.OfType<Win32Exception>().FirstOrDefault();
         var auth = chain.OfType<AuthenticationException>().FirstOrDefault();
 
-        if (chain.OfType<ServerException>().FirstOrDefault() is { } refused)
+        // 连 /hubs/agent 的 WebSocket 被拒（不再先协商，状态码在 WebSocketRefusedException 里）和 REST 被拒一样说
+        var refusedStatus = chain.OfType<ServerException>().FirstOrDefault()?.Status ?? chain.OfType<WebSocketRefusedException>().FirstOrDefault()?.StatusCode;
+        if (refusedStatus is { } refused)
         {
-            var code = (int)refused.Status;
-            return refused.Status switch
+            var code = (int)refused;
+            return refused switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => Problem(
                     "服务器不认这台电脑的通行令牌",

@@ -444,6 +444,43 @@ public class RemoteTests
         Assert.Null(participant.SecureCeiling);
     }
 
+    [PgFact]
+    public async Task Agent_hub_takes_websockets_without_negotiation_and_refuses_a_bad_token_at_the_handshake()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        var hubUri = new UriBuilder(x.App.Server.BaseAddress) { Scheme = "ws", Path = "/hubs/agent" }.Uri;
+
+        // 被控端（0.8.21 起）只用 WebSocket、不先协商：直接 GET /hubs/agent 升级，设备令牌在 Authorization 头上（和 AgentService 一样）
+        await using var hub = new HubConnectionBuilder()
+            .WithUrl(new Uri(x.App.Server.BaseAddress, "hubs/agent"), o =>
+            {
+                o.Transports = HttpTransportType.WebSockets;
+                o.SkipNegotiation = true;
+                o.WebSocketFactory = async (context, ct) =>
+                {
+                    var client = x.App.Server.CreateWebSocketClient();
+                    client.ConfigureRequest = r => r.Headers.Authorization = $"Bearer {agent.Token}";
+                    return await client.ConnectAsync(context.Uri, ct);
+                };
+            })
+            .AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new JsonStringEnumConverter()))
+            .Build();
+        await hub.StartAsync();
+        await EventuallyAsync(() => x.App.Services.GetRequiredService<AgentRegistry>().IsOnline(agent.DeviceId), "Agent 在线");
+        await hub.InvokeAsync(AgentHubEvents.Report, new
+        {
+            version = "0.8.21", os = "Windows 11", screens = new[] { new AgentScreen(1920, 1080, true) },
+        });
+        Assert.Equal("0.8.21", Assert.Single(await DevicesAsync(x.BobClient)).AgentVersion);
+
+        // 令牌不对、没带令牌：握手就回 401（被控端据此回到设备码登记，不会当成"WebSocket 被拒"去退到长轮询）
+        var forged = x.App.Server.CreateWebSocketClient();
+        forged.ConfigureRequest = r => r.Headers.Authorization = "Bearer not-a-device-token";
+        Assert.Contains("401", (await Assert.ThrowsAnyAsync<Exception>(() => forged.ConnectAsync(hubUri, default))).Message);
+        Assert.Contains("401", (await Assert.ThrowsAnyAsync<Exception>(() => x.App.Server.CreateWebSocketClient().ConnectAsync(hubUri, default))).Message);
+    }
+
     private static async Task SweepAsync(ApiFactory app, TimeSpan later)
     {
         using var scope = app.Services.CreateScope();

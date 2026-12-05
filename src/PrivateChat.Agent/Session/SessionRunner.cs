@@ -22,7 +22,8 @@ public sealed partial class SessionRunner : ISessionHost
     /// 这样门槛是 2000 kbps，和新网页一样（以前流畅档报 2500、清晰档 6000）。
     /// </summary>
     private const int LegacyReportedMaxKbps = 5000;
-    private static readonly TimeSpan ReconnectWindow = TimeSpan.FromSeconds(30);
+    /// <summary>数据通道断了以后最多重连这么久（0.8.21 起 90 秒：弱网上整段中断常有几十秒，服务器那边也等 90 秒，RemoteService.AgentAbsentTimeout）。</summary>
+    private static readonly TimeSpan ReconnectWindow = TimeSpan.FromSeconds(90);
 
     /// <summary>设成 off 就不用快速线路（画面和声音只走中继）。</summary>
     public const string RealtimeSwitchVariable = "PRIVATECHAT_AGENT_REALTIME";
@@ -46,6 +47,7 @@ public sealed partial class SessionRunner : ISessionHost
     private readonly ServerInfo _server;
     private readonly ServerApi _api;
     private readonly HttpMessageInvoker? _invoker;
+    private readonly HttpMessageInvoker _socketInvoker;
     private readonly InputController _input;
     private readonly IAgentUi _ui;
     /// <summary>服务模式才有（见 <see cref="ServiceSession"/>）；普通模式 null。</summary>
@@ -107,6 +109,9 @@ public sealed partial class SessionRunner : ISessionHost
         _server = server;
         _api = new ServerApi(server);
         _invoker = AgentTransport.CreateInvoker(new Uri(server.Url));
+        // 数据通道的 WebSocket：自带 TLS 时经 _invoker；系统 TLS 时经 SystemWebSocketInvoker（TCP 由我们建，设了 TCP_MAXRT，
+        // 断网 90 秒以内连接不被系统掐掉；服务器那边对这条连接的 Ping 超时也是 90 秒）
+        _socketInvoker = _invoker ?? AgentTransport.SystemWebSocketInvoker;
         _input = input;
         _ui = ui;
         _service = service;
@@ -204,7 +209,7 @@ public sealed partial class SessionRunner : ISessionHost
                 try
                 {
                     // 系统没有 TLS 1.3 时经程序自带的 TLS 1.3 连（_invoker 不为空）
-                    await socket.ConnectVia(_server.WebSocketUri($"/ws/remote/{Id}/agent"), _invoker, ct);
+                    await socket.ConnectVia(_server.WebSocketUri($"/ws/remote/{Id}/agent"), _socketInvoker, ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -217,7 +222,7 @@ public sealed partial class SessionRunner : ISessionHost
                     }
                     if (DateTime.UtcNow - lastUp > ReconnectWindow)
                     {
-                        _telemetry?.OnError("数据通道 30 秒都没连上，会话结束");
+                        _telemetry?.OnError("数据通道 90 秒都没连上，会话结束");
                         Finish("连不上服务器");
                         return;
                     }
