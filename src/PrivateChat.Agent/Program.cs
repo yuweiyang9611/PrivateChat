@@ -280,6 +280,8 @@ internal static class Program
         using var firstRun = new FirstRunInstall(dataDir);
         using var tray = new TrayUi(dataDir);
         if (switchMessage is not null) tray.SwitchNotice(switchMessage);
+        // 升级后由旧版本启动的：告诉电脑前的人已经换好了（右下角小窗口，8 秒后自己关）。装成服务的由服务那边说
+        if (updatedFrom is not null) tray.ShowUpdate(new UpdateDisplay(AgentService.Version, UpdateDisplayStage.Done));
         tray.BindFirstRun(firstRun);
         tray.ServiceTookOver += () => { cts.Cancel(); tray.Exit(); };
         var agent = new AgentService(options, tray, new AgentHooks(Features: FirstRunInstall.Enabled

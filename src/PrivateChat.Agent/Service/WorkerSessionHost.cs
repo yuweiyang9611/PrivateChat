@@ -133,7 +133,7 @@ internal sealed partial class WorkerSessionHost(
                 Finish($"工作进程 {ConnectTimeout.TotalSeconds:0} 秒没连上（退出码 {process.ExitCode?.ToString() ?? "还在跑"}）");
                 return;
             }
-            var peer = new PipePeer(channel, HandleAsync, orderedNotification: "desktop");
+            var peer = new PipePeer(channel, HandleAsync, orderedNotifications: ["desktop"]);
             WorkerStart start;
             lock (_authority)
             {

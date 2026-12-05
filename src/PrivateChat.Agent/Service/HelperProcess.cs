@@ -12,7 +12,7 @@ namespace PrivateChat.Agent.Service;
 
 /// <summary>
 /// 界面进程（PrivateChat.Agent.exe --helper 管道名 服务进程号）：服务以登录用户的身份在控制台会话里起，跑的就是普通模式的托盘界面
-/// （<see cref="TrayUi"/>，服务模式：没有"退出"和"开机自启"）。服务通过管道叫它显示状态、设备码、同意窗口、红条，读写剪贴板；
+/// （<see cref="TrayUi"/>，服务模式：没有"退出"和"开机自启"）。服务通过管道叫它显示状态、设备码、同意窗口、红条、自动升级的"正在更新"，读写剪贴板；
 /// 它把"断开"、显示器变化报回去，"检查更新"叫服务去查（服务下载、核对签名、换版本，进度发回来显示）。
 /// "重新设置"要管理员：以管理员身份起 --configure（服务只认管理员给的服务器地址）。
 /// 管道断了（服务停了、升级、换了控制台会话）就退出，服务会再起。日志在 %LOCALAPPDATA%\PrivateChat\Agent\helper.log。
@@ -51,8 +51,9 @@ internal static partial class HelperProcess
             AgentLog.Error("连不上服务", ex);
             return 1;
         }
-        // 下载进度按收到的先后处理（别的通知各自排到线程池上，进度条会来回跳）
-        var peer = new PipePeer(channel, (cmd, message) => Handle(tray, cmd, message, tray.Exit), orderedNotification: ServiceUpdateCheck.Progress);
+        // 下载进度（手动检查的、自动升级的"正在更新"）按收到的先后处理（别的通知各自排到线程池上，进度条会来回跳）
+        var peer = new PipePeer(channel, (cmd, message) => Handle(tray, cmd, message, tray.Exit),
+            orderedNotifications: [ServiceUpdateCheck.Progress, UpdateDisplayMessage.Command]);
         tray.DisconnectRequested += () => _ = Notify("disconnect", null);
         tray.SetupRequested += Configure;
         tray.BindServiceUpdateCheck(ct => CheckUpdateAsync(peer, ct), CancellationToken.None);
@@ -121,6 +122,10 @@ internal static partial class HelperProcess
                 return [];
             case ServiceUpdateCheck.Progress:
                 if (ui is TrayUi updating && ServiceUpdateCheck.ReadProgress(message) is { } progress) updating.ReportServiceUpdate(progress);
+                return null;
+            case UpdateDisplayMessage.Command:
+                // 自动升级的"正在更新"小窗口（经接口调：无界面的什么都不做）；格式不对的不显示
+                if (UpdateDisplayMessage.Read(message) is { } display) ui.ShowUpdate(display);
                 return null;
             case "askConsent":
             {

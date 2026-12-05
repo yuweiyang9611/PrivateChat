@@ -41,17 +41,22 @@ internal static class ServiceUpdate
         AgentLog.Info($"新版本的发布签名有效：{signed}");
     }
 
-    /// <summary>新服务起来了：告诉在等的 --apply-update。</summary>
-    public static void SignalReady()
+    /// <summary>
+    /// 新服务起来了：告诉在等的 --apply-update。返回有没有在等的（true = 这次启动就是 --apply-update 换好文件后起的；
+    /// 换回旧版本时起的也是 true，要不要说"已更新"由 <see cref="ServiceRestartNotice"/> 再看版本）。
+    /// </summary>
+    public static bool SignalReady()
     {
         try
         {
-            if (EventWaitHandle.TryOpenExisting(ServicePaths.ReadyEvent, out var ready))
-                using (ready) ready.Set();
+            if (!EventWaitHandle.TryOpenExisting(ServicePaths.ReadyEvent, out var ready)) return false;
+            using (ready) ready.Set();
+            return true;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
         {
             AgentLog.Warn("更新使用的系统名称无法打开。");
+            return false;
         }
     }
 

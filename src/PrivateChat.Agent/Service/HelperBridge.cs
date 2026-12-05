@@ -13,6 +13,7 @@ namespace PrivateChat.Agent.Service;
 /// 服务这边的"界面"（<see cref="IAgentUi"/>）：服务在会话 0，自己没法显示任何东西，托盘、同意窗口、红条、设备码、剪贴板都转给
 /// 控制台会话里以登录用户身份跑的界面进程（<see cref="HelperProcess"/>）。界面进程由 <see cref="HelperSupervisor"/> 起、看着、掉了重起。
 /// - 状态类的（托盘状态、设备码、连不上的原因、红条）记下最后一次的，界面进程（重新）连上时补发——它晚到、重启过都不会漏；
+///   自动升级的"正在更新"也补发最后一条，但结束的那一步只给一次、太久以前的不给（见 <see cref="UpdateDisplayReplay"/>）；
 /// - 同意：只等选中的控制台会话里的界面进程，连上或重启也只用剩下的时间，请求取消时叫它收起窗口；
 /// - 设置：服务的服务器地址决定它装哪个版本（以 SYSTEM 运行），不能让普通用户改——这里不问界面进程，等管理员设置（<see cref="Setup"/>）。
 /// </summary>
@@ -52,7 +53,41 @@ internal sealed partial class HelperBridgeUi : IAgentUi
         if (_deviceCode.Code is not null) Notify("showDeviceCode", new JsonObject { ["code"] = _deviceCode.Code, ["server"] = _deviceCode.Server });
         if (_problem.Problem is not null) Notify("showConnectionProblem", new JsonObject { ["problem"] = PipePeer.With(_problem.Problem), ["server"] = _problem.Server });
         if (_banner is not null) Notify("showBanner", new JsonObject { ["request"] = PipePeer.With(_banner) });
+        lock (_updateGate)
+            if (_update.ForReplay(Environment.TickCount64) is { } update) SendUpdate(peer, update);
         ReplayNotice(session);
+    }
+
+    private readonly UpdateDisplayReplay _update = new();
+    private readonly Lock _updateGate = new();
+
+    /// <summary>
+    /// 自动升级到哪一步了（AgentService 在升级时调；新版本刚换上时 AgentServiceHost 调一次 Done）：发给连着的界面进程，
+    /// 记下最后一条，界面进程（重新）连上时补发。锁住"记下 + 交给管道"：和补发的那条不会前后颠倒（管道按交进去的先后写）。
+    /// </summary>
+    public void ShowUpdate(UpdateDisplay update)
+    {
+        lock (_updateGate)
+        {
+            _update.Record(update, Environment.TickCount64);
+            SendUpdate(Peer, update);
+        }
+    }
+
+    private void SendUpdate(PipePeer? peer, UpdateDisplay update)
+    {
+        if (peer is null) return;
+        _ = Send();
+
+        async Task Send()
+        {
+            try
+            {
+                await peer.NotifyAsync(UpdateDisplayMessage.Command, UpdateDisplayMessage.Body(update), CancellationToken.None);
+                _update.Delivered(update);
+            }
+            catch (Exception ex) { AgentLog.Warn($"发给界面进程失败（{UpdateDisplayMessage.Command}）：{ex.Message}"); }
+        }
     }
 
     private readonly ServiceUpdateCheck _updateCheck = new();

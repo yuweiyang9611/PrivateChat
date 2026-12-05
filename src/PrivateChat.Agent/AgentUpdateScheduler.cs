@@ -1,14 +1,18 @@
 using PrivateChat.Agent.Telemetry;
+using PrivateChat.Agent.Ui;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent;
 
-/// <summary>安排自动和手动更新。更新与服务交接互斥，安装前由宿主确认会话和登记已收尾。</summary>
+/// <summary>
+/// 安排自动和手动更新。更新与服务交接互斥，安装前由宿主确认会话和登记已收尾。
+/// showUpdate：自动升级的进度交给界面弹"正在更新"小窗口（IAgentUi.ShowUpdate）；手动检查不走这里。
+/// </summary>
 internal sealed class AgentUpdateScheduler(
     string dataDir, bool reportStatus, SemaphoreSlim updateGate, SemaphoreSlim settingsGate,
     Func<AgentConfig> currentConfig, Func<string?> restartReason, Func<bool> adoptionRejected, Func<bool> sessionActive,
     Func<string, CancellationToken, Action, CancellationToken, Task<bool>> installWhenIdle, Action<string, string, string>? applyUpdate,
-    ConnectionJournal? connectionLog = null)
+    ConnectionJournal? connectionLog = null, Action<UpdateDisplay>? showUpdate = null)
 {
     private readonly Updater _updater = new(dataDir, connectionLog);
     private readonly UpdateStatusReporter? _updateStatus = reportStatus ? new(dataDir) : null;
@@ -165,7 +169,11 @@ internal sealed class AgentUpdateScheduler(
                 active = CancellationTokenSource.CreateLinkedTokenSource(ct, settings);
             }
             finally { settingsGate.Release(); }
-            var trace = new UpdateCheckTrace(confirmInstall is null ? "auto" : "manual", Version, report, progress);
+            // 自动检查才弹"正在更新"小窗口（手动的有托盘自己的窗口，不弹第二个）；进程正在退出时不再弹
+            var autoDisplay = confirmInstall is null && showUpdate is { } show
+                ? new AutoUpdateDisplay(update => { if (!ct.IsCancellationRequested) show(update); })
+                : null;
+            var trace = new UpdateCheckTrace(confirmInstall is null ? "auto" : "manual", Version, report, progress, autoDisplay);
             trace.State("checking");
             try { return await CheckAndInstallAsync(server, settings, confirmInstall, active.Token, trace); }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested

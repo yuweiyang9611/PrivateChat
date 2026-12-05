@@ -7,11 +7,12 @@ namespace PrivateChat.Agent.Platform;
 /// 一条 <see cref="PipeChannel"/> 的两头对等：哪头都能发请求、发通知，也都处理对方发来的。
 /// - 请求：{"id":n,"cmd":"…",…} → 对方回 {"re":n,…}（处理出错回 {"re":n,"error":"…"}，调用方抛 <see cref="PipeCallException"/>）；
 /// - 通知：{"cmd":"…",…}，不等回。
-/// 收的循环只有一个（<see cref="RunAsync"/>）；收到的请求 / 通知各自在线程池上处理（处理慢的不挡后面的）。
+/// 收的循环只有一个（<see cref="RunAsync"/>）；收到的请求 / 通知各自在线程池上处理（处理慢的不挡后面的），
+/// 只有 orderedNotifications 里的那几种通知在收的循环里按收到的先后一条条处理（进度条之类，排到线程池上会来回跳；这几种之间也保持先后）。
 /// 管道断了：<see cref="RunAsync"/> 返回，所有还在等回答的调用抛 IOException。
 /// 消息正文用 System.Text.Json 的 Web 默认设置（驼峰、枚举按字符串），<see cref="Body{T}"/> / <see cref="With{T}"/> 在类型和 JSON 之间转。
 /// </summary>
-internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Task<JsonObject?>> handler, string? orderedNotification = null)
+internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Task<JsonObject?>> handler, string[]? orderedNotifications = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -44,7 +45,7 @@ internal sealed class PipePeer(PipeChannel channel, Func<string, JsonObject, Tas
                 }
                 if (message["cmd"]?.GetValue<string>() is not { } cmd) continue;
                 var id = message["id"]?.GetValue<int>();
-                if (id is null && cmd == orderedNotification) await DispatchAsync(cmd, null, message, ct);
+                if (id is null && orderedNotifications?.Contains(cmd) == true) await DispatchAsync(cmd, null, message, ct);
                 else _ = Task.Run(() => DispatchAsync(cmd, id, message, ct), CancellationToken.None);
             }
         }

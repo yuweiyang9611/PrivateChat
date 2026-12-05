@@ -410,13 +410,16 @@ internal static partial class Installer
     /// <summary>
     /// 服务每次启动时调：「设置 → 应用」里显示的版本号和大小跟上现在的程序（自动升级换了版本后，不然一直是安装时的版本）。
     /// 放在新版本的服务里做，不放在换版本的进程（旧版本的代码）里：2026-11-26 虚拟机里放在后者时没改成，原因没查清。出错只记日志。
+    /// 返回改之前登记的版本（读不到是 null）：服务拿它判断这次是不是刚升级上来（见 <see cref="ServiceRestartNotice"/>）。
     /// </summary>
-    public static void RecordVersion(string version, string exe)
+    public static string? RecordVersion(string version, string exe)
     {
+        string? previous = null;
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(UninstallKey, writable: true);
-            if (key is null || key.GetValue("DisplayVersion") as string == version) return;
+            previous = key?.GetValue("DisplayVersion") as string;
+            if (key is null || previous == version) return previous;
             key.SetValue("DisplayVersion", version);
             key.SetValue("EstimatedSize", (int)(new FileInfo(exe).Length / 1024), RegistryValueKind.DWord);
             AgentLog.Info($"「设置 → 应用」里的版本号改成了 {version}");
@@ -425,6 +428,7 @@ internal static partial class Installer
         {
             AgentLog.Warn($"「设置 → 应用」里的版本号没改成：{ex.Message}");
         }
+        return previous;
     }
 
     private static string Uninstall()

@@ -39,6 +39,9 @@ public interface IAgentUi
     /// <summary>屏幕顶部的红条"正在被 XX 远程控制 [断开]"（null 收起）。</summary>
     void ShowBanner(AgentSessionRequest? request);
 
+    /// <summary>自动升级的进度（被控端自己弹"正在更新"小窗口）。默认不显示：无界面运行、工作进程用不着。</summary>
+    void ShowUpdate(UpdateDisplay update) { }
+
     Task<string?> ReadClipboardAsync();
     Task WriteClipboardAsync(string text);
 

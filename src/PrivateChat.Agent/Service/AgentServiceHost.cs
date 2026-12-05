@@ -77,7 +77,8 @@ internal static class AgentServiceHost
             }
             if (dev is null) AgentLog.Init(logDir, console: false, fileName: "service.log");
             AgentLog.Info($"PrivateChat Agent {AgentService.Version} 服务启动{(dev is null ? "" : "（开发模式，不是真的服务）")}，数据目录 {dataDir}");
-            if (dev is null) Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!);
+            // 改之前登记的版本：下面看这次是不是刚升级上来
+            var previousVersion = dev is null ? Installer.RecordVersion(AgentService.Version, Environment.ProcessPath!) : null;
             if (dev is null) ServiceFixups.Apply();
             var settings = new SecureDesktopSettings(dev);
             var bridge = new HelperBridgeUi { DataDir = dataDir };
@@ -123,7 +124,12 @@ internal static class AgentServiceHost
             if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) _ = bridge.AdminSetup(dev.Server);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             agent.RestartRequested += stop.Cancel; // 新版本由 --apply-update 换上、重启服务：这个进程结束
-            ServiceUpdate.SignalReady();
+            // --apply-update 刚把这个版本换上（换回旧版本的不算）：界面进程连上后告诉电脑前的人"已更新到 X"（记在 bridge 里，连上时补发）
+            if (ServiceRestartNotice.JustUpdated(ServiceUpdate.SignalReady(), previousVersion, AgentService.Version))
+            {
+                AgentLog.Info($"刚从 {previousVersion} 升级到 {AgentService.Version}，界面进程连上后告诉电脑前的人");
+                bridge.ShowUpdate(new UpdateDisplay(AgentService.Version, UpdateDisplayStage.Done));
+            }
             agent.NotifyDeviceChanged(agent.PairedDeviceId);
             var run = agent.RunAsync(stop.Token);
             // 界面进程最后才停：结束远程时还要它锁屏、留话

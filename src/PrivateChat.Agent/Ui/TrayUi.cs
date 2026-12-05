@@ -157,6 +157,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
     public void Exit() => Ui(() =>
     {
         _updateForm?.Close();
+        _autoUpdateForm?.Close();
         _tray.Visible = false;
         Context.ExitThread();
     });
@@ -194,8 +195,8 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
             _ => detail,
         };
         _status.Text = text;
-        var tip = $"PrivateChat 远程协助：{text}";
-        _tray.Text = tip.Length > 63 ? tip[..63] : tip;
+        _stateTip = $"PrivateChat 远程协助：{text}";
+        RefreshTip();
         _disconnect.Visible = state == AgentState.InSession;
         _codeForm?.SetStatus(state == AgentState.Registering ? detail : "");
     });
@@ -288,6 +289,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
     public void Dispose()
     {
         _updateForm?.Close();
+        _autoUpdateForm?.Close();
         _hotkey?.Dispose();
         _tray.Dispose();
         foreach (var icon in _icons.Values) icon.Dispose();

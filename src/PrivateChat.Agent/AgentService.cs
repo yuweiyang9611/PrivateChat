@@ -112,7 +112,8 @@ public sealed partial class AgentService
         }
         _updates = new AgentUpdateScheduler(options.DataDir, telemetryEnabled, _updateGate, _gate, () => _config,
             () => _updating ? (RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。") : null,
-            () => AdoptionRejected, () => InSession, InstallUpdateWhenIdleAsync, hooks.ApplyUpdate, _connectionLog);
+            () => AdoptionRejected, () => InSession, InstallUpdateWhenIdleAsync, hooks.ApplyUpdate, _connectionLog,
+            update => _ui.ShowUpdate(update)); // 自动升级的进度：托盘弹"正在更新"小窗口（服务模式下 HelperBridgeUi 转给登录用户的托盘）
         if (telemetryEnabled)
             _telemetry = new HardwareTelemetry(options.DataDir, () => _runner is not null, _updates.FirstCheck, hooks.Telemetry);
         else
