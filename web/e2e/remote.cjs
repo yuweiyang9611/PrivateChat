@@ -339,12 +339,13 @@ async function moveOnCanvas(page, fx, fy) {
     const all = [...tls.seen.requests, ...tls.seen.upgrades]
     const paths = {
       code: tls.seen.requests.some((r) => r.path === '/api/auth/device/code'),
-      negotiate: tls.seen.requests.some((r) => r.path === '/hubs/agent/negotiate'),
+      // 0.8.21 起被控端的 hub 默认跳过 negotiate、直接连 WebSocket（只在 WebSocket 被明确拒绝后的那一次才 negotiate）：不再要求有 negotiate
       consent: tls.seen.requests.some((r) => /^\/api\/remote\/sessions\/[^/]+\/consent$/.test(r.path)),
       hub: tls.seen.upgrades.some((u) => u.path === '/hubs/agent'),
+      skippedNegotiate: !tls.seen.requests.some((r) => r.path === '/hubs/agent/negotiate'),
       video: tls.seen.upgrades.some((u) => u.path.startsWith('/ws/remote/')),
     }
-    check('申请设备码、长连接、同意、远程画面通道都经过 TLS 入口，而且全是 TLS 1.3（入口只收后量子 X25519MLKEM768）',
+    check('申请设备码、长连接（直接 WebSocket，不 negotiate）、同意、远程画面通道都经过 TLS 入口，而且全是 TLS 1.3（入口只收后量子 X25519MLKEM768）',
       Object.values(paths).every(Boolean) && all.length > 0 && all.every((x) => x.tls === 'TLSv1.3'),
       { ...paths, versions: [...new Set(all.map((x) => x.tls))], hosts: [...new Set(all.map((x) => x.host))] })
   }
@@ -972,7 +973,7 @@ async function moveOnCanvas(page, fx, fy) {
   await card.locator('[data-testid=device-view]').click()
   await admin.waitForURL(/\/remote\//)
   const viewStreaming = await until(async () => (await admin.locator('[data-testid=remote-stats]').textContent().catch(() => '')).includes('fps'), 20000)
-  check('只看模式也能看到画面', !!viewStreaming)
+  check('只看模式也能看到画面', !!viewStreaming, viewStreaming ? undefined : agent.out.slice(videoMark).slice(-2500))
   const before3 = inputs(agent).length
   await moveOnCanvas(admin, 0.3, 0.3)
   await admin.mouse.down()

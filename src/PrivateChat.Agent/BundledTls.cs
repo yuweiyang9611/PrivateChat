@@ -138,8 +138,12 @@ public static class AgentTransport
 
     // ---- REST 和升级下载共用的长连接 ----
 
-    /// <summary>池子里的连接空闲多久关掉：两分钟内的下一个请求（遥测、连接记录、同意应答……）不用重新握手。</summary>
-    internal static readonly TimeSpan PooledIdle = TimeSpan.FromMinutes(2);
+    /// <summary>
+    /// 池子里的连接空闲多久关掉：一阵子里接连的请求（连上时的状态、遥测、清单……）不用重新握手；隔得久的照旧新建。
+    /// 不能长：服务器 / 代理 / 运营商的 NAT 空闲一阵就会关掉或悄悄丢掉连接（测试入口 5 秒、不少 NAT 几分钟），
+    /// 拿到这种连接的请求会失败或卡住。30 秒以内的才复用，快速失败的再由 <see cref="StaleConnectionRetryHandler"/> 换新连接重发一次。
+    /// </summary>
+    internal static readonly TimeSpan PooledIdle = TimeSpan.FromSeconds(30);
     /// <summary>一条连接最多用多久就换新的：服务器换了 IP（DNS）、系统代理改了，最迟这么久以后跟上。正在传的请求不受影响，传完才换。</summary>
     internal static readonly TimeSpan PooledLifetime = TimeSpan.FromMinutes(10);
     /// <summary>
@@ -181,7 +185,7 @@ public static class AgentTransport
             if (Shared.TryGetValue(origin, out var current) && current.Key == key) return current.Handler;
             // 换下来的旧处理器不 Dispose：别处可能还有请求在用它（正在下的安装包、会话里的 ServerApi）。
             // 它池子里的连接空闲两分钟后自己关掉，之后整个处理器跟着被回收。服务器地址变了是另一个 origin，旧的同样这样放着。
-            var handler = CreateHandler(server, Pooled);
+            HttpMessageHandler handler = new StaleConnectionRetryHandler(CreateHandler(server, Pooled));
             Shared[origin] = (key, handler);
             return handler;
         }
