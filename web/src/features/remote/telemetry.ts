@@ -297,3 +297,39 @@ export interface ViewerNetworkTelemetry {
   changes?: number | null
   offline?: number | null
 }
+
+/**
+ * 一台电脑的连接记录里的一条。source = 'server'：服务器自己记的（online / offline）；'agent'：被控端事后补传的
+ * （connect / disconnect / update）。at 是事发时间（被控端的事件用它自己的钟），receivedAt 是服务器存下的时间。
+ * outcome / stage / error 的取值见 connectionLog.ts；新版本可能多出认不得的值，所以都按字符串收。
+ */
+export interface ConnectionEventDto {
+  source: 'server' | 'agent' | (string & {})
+  kind: 'online' | 'offline' | 'connect' | 'disconnect' | 'update' | (string & {})
+  at: string
+  receivedAt: string
+  outcome: string
+  stage: string | null
+  error: string | null
+  /** SocketError 名、HTTP 状态码或异常类型名 */
+  code: string | null
+  /** offline / disconnect：这次连了多久；connect：这次尝试花了多久；update：下载花了多久 */
+  durationMs: number | null
+  bytes: number | null
+  totalBytes: number | null
+  /** 'bundled'（内置 TLS）/ 'system'（Windows 的 TLS） */
+  transport: string | null
+  /** 第几次重连；0 = 不是重连 */
+  attempt: number | null
+  agentVersion: string | null
+  /** 连续几次一样的事合成了一条（现在只有被控端的连接失败）：一共几次；没有或 1 = 就一次 */
+  count?: number | null
+  /** 合并的条目里最后一次的事发时间（at 是第一次） */
+  lastAt?: string | null
+}
+
+/** GET /api/telemetry/devices/{deviceId}/connections：新的在前 */
+export interface DeviceConnectionLogDto {
+  deviceId: string
+  events: ConnectionEventDto[]
+}

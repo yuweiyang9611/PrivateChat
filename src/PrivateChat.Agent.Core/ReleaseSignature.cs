@@ -116,6 +116,35 @@ internal static class ReleaseSignature
         return signed;
     }
 
+    /// <summary>
+    /// 只读出签名里写的版本号：不核对签名、不算哈希，几十 MB 的文件也只读末尾几十字节。
+    /// 只能拿来显示、决定要不要问人（双击新版本时看装好的系统服务是哪一版）；装不装照旧靠 <see cref="Verify(Stream)"/>，
+    /// 安装程序会核对它自己拷进 Program Files 的那一份。
+    /// </summary>
+    public static string PeekVersion(Stream file)
+    {
+        var length = file.Length;
+        if (length < MagicBytes) throw new ReleaseSignatureException("没有发布签名（文件太短）");
+        var magic = Encoding.ASCII.GetString(ReadAt(file, length - MagicBytes, MagicBytes));
+        var footerLength = magic switch
+        {
+            MagicV2 => V2Footer,
+            MagicV1 => V1Footer,
+            _ => throw new ReleaseSignatureException("没有发布签名"),
+        };
+        if (length < footerLength) throw new ReleaseSignatureException("没有发布签名（文件太短）");
+        var footer = ReadAt(file, length - footerLength, footerLength);
+        var versionLength = BinaryPrimitives.ReadUInt16LittleEndian(footer.AsSpan(0, 2));
+        long signatures = magic == MagicV2
+            ? BinaryPrimitives.ReadUInt16LittleEndian(footer.AsSpan(2, 2)) + BinaryPrimitives.ReadUInt16LittleEndian(footer.AsSpan(4, 2))
+            : EcdsaSignatureBytes;
+        var trailer = versionLength + signatures + footerLength;
+        if (versionLength is 0 or > MaxVersionBytes || trailer > length) throw new ReleaseSignatureException("发布签名坏了");
+        var bytes = ReadAt(file, length - trailer, versionLength);
+        try { return new UTF8Encoding(false, true).GetString(bytes); }
+        catch (DecoderFallbackException) { throw new ReleaseSignatureException("发布签名坏了（版本号不是 UTF-8）"); }
+    }
+
     private static Signed VerifyCore(Stream file, TestKeys? extra, bool acceptLegacyV1)
     {
         var length = file.Length;

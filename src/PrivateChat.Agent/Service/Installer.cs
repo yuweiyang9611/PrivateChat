@@ -527,6 +527,7 @@ internal static partial class Installer
         private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, Height = 150, Width = 520, ScrollBars = ScrollBars.Vertical };
         private readonly Button _install = new() { Text = "安装", AutoSize = true };
         private bool _installing;
+        private bool _focusInstall;
         public int ExitCode { get; private set; } = InstallerExit.Cancelled;
 
         public InstallForm(FileStream source, string? setup)
@@ -557,13 +558,31 @@ internal static partial class Installer
             {
                 approved = null;
                 _install.Enabled = true;
+                _install.Text = "安装";
+                _focusInstall = false;
                 if (_setup.Text.Trim().Length == 0)
                 {
                     // 不填配置串 = 只换程序：原来配好了对的说一句会留着；查不出来就和以前一样什么都不说
                     try
                     {
                         var installed = InstalledService.Capture();
-                        endpoint.Text = HandoverApproval.UpgradeText(CarriedConfig(InstallTransaction.Read(), installed), installed.Registered);
+                        var carried = CarriedConfig(InstallTransaction.Read(), installed);
+                        endpoint.Text = HandoverApproval.UpgradeText(carried, installed.Registered);
+                        // 已经装着服务：双击新版本时问过"要升级吗"开的就是这个窗口。按钮、说明按实际情况说：
+                        // 比装好的新才叫"升级"、焦点才放在它上面（回车就装）；一样新是重新安装，更旧要明说是降级；查不到原来的配对要明说
+                        if (installed.Registered)
+                        {
+                            var from = InstalledService.Version();
+                            var newer = from is not null && UpdateManifest.IsNewer(AgentService.Version, from);
+                            var older = from is not null && UpdateManifest.IsNewer(from, AgentService.Version);
+                            var kept = HandoverApproval.KeptAfterInstall(carried, true, null);
+                            _install.Text = newer ? "升级" : older ? "换成旧版本" : "重新安装";
+                            var lines = new List<string> { $"现在装的版本：{from ?? "查不出来"}，这个程序：{AgentService.Version}。" };
+                            if (older) lines.Add("注意：这个程序比装好的旧，装上就是降级。");
+                            lines.Add(kept ? endpoint.Text : "注意：查不到原来的配对，装完可能要在网页上重新添加这台电脑。");
+                            endpoint.Text = string.Join("\r\n", lines);
+                            _focusInstall = newer && kept;
+                        }
                     }
                     catch (Exception) { endpoint.Text = ""; }
                     return;
@@ -593,7 +612,8 @@ internal static partial class Installer
             Controls.Add(column);
             CancelButton = cancel;
             cancel.Click += (_, _) => Close();
-            Shown += (_, _) => cancel.Focus();
+            // 比装好的新、原来的配对也查得到时，焦点放在"升级"上（问过一次了，回车就行）；别的情况还是先停在"取消"
+            Shown += (_, _) => (_focusInstall ? _install : cancel).Focus();
             FormClosing += (_, e) => { if (_installing) e.Cancel = true; };
             _install.Click += async (_, _) =>
             {

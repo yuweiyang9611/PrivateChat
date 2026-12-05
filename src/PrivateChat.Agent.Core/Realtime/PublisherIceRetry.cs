@@ -2,25 +2,55 @@ using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent.Realtime;
 
-/// <summary>同一控制端的一轮接通中，若普通 ICE 检查超时，允许下一次明确使用已配置的 TURN 一次。</summary>
+/// <summary>
+/// 同一控制端的一轮接通中，若普通 ICE 检查超时，允许下一次明确使用已配置的 TURN 一次。
+/// 2026-12-05 起记住"直连不通、只走 TURN 才接通"：弱网上的电脑（直连 Cloudflare 的 UDP 走不通）以前每次接通、
+/// 每次断了重连都先白等 6 秒直连超时再改走 TURN，接通一次要 13 秒左右。现在这次会话里只走 TURN 接通过、或者服务器按上次远程的遥测
+/// 提示（<see cref="RemoteRealtimeInfo.PreferRelay"/>），就先只走 TURN；先走 TURN 也超时了，再试一次直连。
+/// </summary>
 internal sealed class PublisherIceRetry
 {
-    private enum RetryState { Normal, RelayNext, RelayTried }
+    private enum RetryState { Normal, RelayNext, RelayTried, RelayFirst, DirectNext }
     private RetryState _state;
+    private bool _relayWorked;
 
+    /// <summary>一轮接通结束（停了快速线路、换了控制端）：从头来。记着的"只走 TURN 才接通"不清。</summary>
     public void Reset() => _state = RetryState.Normal;
 
-    public bool TakeRelayOnly(IReadOnlyList<RemoteIceServer> servers)
+    /// <summary>接通了：记住这次是不是只走 TURN 接通的，之后断了重连按它先试。</summary>
+    public void Connected(bool relayOnly)
     {
-        if (_state != RetryState.RelayNext) return false;
+        _relayWorked = relayOnly;
+        _state = RetryState.Normal;
+    }
+
+    /// <summary>这次只走 TURN 吗。preferRelay：服务器按这台电脑上次远程的遥测提示的（上次直连不通、只走 TURN 才接通）。</summary>
+    public bool TakeRelayOnly(IReadOnlyList<RemoteIceServer> servers, bool preferRelay = false)
+    {
         var hasTurn = HasTurn(servers);
-        _state = hasTurn ? RetryState.RelayTried : RetryState.Normal;
-        return hasTurn;
+        // 上一次先走 TURN，没接通也不是 ICE 超时（比如发布出错）：照常从头判断
+        if (_state == RetryState.RelayFirst) _state = RetryState.Normal;
+        switch (_state)
+        {
+            case RetryState.RelayNext:
+                _state = hasTurn ? RetryState.RelayTried : RetryState.Normal;
+                return hasTurn;
+            case RetryState.DirectNext:
+                // 先走 TURN 超时了：直连再试一次，之后这一轮不再来回换
+                _state = RetryState.RelayTried;
+                return false;
+            case RetryState.Normal when hasTurn && (_relayWorked || preferRelay):
+                _state = RetryState.RelayFirst;
+                return true;
+            default:
+                return false;
+        }
     }
 
     public void IceTimedOut(IReadOnlyList<RemoteIceServer> servers)
     {
         if (_state == RetryState.Normal && HasTurn(servers)) _state = RetryState.RelayNext;
+        else if (_state == RetryState.RelayFirst) _state = RetryState.DirectNext;
     }
 
     /// <summary>直连尝试时不必等慢的 TURN 收集满 1.5 秒；ICE 超时改走仅 TURN 重试时再给足收集时间。</summary>

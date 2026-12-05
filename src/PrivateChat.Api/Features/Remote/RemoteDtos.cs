@@ -103,6 +103,12 @@ public sealed record DeviceTelemetryDto(Guid DeviceId, string DeviceName, DateTi
 public sealed record RecentUpdateDto(DateTimeOffset CheckedAt, DateTimeOffset ReceivedAt, string Source, string CurrentVersion,
     string? TargetVersion, string State, int ElapsedMs, string? FailureStage, string? ErrorCode, DateTimeOffset? ConfirmedAt);
 
+/// <summary>管理员看的连接记录（GET /api/telemetry/devices/{deviceId}/connections），新的在前。Source："agent"（被控端补报的）/ "server"（服务器自己记的上线 online / 下线 offline）。</summary>
+public sealed record DeviceConnectionLogDto(Guid DeviceId, IReadOnlyList<ConnectionEventDto> Events);
+public sealed record ConnectionEventDto(string Source, string Kind, DateTimeOffset At, DateTimeOffset ReceivedAt, string Outcome, string? Stage, string? Error,
+    string? Code, int? DurationMs, long? Bytes, long? TotalBytes, string? Transport, int? Attempt, string? AgentVersion,
+    int? Count = null, DateTimeOffset? LastAt = null);
+
 /// <summary>一次远程：会话本身的记录（谁、何时、怎么结束的），加上被控端、控制端各自报的汇总（哪边没报过就是空）。</summary>
 public sealed record SessionTelemetryDto(Guid SessionId, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? EndReason, RemoteSessionMode Mode, string ControllerName,
     DateTimeOffset UpdatedAt, AgentSessionTelemetry? Agent, ViewerSessionTelemetry? Viewer);

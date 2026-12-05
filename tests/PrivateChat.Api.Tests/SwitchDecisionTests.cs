@@ -17,6 +17,27 @@ public sealed class SwitchDecisionTests
         Assert.Equal(reason, SwitchDecision.Refusal(taken, leaving));
 
     [Theory]
+    [InlineData("0.8.20", "0.8.15", true)]
+    [InlineData("0.8.20", "0.8.19.1", true)]
+    [InlineData("0.8.20", "0.8.20", false)]
+    [InlineData("0.8.20", "0.8.21", false)]
+    [InlineData("0.8.20", null, false)]
+    [InlineData("0.8.20", "不是版本", false)]
+    public void Upgrade_is_offered_only_when_the_opened_program_is_newer(string running, string? installed, bool offered)
+    {
+        var prompt = SwitchDecision.UpgradePrompt(running, installed, stopped: false);
+        Assert.Equal(offered, prompt is not null);
+        if (prompt is null) return;
+        Assert.Contains($"版本是 {installed}；", prompt);
+        Assert.Contains($"升级到 {running}", prompt);
+        Assert.Contains("安装窗口里会写明", prompt);
+    }
+
+    [Fact]
+    public void Upgrade_prompt_says_when_the_service_is_stopped() =>
+        Assert.Contains("（现在没有在运行）", SwitchDecision.UpgradePrompt("0.8.20", "0.8.15", stopped: true));
+
+    [Theory]
     [InlineData(true, true, "adopt")]
     [InlineData(true, false, "setup")]
     [InlineData(false, false, "setup")]

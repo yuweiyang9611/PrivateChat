@@ -7,9 +7,10 @@ namespace PrivateChat.Agent;
 internal sealed class AgentUpdateScheduler(
     string dataDir, bool reportStatus, SemaphoreSlim updateGate, SemaphoreSlim settingsGate,
     Func<AgentConfig> currentConfig, Func<string?> restartReason, Func<bool> adoptionRejected, Func<bool> sessionActive,
-    Func<string, CancellationToken, Action, CancellationToken, Task<bool>> installWhenIdle, Action<string, string, string>? applyUpdate)
+    Func<string, CancellationToken, Action, CancellationToken, Task<bool>> installWhenIdle, Action<string, string, string>? applyUpdate,
+    ConnectionJournal? connectionLog = null)
 {
-    private readonly Updater _updater = new(dataDir);
+    private readonly Updater _updater = new(dataDir, connectionLog);
     private readonly UpdateStatusReporter? _updateStatus = reportStatus ? new(dataDir) : null;
     private readonly SemaphoreSlim _updateSignal = new(0, 1);
     private readonly TaskCompletionSource _firstUpdateCheck = new(TaskCreationOptions.RunContinuationsAsynchronously);

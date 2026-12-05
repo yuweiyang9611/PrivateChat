@@ -29,6 +29,36 @@ internal sealed class InstalledService
             EnvironmentValues = key.GetValue("Environment") as string[], Recovery = ServiceControl.ReadRecovery(Name) };
     }
 
+    /// <summary>
+    /// 装好的系统服务是哪一版（只用来显示、决定要不要问"升级吗"）：先看程序文件末尾签名里写的版本号（只读末尾几十字节、不核对，
+    /// 普通用户也能读，Program Files 里给了 BU 读和执行），读不了再看「设置 → 应用」登记的版本（服务每次启动时会更新它）。
+    /// 打开文件时允许别人改名删除：服务的自动升级这时可能正要把这个 exe 改名换掉，不能因为这里开着就让它失败。
+    /// 查不到、没装服务、出了任何错都返回 null（调用的地方当"看不出版本"，照旧说装成了系统服务）。
+    /// </summary>
+    internal static string? Version()
+    {
+        try
+        {
+            if (!File.Exists(ServicePaths.ProgramExe)) return null;
+            try
+            {
+                using var file = new FileStream(ServicePaths.ProgramExe, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                return ReleaseSignature.PeekVersion(file);
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Info($"读不出装好的程序签名里的版本（{ex.GetType().Name}），改看登记的版本");
+            }
+            using var key = Registry.LocalMachine.OpenSubKey(Installer.UninstallKey);
+            return key?.GetValue("DisplayVersion") as string;
+        }
+        catch (Exception ex)
+        {
+            AgentLog.Info($"查不到装好的系统服务的版本（{ex.GetType().Name}）");
+            return null;
+        }
+    }
+
     internal void Stop(Action? beforeStop = null)
     {
         if (Busy(updaterOnly: true)) throw new IOException("服务正在自动更新，请等更新完成后再试。");

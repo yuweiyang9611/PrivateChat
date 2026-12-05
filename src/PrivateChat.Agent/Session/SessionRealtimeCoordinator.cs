@@ -233,7 +233,7 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
             lock (_lineGate)
             {
                 if (_openingLine != attempt) return;
-                relayOnly = _iceRetry.TakeRelayOnly(servers);
+                relayOnly = _iceRetry.TakeRelayOnly(servers, info.PreferRelay);
                 attempt.Telemetry?.Enter(SessionTelemetry.PublisherStage.Gather, relayOnly);
             }
             stage = "收集本地候选";
@@ -303,7 +303,7 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
                 publisher.StateChanged += state => OnLineState(line, state);
                 attempt.Finish(SessionTelemetry.PublisherOutcome.Connected);
                 _openingLine = null;
-                _iceRetry.Reset();
+                _iceRetry.Connected(relayOnly); // 记住是不是只走 TURN 才接通：断了重连按它先试
                 _lineGeneration = (_lineGeneration + 1) & 0xFF;
                 _line = line;
                 sendTransport(RemoteTransportState.Realtime, _lineGeneration, "");

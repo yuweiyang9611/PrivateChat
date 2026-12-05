@@ -326,6 +326,41 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
         if (!Headless) FrontMessage.Show(text);
     }
 
+    /// <summary>
+    /// 双击时电脑上已经是系统服务：这个程序比装好的新，就问要不要升级（是 → 以管理员身份开安装窗口，不填配置串 = 只换程序、配对保留）；
+    /// 不比它新、看不出装的是哪一版、无界面 / 开发测试目录，照旧说"已经装成系统服务了"。
+    /// </summary>
+    private void TellInstalled(bool stopped)
+    {
+        var installed = Headless || DevDirectory is not null ? null : InstalledService.Version();
+        if (SwitchDecision.UpgradePrompt(AgentService.Version, installed, stopped) is not { } prompt)
+        {
+            Tell(SwitchDecision.InstalledText(stopped));
+            return;
+        }
+        AgentLog.Info($"双击的程序 {AgentService.Version} 比装好的系统服务 {installed} 新，问要不要升级");
+        if (FrontMessage.Show(prompt, buttons: MessageBoxButtons.YesNo, icon: MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            AgentLog.Info("没有升级系统服务");
+            return;
+        }
+        try
+        {
+            var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
+            start.ArgumentList.Add("--install");
+            using var installer = Process.Start(start);
+            AgentLog.Info("已打开安装窗口升级系统服务");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            Tell(SwitchDecision.UpgradeNeedsAdmin);
+        }
+        catch (Exception ex)
+        {
+            Tell($"没能打开安装窗口：{ex.Message}");
+        }
+    }
+
     private void Relaunch(int code)
     {
         var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
@@ -430,8 +465,8 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                             return true; // 提权的那一方已经说了结果（或者没答应恢复）
                         case UnclaimedStart.Recover: Tell(SwitchDecision.UnfinishedInstall); break;
                         case UnclaimedStart.InProgress: Tell(SwitchDecision.InstallInProgress); break;
-                        case UnclaimedStart.InstalledStopped: Tell(SwitchDecision.InstalledText(stopped: true)); break;
-                        default: Tell(SwitchDecision.InstalledText(stopped: false)); break;
+                        case UnclaimedStart.InstalledStopped: TellInstalled(stopped: true); break;
+                        default: TellInstalled(stopped: false); break;
                     }
                     return true;
                 }
@@ -441,7 +476,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                 if (outcome == InstallerExit.Ok && CanClean(marker))
                 {
                     Cleanup(marker);
-                    if (!autostart) Tell(SwitchDecision.InstalledText(ServiceStopped()));
+                    if (!autostart) TellInstalled(ServiceStopped());
                     return true;
                 }
                 if (!ActiveReservation(marker))
@@ -466,7 +501,7 @@ internal sealed class SwitchCoordinator(string directory, string[] arguments, Ag
                         if (DevDirectory is null && registered == true && !ServiceSwitch.Pending() && outcome is > 0)
                         {
                             File.Delete(Marker);
-                            if (!autostart) Tell(SwitchDecision.InstalledText(ServiceStopped()));
+                            if (!autostart) TellInstalled(ServiceStopped());
                         }
                         return true;
                     }

@@ -106,6 +106,33 @@ public class AgentReleaseSignatureTests
 
     private static byte[] Payload(int size = 10_000) => RandomNumberGenerator.GetBytes(size);
 
+    // ---- 只读版本号（双击新版本时看装好的系统服务是哪一版） ----
+
+    [Fact]
+    public void Peek_reads_the_version_of_both_formats_without_verifying()
+    {
+        using var v2 = new MemoryStream(SignV2(Payload(), "0.8.20"));
+        Assert.Equal("0.8.20", ReleaseSignature.PeekVersion(v2));
+        using var v1 = new MemoryStream(SignV1(Payload(), "0.8.15", Primary.Ecdsa));
+        Assert.Equal("0.8.15", ReleaseSignature.PeekVersion(v1));
+        // 不核对：签名坏了也照样读得出写的版本号（所以只能拿来显示和决定问不问）
+        var broken = SignV1(Payload(), "0.8.14", Primary.Ecdsa);
+        broken[0] ^= 1;
+        using var tampered = new MemoryStream(broken);
+        Assert.Equal("0.8.14", ReleaseSignature.PeekVersion(tampered));
+    }
+
+    [Fact]
+    public void Peek_refuses_files_without_a_readable_signature()
+    {
+        using var plain = new MemoryStream(Payload());
+        Assert.Throws<ReleaseSignatureException>(() => ReleaseSignature.PeekVersion(plain));
+        var tooLong = TrailerV1(Payload(10), "0.8.20", new byte[64]);
+        BitConverter.TryWriteBytes(tooLong.AsSpan(tooLong.Length - 12, 2), (ushort)60_000);
+        using var bad = new MemoryStream(tooLong);
+        Assert.Throws<ReleaseSignatureException>(() => ReleaseSignature.PeekVersion(bad));
+    }
+
     // ---- 第 2 版：ECDSA + ML-DSA ----
 
     [Fact]

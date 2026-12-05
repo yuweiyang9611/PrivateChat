@@ -3,6 +3,22 @@ namespace PrivateChat.Agent.Ui;
 public sealed partial class TrayUi
 {
     private UpdateForm? _updateForm;
+    private IProgress<UpdateProgress>? _serviceProgress;
+
+    /// <summary>
+    /// 服务模式（界面进程）的"检查更新…"：检查、下载、核对签名、换版本都是服务（SYSTEM）做的，这里只叫它查一次（check 走管道）、显示进度和结果。
+    /// 不再问"立即升级 / 稍后"：点了菜单就是要升级；正在远程、正在设置这些情况服务照样推迟，回的话里会说。关窗口会叫服务停下这一次。
+    /// </summary>
+    internal void BindServiceUpdateCheck(Func<CancellationToken, Task<string>> check, CancellationToken stopping)
+        => BindUpdateCheckWithProgress(async (_, ct, progress) =>
+        {
+            Volatile.Write(ref _serviceProgress, progress);
+            try { return await check(ct); }
+            finally { Volatile.Write(ref _serviceProgress, null); }
+        }, stopping);
+
+    /// <summary>服务发来的进度（在管道的线程上调）：有窗口在等就交给它（窗口的 Progress 会切回界面线程）。</summary>
+    internal void ReportServiceUpdate(UpdateProgress progress) => Volatile.Read(ref _serviceProgress)?.Report(progress);
 
     public void BindUpdateCheck(Func<Func<string, long, CancellationToken, Task<bool>>, CancellationToken, Task<string>> check, CancellationToken stopping)
         => BindUpdateCheckWithProgress((confirm, ct, _) => check(confirm, ct), stopping);

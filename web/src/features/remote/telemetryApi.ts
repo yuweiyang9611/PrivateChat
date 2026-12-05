@@ -1,6 +1,6 @@
 import { api } from '@/api/client'
 import { unwrap } from './api'
-import type { DeviceTelemetryDto, ViewerSessionTelemetry } from './telemetry'
+import type { DeviceConnectionLogDto, DeviceTelemetryDto, ViewerSessionTelemetry } from './telemetry'
 
 type Result<T> = { data?: T; error?: unknown; response: Response }
 type Params = { params: { path: Record<string, string>; query?: Record<string, number> } }
@@ -18,6 +18,10 @@ export const telemetryApi = {
   /** 管理员看（设备页的"诊断"）：这台电脑的硬件和能力，和最近 limit 次（1–100）有遥测的远程，新的在前 */
   device: (deviceId: string, limit = 20) =>
     unwrap(get<DeviceTelemetryDto>('/api/telemetry/devices/{deviceId}', { params: { path: { deviceId }, query: { limit } } })),
+
+  /** 管理员看（同一个"诊断"）：这台电脑最近 limit 条连接记录，新的在前。老版本服务器没有这个接口（404） */
+  connections: (deviceId: string, limit = 200) =>
+    unwrap(get<DeviceConnectionLogDto>('/api/telemetry/devices/{deviceId}/connections', { params: { path: { deviceId }, query: { limit } } })),
 
   /**
    * 控制端这次远程的汇总（ViewerSessionTelemetry，服务器按会话覆盖）。beacon：最后那份（结束、离开）和关页面、刷新时那份用 sendBeacon，

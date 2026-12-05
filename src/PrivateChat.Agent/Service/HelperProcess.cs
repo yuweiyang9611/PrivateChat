@@ -13,7 +13,8 @@ namespace PrivateChat.Agent.Service;
 /// <summary>
 /// 界面进程（PrivateChat.Agent.exe --helper 管道名 服务进程号）：服务以登录用户的身份在控制台会话里起，跑的就是普通模式的托盘界面
 /// （<see cref="TrayUi"/>，服务模式：没有"退出"和"开机自启"）。服务通过管道叫它显示状态、设备码、同意窗口、红条，读写剪贴板；
-/// 它把"断开"、显示器变化报回去。"重新设置"要管理员：以管理员身份起 --configure（服务只认管理员给的服务器地址）。
+/// 它把"断开"、显示器变化报回去，"检查更新"叫服务去查（服务下载、核对签名、换版本，进度发回来显示）。
+/// "重新设置"要管理员：以管理员身份起 --configure（服务只认管理员给的服务器地址）。
 /// 管道断了（服务停了、升级、换了控制台会话）就退出，服务会再起。日志在 %LOCALAPPDATA%\PrivateChat\Agent\helper.log。
 /// </summary>
 internal static partial class HelperProcess
@@ -50,9 +51,11 @@ internal static partial class HelperProcess
             AgentLog.Error("连不上服务", ex);
             return 1;
         }
-        var peer = new PipePeer(channel, (cmd, message) => Handle(tray, cmd, message, tray.Exit));
+        // 下载进度按收到的先后处理（别的通知各自排到线程池上，进度条会来回跳）
+        var peer = new PipePeer(channel, (cmd, message) => Handle(tray, cmd, message, tray.Exit), orderedNotification: ServiceUpdateCheck.Progress);
         tray.DisconnectRequested += () => _ = Notify("disconnect", null);
         tray.SetupRequested += Configure;
+        tray.BindServiceUpdateCheck(ct => CheckUpdateAsync(peer, ct), CancellationToken.None);
         EventHandler displayChanged = (_, _) => _ = Notify("screens", ScreenList());
         SystemEvents.DisplaySettingsChanged += displayChanged;
         _ = Notify("screens", ScreenList());
@@ -116,6 +119,9 @@ internal static partial class HelperProcess
             case "secureDesktop":
                 if (ui is TrayUi tray) tray.ShowSecureCeiling(message["ceiling"]?.GetValue<int>() ?? 0);
                 return [];
+            case ServiceUpdateCheck.Progress:
+                if (ui is TrayUi updating && ServiceUpdateCheck.ReadProgress(message) is { } progress) updating.ReportServiceUpdate(progress);
+                return null;
             case "askConsent":
             {
                 var request = PipePeer.Body<AgentSessionRequest>((JsonObject)message["request"]!);
@@ -162,6 +168,32 @@ internal static partial class HelperProcess
             ["primary"] = s.IsPrimary, ["device"] = s.DeviceName,
         })]),
     };
+
+    /// <summary>
+    /// 托盘"检查更新…"：叫服务查一次（下载、核对签名、换版本都是服务以 SYSTEM 做的），等它回一句结果，进度另外发过来。
+    /// 人关了窗口（ct）、或者等太久：叫服务把这次停下。不用 ct.Register 发（取消时先跑的是 CallAsync 里的回调，会把后注册的撤掉，
+    /// 见 HelperBridgeUi.AskConsentAsync）。
+    /// </summary>
+    private static async Task<string> CheckUpdateAsync(PipePeer peer, CancellationToken ct)
+    {
+        JsonObject reply;
+        try
+        {
+            reply = await peer.CallAsync(ServiceUpdateCheck.Request, null, ServiceUpdateCheck.ReplyTimeout, ct);
+        }
+        catch (Exception ex) when (ex is TimeoutException || (ex is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            try { await peer.NotifyAsync(ServiceUpdateCheck.Cancel, null, CancellationToken.None); }
+            catch (Exception notify) { AgentLog.Warn($"发给服务失败（{ServiceUpdateCheck.Cancel}）：{notify.Message}"); }
+            throw;
+        }
+        catch (IOException)
+        {
+            // 管道断了：多半是新版本装好了、服务正在重启（界面进程马上也会退出，服务会再起一个）
+            throw new IOException("和服务的连接断了（服务可能正在重新启动），请稍后再看。");
+        }
+        return ServiceUpdateCheck.ReadReply(reply);
+    }
 
     /// <summary>"重新设置"：以管理员身份起 --configure（要电脑前的人点一次 UAC）。</summary>
     private static void Configure()

@@ -82,8 +82,7 @@ public sealed partial class TrayUi : IAgentUi, IDisposable
         var exit = new ToolStripMenuItem("退出") { Visible = !serviceMode };
         exit.Click += (_, _) => ExitRequested?.Invoke();
         _autostart.Visible = !serviceMode;
-        // 服务模式下由服务自己升级（只装签过名的版本）：托盘里不放"检查更新"（它走的是按用户运行时换掉自己的那一套）
-        _checkUpdate.Visible = !serviceMode;
+        // "检查更新"两种界面都有：按用户运行的自己查、自己换（BindUpdateCheckWithProgress）；服务模式下叫服务去查、由服务换（只装签过名的版本，BindServiceUpdateCheck）
         menu.Items.AddRange([_status, new ToolStripSeparator(), _showCode, _showProblem, _disconnect, _autostart, _checkUpdate, setup, logs, new ToolStripSeparator(), exit]);
 
         // 两种界面各多一项，都放在"重新设置"前面：按用户运行的有"装成系统服务…"（在"检查更新"后面），系统服务的有锁屏和管理员确认的设置

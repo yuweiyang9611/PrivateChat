@@ -165,3 +165,24 @@ public sealed record ViewerFastAttemptTelemetry(int Attempt, string Outcome, int
 
 public sealed record ViewerPlaybackTelemetry(int? FastFramesDecoded, int? FastFramesDropped, int? FastNackRequests,
     int? FastRetransmittedPackets, TelemetryStat? FastDecodeMs, TelemetryStat? RelayDecodeQueue, int? RelaySkippedUntilKey);
+
+// ---- 连接记录（2026-12-05 加，0.8.20）：弱网时被控端连不上 / 掉线的经过 ----
+
+/// <summary>被控端攒在本地、连上服务器后补报的连接记录（PUT /api/remote/agent/connection-log，一次最多 200 条，旧的在前）。</summary>
+public sealed record AgentConnectionLogReport(IReadOnlyList<AgentConnectionEvent> Events);
+
+/// <summary>
+/// 一条连接记录。Kind："connect"（一次连服务器的尝试，含自动重连的每一次）、"disconnect"（连着的断了）、"update"（一次下载安装包）。
+/// Outcome：connect 是 "ok" / "failed"；disconnect 是 "serverClosed"（服务器关的）/ "error"（网络出错、超时）/ "local"（自己停的）；update 是 "ok" / "failed" / "cancelled"。
+/// Stage（失败卡在哪一步）：connect 是 "dns" / "tcp" / "tls" / "proxy" / "negotiate" / "websocket" / "handshake"；update 是 "manifest" / "download" / "verify"。
+/// Error（分类）："timeout" / "refused" / "reset" / "unreachable" / "dns" / "tls" / "proxy" / "http401" / "http403" / "http404" / "http5xx" / "httpOther" / "cancelled" / "other"。
+/// Code：具体的码（SocketError 的名字、HTTP 状态号、异常类型名），最多 40 个字符，只有字母数字和 _ . -。
+/// DurationMs：connect 是这次尝试用了多久；disconnect 是断之前连了多久；update 是下载用了多久。
+/// Bytes / TotalBytes：update 收到了多少 / 应该多少。Transport："bundled"（自带 TLS）/ "system"（系统 TLS）。Attempt：断开后第几次重连（0 = 不是重连）。
+/// Count / LastAt：连着好几次一模一样的连接失败（同一步、同一原因、同一个码）合成一条，At 是第一次、LastAt 是最后一次、Count 是一共几次
+/// （长时间断线时不至于被重复的失败挤掉开头那条断开原因）；单独一次时都是空。
+/// 不含 IP 地址和报错原文。
+/// </summary>
+public sealed record AgentConnectionEvent(string Kind, DateTimeOffset At, string Outcome, string? Stage = null, string? Error = null, string? Code = null,
+    int? DurationMs = null, long? Bytes = null, long? TotalBytes = null, string? Transport = null, int? Attempt = null,
+    int? Count = null, DateTimeOffset? LastAt = null);

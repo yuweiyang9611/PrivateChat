@@ -497,7 +497,11 @@ public sealed record RemoteIceServer(IReadOnlyList<string> Urls, string? Usernam
 /// POST /api/remote/sessions/{id}/realtime/pull        控制端：→ <see cref="RemoteRealtimePullResponse"/>（SFU 给的 offer）
 /// POST /api/remote/sessions/{id}/realtime/renegotiate 控制端：<see cref="RemoteRealtimeAnswerRequest"/>
 /// </summary>
-public sealed record RemoteRealtimeInfo(bool Available, IReadOnlyList<RemoteIceServer> IceServers);
+/// <param name="PreferRelay">
+/// 只给被控端：这台电脑最近一次有快速线路记录的远程里，直连没接通、只走 TURN 才接通，这次就先只走 TURN（省掉直连 6 秒的超时）。
+/// 2026-12-05 加；老版本被控端不认这个字段，照旧先直连。
+/// </param>
+public sealed record RemoteRealtimeInfo(bool Available, IReadOnlyList<RemoteIceServer> IceServers, bool PreferRelay = false);
 
 /// <summary>一条轨道：它在 SDP 里的 mid 和种类（video / audio）。</summary>
 public sealed record RemoteRealtimeTrack(string Mid, string Kind);

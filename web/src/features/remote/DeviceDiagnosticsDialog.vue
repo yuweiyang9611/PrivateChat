@@ -7,6 +7,8 @@ import type { DeviceDto } from '@/stores/remote'
 import { telemetryApi } from './telemetryApi'
 import SessionMediaDiagnostics from './SessionMediaDiagnostics.vue'
 import RecentUpdateDiagnostics from './RecentUpdateDiagnostics.vue'
+import ConnectionLogDiagnostics from './ConnectionLogDiagnostics.vue'
+import { fetchConnectionLog, type ConnectionLogState } from './connectionLog'
 import { formatBytes, formatKbps, formatWhen } from './format'
 import { VIDEO_MODE_KEYS } from './protocol'
 import type {
@@ -29,6 +31,9 @@ const data = ref<DeviceTelemetryDto | null>(null)
 const loading = ref(false)
 const error = ref('')
 const rawText = ref('')
+/** 连接记录单独拉、单独显示出错：它失败不影响诊断的其他部分 */
+const connections = ref<ConnectionLogState>({ status: 'loading' })
+let connectionsFor = ''
 let seq = 0
 
 const snap = computed(() => data.value?.snapshot ?? null)
@@ -47,6 +52,7 @@ async function load(): Promise<void> {
   const mine = ++seq
   loading.value = true
   error.value = ''
+  void loadConnections(d.id, mine)
   try {
     const r = await telemetryApi.device(d.id)
     if (mine === seq) data.value = r
@@ -55,6 +61,14 @@ async function load(): Promise<void> {
   } finally {
     if (mine === seq) loading.value = false
   }
+}
+
+async function loadConnections(deviceId: string, mine: number): Promise<void> {
+  // 同一台电脑点"刷新"时先留着上一次的内容；换了电脑就清掉
+  if (connectionsFor !== deviceId || connections.value.status !== 'ready') connections.value = { status: 'loading' }
+  connectionsFor = deviceId
+  const r = await fetchConnectionLog(deviceId)
+  if (mine === seq) connections.value = r
 }
 
 async function copy(value: unknown): Promise<void> {
@@ -232,6 +246,7 @@ function sides(s: SessionTelemetryDto): { key: string; label: string; empty: str
       <template v-if="data">
         <p class="text-xs leading-relaxed" style="color: var(--pc-text-muted)">{{ t('remote.diagnostics.privacy') }}</p>
         <RecentUpdateDiagnostics :update="data.recentUpdate" />
+        <ConnectionLogDiagnostics :state="connections" />
 
         <!-- 这台电脑 -->
         <section data-testid="diagnostics-hardware">

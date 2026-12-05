@@ -186,7 +186,7 @@ public sealed class RemoteTelemetryService(AppDbContext db, ILogger<RemoteTeleme
     }
 }
 
-/// <summary>每小时一次：删掉 90 天前的远程遥测（硬件和能力那一行跟着设备，不删）。</summary>
+/// <summary>每小时一次：删掉 90 天前的远程遥测（硬件和能力那一行跟着设备，不删）、30 天前的连接记录。</summary>
 public sealed class RemoteTelemetryRetentionWorker(IServiceScopeFactory scopes, ILogger<RemoteTelemetryRetentionWorker> logger) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
@@ -203,6 +203,8 @@ public sealed class RemoteTelemetryRetentionWorker(IServiceScopeFactory scopes, 
                 using var scope = scopes.CreateScope();
                 var purged = await scope.ServiceProvider.GetRequiredService<RemoteTelemetryService>().PurgeTelemetryAsync(DateTimeOffset.UtcNow, ct);
                 if (purged > 0) logger.LogInformation("远程协助遥测：删掉 {Count} 次远程的旧数据（超过 {Days} 天）", purged, RemoteTelemetryService.Retention.TotalDays);
+                var connections = await scope.ServiceProvider.GetRequiredService<DeviceConnectionLogService>().PurgeAsync(DateTimeOffset.UtcNow, ct);
+                if (connections > 0) logger.LogInformation("连接记录：删掉 {Count} 条旧的（超过 {Days} 天）", connections, DeviceConnectionLogService.Retention.TotalDays);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

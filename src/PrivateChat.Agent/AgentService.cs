@@ -90,6 +90,9 @@ public sealed partial class AgentService
     private string? _transportLogged;
     /// <summary>遥测里"这台电脑的硬件和能力"：连上服务器就报（要探测先在子进程里探测）。关了遥测是 null。</summary>
     private readonly HardwareTelemetry? _telemetry;
+    /// <summary>连接记录：每次连服务器、每次掉线、每次下载安装包都记在本地，连上了补报（弱网时好知道是怎么断的）。关了遥测是 null。</summary>
+    private readonly ConnectionJournal? _connectionLog;
+    private readonly ConnectionLogReporter? _connectionLogReporter;
 
     public AgentService(AgentOptions options, IAgentUi ui) : this(options, ui, new AgentHooks()) { }
 
@@ -102,9 +105,14 @@ public sealed partial class AgentService
         _input = new InputController(options.DryInputPath is { } path ? new DryRunInputSink(path) : new SendInputSink());
         _config = AgentConfig.Load(options.DataDir, strict: _hooks.SessionFactory is not null);
         var telemetryEnabled = !SessionTelemetry.Disabled;
+        if (telemetryEnabled)
+        {
+            _connectionLog = new ConnectionJournal(options.DataDir);
+            _connectionLogReporter = new ConnectionLogReporter(_connectionLog);
+        }
         _updates = new AgentUpdateScheduler(options.DataDir, telemetryEnabled, _updateGate, _gate, () => _config,
             () => _updating ? (RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。") : null,
-            () => AdoptionRejected, () => InSession, InstallUpdateWhenIdleAsync, hooks.ApplyUpdate);
+            () => AdoptionRejected, () => InSession, InstallUpdateWhenIdleAsync, hooks.ApplyUpdate, _connectionLog);
         if (telemetryEnabled)
             _telemetry = new HardwareTelemetry(options.DataDir, () => _runner is not null, _updates.FirstCheck, hooks.Telemetry);
         else
@@ -151,6 +159,7 @@ public sealed partial class AgentService
         using var stopUpdates = ct.Register(() => _stopping.Cancel());
         _updates.Start(ct);
         _telemetry?.Start(ct);
+        _connectionLogReporter?.Start(ct);
         string? setupError = null;
         while (!ct.IsCancellationRequested && !_updating)
         {
@@ -400,12 +409,19 @@ public sealed partial class AgentService
 
     private enum Outcome { Revoked, Retry }
 
-    /// <summary>SignalR 自带的重连试 1 分钟左右就放弃，交给外层：外层重新 Start，能分辨出令牌是否已被吊销（401）。</summary>
-    private sealed class RetryPolicy : IRetryPolicy
+    /// <summary>
+    /// SignalR 自带的重连试 1 分钟左右就放弃，交给外层：外层重新 Start，能分辨出令牌是否已被吊销（401）。
+    /// 每次重连失败的原因只有这里看得到（SignalR 问下次隔多久时带着）：顺手记进连接记录。
+    /// </summary>
+    private sealed class RetryPolicy(ConnectionTracker? tracker) : IRetryPolicy
     {
         private static readonly int[] Delays = [0, 2, 5, 10, 20, 30];
         public TimeSpan? NextRetryDelay(RetryContext context)
-            => context.PreviousRetryCount < Delays.Length ? TimeSpan.FromSeconds(Delays[context.PreviousRetryCount]) : null;
+        {
+            TimeSpan? delay = context.PreviousRetryCount < Delays.Length ? TimeSpan.FromSeconds(Delays[context.PreviousRetryCount]) : null;
+            tracker?.RetryDecided((int)Math.Min(context.PreviousRetryCount, int.MaxValue), context.RetryReason, delay);
+            return delay;
+        }
     }
 
     private async Task<Outcome> ConnectAsync(CancellationToken ct)
@@ -415,6 +431,7 @@ public sealed partial class AgentService
         var server = _server = ServerFromConfig();
         LogTransport();
         var serverUri = new Uri(server.Url);
+        var tracker = _connectionLog is null ? null : new ConnectionTracker(_connectionLog, AgentTransport.LogName(serverUri));
         // 系统没有 TLS 1.3 时：SignalR 的 HTTP 请求和 WebSocket 都经程序自带的 TLS 1.3（地址改成 http://，见 AgentTransport）
         using var invoker = AgentTransport.CreateInvoker(serverUri);
         await using var hub = new HubConnectionBuilder()
@@ -460,7 +477,7 @@ public sealed partial class AgentService
                 }
             })
             .AddJsonProtocol(o => o.PayloadSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()))
-            .WithAutomaticReconnect(new RetryPolicy())
+            .WithAutomaticReconnect(new RetryPolicy(tracker))
             .Build();
         var revoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -470,42 +487,50 @@ public sealed partial class AgentService
         hub.On<AgentSessionRequest>(AgentHubEvents.SessionRequested, r => { TrackRequest(r, AuthorityGeneration); });
         hub.On<AgentSessionEnded>(AgentHubEvents.SessionEnded, e => { _ = OnEndedAsync(e.SessionId, e.Reason); });
         hub.On(AgentHubEvents.Revoked, () => revoked.TrySetResult());
-        hub.Reconnecting += _ =>
+        hub.Reconnecting += ex =>
         {
+            tracker?.Lost(ex);
+            _connectionLogReporter?.Disconnected();
             SuspendSecureWhileReconnecting();
             return SetConnectionStateAsync(AgentState.Connecting, "网络断开，正在重新连接");
         };
         hub.Reconnected += async connectionId =>
         {
+            tracker?.Reconnected();
             _ = DrainPendingEndsAsync(server);
             await SetConnectionStateAsync(AgentState.Online, "在线");
             await ReportAsync(hub, server);
             if (_config.DeviceId is { } id) _updates.Connected(id, server);
             _telemetry?.Connected(server);
+            _connectionLogReporter?.Connected(server);
         };
-        hub.Closed += _ =>
+        hub.Closed += ex =>
         {
+            tracker?.Closed(ex);
             closed.TrySetResult();
             return Task.CompletedTask;
         };
+        // 自己停的（重新设置、换版本、退出）：之后 SignalR 报的断开不算服务器关的
+        using var stopTracking = ct.Register(() => tracker?.StoppingLocally());
 
+        tracker?.Starting();
         try
         {
             await hub.StartAsync(ct);
         }
-        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        catch (Exception ex)
         {
-            if (_hooks.RecordConnection?.Invoke(_config, server, false) == true) return Outcome.Retry;
-            return Outcome.Revoked;
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
+            tracker?.StartFailed(ex, cancelledByUs: ct.IsCancellationRequested);
+            if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized })
+                return _hooks.RecordConnection?.Invoke(_config, server, false) == true ? Outcome.Retry : Outcome.Revoked;
+            if (ct.IsCancellationRequested) throw;
             // 已经添加过的电脑：断网、服务器重启都会到这里，不弹窗，原因写在托盘上。10 秒后外层重新连
             var problem = Diagnose("连接服务器失败", ex);
             await SetConnectionStateAsync(AgentState.Connecting, $"连不上服务器：{problem.Summary}");
             await Task.Delay(TimeSpan.FromSeconds(10), ct);
             return Outcome.Retry;
         }
+        tracker?.Started();
         _lastProblem = null;
         NewConnectionAuthority();
         _hub = hub;
@@ -516,6 +541,7 @@ public sealed partial class AgentService
         await ReportAsync(hub, server);
         if (_config.DeviceId is { } id) _updates.Connected(id, server);
         _telemetry?.Connected(server); // 硬件和能力走 REST，不走 hub（后台做，这里立刻返回）
+        _connectionLogReporter?.Connected(server); // 攒下的连接记录也走 REST，后台送
         // 显示设置变了（插拔显示器、换主显示器，装显卡驱动时多半也有一次）：重报显示器；指纹变了的话验证过的先作废、没有远程时重探
         EventHandler displayChanged = (_, _) =>
         {
@@ -534,9 +560,12 @@ public sealed partial class AgentService
         }
         finally
         {
+            // 还连着就是自己停的（令牌被吊销、取消）；SignalR 放弃重连时断开已经记过了
+            tracker?.StoppingLocally();
             _hub = null;
             if (!_options.Headless) SystemEvents.DisplaySettingsChanged -= displayChanged;
             _telemetry?.Disconnected();
+            _connectionLogReporter?.Disconnected();
         }
     }
 

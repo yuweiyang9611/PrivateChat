@@ -55,13 +55,27 @@ internal sealed partial class HelperBridgeUi : IAgentUi
         ReplayNotice(session);
     }
 
-    /// <summary>界面进程发来的通知（断开、显示器）。</summary>
+    private readonly ServiceUpdateCheck _updateCheck = new();
+
+    /// <summary>
+    /// 托盘"检查更新…"要跑的手动检查（AgentServiceHost 接上 AgentService.CheckForUpdateAsync）：不再问"立即升级"——人点了菜单就是要升级；
+    /// 别的规矩照旧（正在远程、正在设置时推迟，只装签过名的版本，见 ServiceUpdate）。
+    /// </summary>
+    public Func<IProgress<UpdateProgress>, CancellationToken, Task<string>>? CheckUpdate { get; set; }
+
+    /// <summary>界面进程发来的通知（断开、显示器、取消检查更新）和请求（检查更新）。</summary>
     public Task<JsonObject?> HandleAsync(string cmd, JsonObject message)
     {
         switch (cmd)
         {
             case "disconnect":
                 DisconnectRequested?.Invoke();
+                break;
+            case ServiceUpdateCheck.Request:
+                // 不读请求里的任何字段：版本、地址都由服务自己的配置和服务器上的清单决定
+                return CheckUpdateAsync();
+            case ServiceUpdateCheck.Cancel:
+                _updateCheck.CancelRunning();
                 break;
             case "screens":
                 Screens = [.. (message["screens"]?.AsArray() ?? []).Select((s, i) => new ScreenInfo(i,
@@ -73,6 +87,13 @@ internal sealed partial class HelperBridgeUi : IAgentUi
                 throw new InvalidOperationException($"不认识的命令 {cmd}");
         }
         return Task.FromResult<JsonObject?>(null);
+    }
+
+    /// <summary>检查更新：进度发给连着的界面进程（窗口在那边），回答是给人看的一句话。</summary>
+    private async Task<JsonObject?> CheckUpdateAsync()
+    {
+        AgentLog.Info("托盘上点了检查更新");
+        return await _updateCheck.RunAsync(CheckUpdate, progress => Notify(ServiceUpdateCheck.Progress, ServiceUpdateCheck.ProgressBody(progress)));
     }
 
     /// <summary>

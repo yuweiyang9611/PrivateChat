@@ -117,6 +117,8 @@ internal static class AgentServiceHost
             agent = new AgentService(new AgentOptions(dataDir, name, UsePattern: false, DryInputPath: null, Headless: true), bridge, hooks);
             bridge.SecureDesktopChanged(settings.Read());
             bridge.DisplayChanged += agent.DisplayChanged;
+            // 托盘"检查更新…"：人点了就是要升级，不再确认；推迟的规矩（正在远程等）和签名核对照旧
+            bridge.CheckUpdate = (progress, ct) => agent.CheckForUpdateAsync((_, _, _) => Task.FromResult(true), ct, progress);
             // 开发模式没有安装程序：没设置过就直接用 --server（像 --headless 那样）
             if (dev is { Server.Length: > 0 } && !AgentConfig.Load(dataDir).HasServer) _ = bridge.AdminSetup(dev.Server);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);

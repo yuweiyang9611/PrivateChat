@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using PrivateChat.Agent.Telemetry;
+using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Agent;
 
@@ -27,8 +29,9 @@ public enum UpdateOutcome
 /// 怎么换：正在运行的 exe 在 Windows 上可以改名，所以先把自己改名成 .old，把新文件放到原来的位置
 /// （开机自启登记的就是这个路径，不用动），启动新版本，等它报"我起来了"才退出；它起不来就换回去接着跑。
 /// 只往高版本升；正在被远程的时候不换；只有发布出来的单文件程序才升级（开发时直接跑的不升）。
+/// 每次从网络下载安装包、以及读不到版本清单，都记进连接记录（connectionLog，关了遥测是 null）。
 /// </summary>
-public sealed class Updater(string dataDir)
+public sealed class Updater(string dataDir, ConnectionJournal? connectionLog = null)
 {
     /// <summary>设成 off / 0 / false 就不自动升级。</summary>
     public const string SwitchVariable = "PRIVATECHAT_AGENT_AUTOUPDATE";
@@ -72,16 +75,43 @@ public sealed class Updater(string dataDir)
     /// <summary>服务器上现在发布的版本；那台服务器没有清单（旧版本的服务器）返回 null。</summary>
     public async Task<UpdateManifest?> FetchManifestAsync(ServerInfo server, CancellationToken ct)
     {
-        using var http = Client(server);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        using var request = new HttpRequestMessage(HttpMethod.Get, ManifestPath);
-        server.Apply(request.Headers, withToken: false);
-        using var response = await http.SendAsync(request, timeout.Token);
-        if (response.StatusCode == HttpStatusCode.NotFound) return null;
-        if (!response.IsSuccessStatusCode) throw new ServerException(response.StatusCode, "读取版本清单失败");
-        var text = await response.Content.ReadAsStringAsync(timeout.Token);
-        return UpdateManifest.Parse(text) ?? throw new InvalidDataException("服务器上的版本清单读不懂");
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            using var http = Client(server);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            using var request = new HttpRequestMessage(HttpMethod.Get, ManifestPath);
+            server.Apply(request.Headers, withToken: false);
+            using var response = await http.SendAsync(request, timeout.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound) return null;
+            if (!response.IsSuccessStatusCode) throw new ServerException(response.StatusCode, "读取版本清单失败");
+            var text = await response.Content.ReadAsStringAsync(timeout.Token);
+            return UpdateManifest.Parse(text) ?? throw new InvalidDataException("服务器上的版本清单读不懂");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // 读清单成功不记（每次连上都要读一次），只记读不到的
+            RecordUpdate(server, "failed", "manifest", ex, clock.ElapsedMilliseconds, null, null);
+            throw;
+        }
+    }
+
+    /// <summary>连接记录里的一条 update。失败时 Error / Code 按异常归类，Stage 是卡在哪一步（manifest / download / verify）。</summary>
+    private void RecordUpdate(ServerInfo server, string outcome, string? stage, Exception? failure, long durationMs, long? bytes, long? totalBytes)
+    {
+        if (connectionLog is null) return;
+        try
+        {
+            var classified = failure is null ? (ConnectionFailure?)null : ConnectionClassifier.Classify(failure, cancelledByUs: outcome == "cancelled");
+            connectionLog.Record(new AgentConnectionEvent("update", DateTimeOffset.UtcNow, outcome, failure is null ? null : stage,
+                classified?.Error, classified?.Code, (int)Math.Clamp(durationMs, 0, int.MaxValue), bytes, totalBytes,
+                AgentTransport.LogName(new Uri(server.Url))));
+        }
+        catch (Exception ex)
+        {
+            AgentLog.Warn($"连接记录没记上：{ex.GetType().Name} {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -120,6 +150,10 @@ public sealed class Updater(string dataDir)
         var meter = new UpdateTransferMeter(manifest.Size);
         var last = meter.Sample(0);
         progress?.Report(last);
+        // 连接记录：卡在哪一步、下载用了多久、为什么失败
+        var stage = "download";
+        long? downloadMs = null;
+        Exception? failure = null;
         try
         {
             using (var sampling = new CancellationTokenSource())
@@ -129,12 +163,14 @@ public sealed class Updater(string dataDir)
                 finally
                 {
                     var finishedAt = clock.ElapsedMilliseconds;
+                    downloadMs = finishedAt;
                     await sampling.CancelAsync();
                     await samples;
                     last = meter.Sample(finishedAt);
                     progress?.Report(last);
                 }
             }
+            stage = "verify";
             last = last with { Stage = UpdateStage.Verifying, BytesPerSecond = null };
             progress?.Report(last);
             var verify = Stopwatch.StartNew();
@@ -152,10 +188,17 @@ public sealed class Updater(string dataDir)
             progress?.Report(last with { Stage = UpdateStage.Verified });
             return target;
         }
+        catch (Exception ex)
+        {
+            failure = ex;
+            throw;
+        }
         finally
         {
             static string Ms(long? value) => value is { } ms ? $"{ms} ms" : "—";
             AgentLog.Info($"更新安装包来自网络，接收 {last.BytesReceived}/{manifest.Size} 字节，首字节 {Ms(last.FirstByteMs)}，传输 {Ms(last.TransferMs)}，核对 {Ms(last.VerifyMs)}");
+            RecordUpdate(server, failure is null ? "ok" : ct.IsCancellationRequested ? "cancelled" : "failed", stage, failure,
+                downloadMs ?? clock.ElapsedMilliseconds, last.BytesReceived, manifest.Size);
             TryDelete(partial);
         }
     }

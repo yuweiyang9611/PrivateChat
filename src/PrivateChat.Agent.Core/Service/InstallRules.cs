@@ -82,6 +82,7 @@ internal static class InstallFiles
             directory = name is "logs" or "runtime" or "update";
             return directory || name is "config.json" or "install.json" or "update-failed.json" or "pending-update-status.json"
                 or "config.json.tmp" or "install.json.tmp" or "update-failed.json.tmp" or "pending-update-status.json.tmp" or "telemetry.json" or "telemetry.json.tmp"
+                or "connection-log.json" or "connection-log.json.tmp"
                 || Numbered(name, "telemetry-probe-", ".json") || Numbered(name, "telemetry-probe-", ".json.tmp");
         }
         if (scope == "logs")

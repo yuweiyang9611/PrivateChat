@@ -102,6 +102,67 @@ public static class TelemetrySanitizer
         v.Network is { } n ? new ViewerNetworkTelemetry(n.EffectiveType is "slow-2g" or "2g" or "3g" or "4g" ? n.EffectiveType : null,
             Clamp(n.DownlinkKbps, 10_000_000), Clamp(n.RttMs, 60_000), Events(n.Changes), Events(n.Offline)) : null);
 
+    // ---- 连接记录（AgentConnectionLogReport，0.8.20 起）----
+
+    public const int MaxConnectionEvents = 200;
+    public static readonly TimeSpan ConnectionEventMaxAge = TimeSpan.FromDays(30);
+    public static readonly TimeSpan ConnectionEventMaxAhead = TimeSpan.FromDays(1);
+    private const int MaxConnectionDurationMs = 604_800_000; // 7 天
+    private const long MaxConnectionBytes = 2L << 30;       // 2 GB
+    private const int MaxConnectionAttempt = 10_000;
+    private const int MaxConnectionCount = 1_000_000;
+
+    /// <summary>每种 Kind 认得的 Outcome 和 Stage（照合同里 AgentConnectionEvent 的注释）。disconnect 没有 Stage。</summary>
+    private static readonly Dictionary<string, (HashSet<string> Outcomes, HashSet<string> Stages)> ConnectionKinds = new(StringComparer.Ordinal)
+    {
+        ["connect"] = (["ok", "failed"], ["dns", "tcp", "tls", "proxy", "negotiate", "websocket", "handshake"]),
+        ["disconnect"] = (["serverClosed", "error", "local"], []),
+        ["update"] = (["ok", "failed", "cancelled"], ["manifest", "download", "verify"]),
+    };
+    private static readonly HashSet<string> ConnectionErrors = new(StringComparer.Ordinal)
+    {
+        "timeout", "refused", "reset", "unreachable", "dns", "tls", "proxy",
+        "http401", "http403", "http404", "http5xx", "httpOther", "cancelled", "other",
+    };
+
+    /// <summary>
+    /// 被控端补报的连接记录，进库之前清理：
+    /// - 多于 <see cref="MaxConnectionEvents"/> 条的（合同里说了最多 200 条，多了是被控端的毛病）只留最后（最新的）200 条，照样收；
+    /// - Kind / Outcome / Stage / Error 不在合同列的范围里的（包括 disconnect 带了 Stage）整条不要；At 在 30 天前、或者比服务器的时间晚 1 天以上的整条不要；
+    /// - Code 不是 1–40 个字母数字和 _ . - 的当空，Transport 不是 bundled / system 的当空；
+    /// - 数字夹到范围内：DurationMs 0–7 天，Bytes / TotalBytes 0–2 GB，Attempt 0–10000，Count（合成的次数）2–1000000；
+    /// - Count 不到 2 的当单独一次（Count、LastAt 都当空）；LastAt 早于 At、或者比服务器的时间晚 1 天以上的当空。
+    /// 顺序不变（旧的在前）。
+    /// </summary>
+    public static List<AgentConnectionEvent> ConnectionLog(AgentConnectionLogReport report, DateTimeOffset now)
+    {
+        var events = report.Events ?? [];
+        var result = new List<AgentConnectionEvent>(Math.Min(events.Count, MaxConnectionEvents));
+        foreach (var e in events.Skip(Math.Max(0, events.Count - MaxConnectionEvents)))
+        {
+            if (e?.Kind is null || !ConnectionKinds.TryGetValue(e.Kind, out var kind)) continue;
+            if (e.Outcome is null || !kind.Outcomes.Contains(e.Outcome)) continue;
+            if (e.Stage is not null && !kind.Stages.Contains(e.Stage)) continue;
+            if (e.Error is not null && !ConnectionErrors.Contains(e.Error)) continue;
+            var at = e.At.ToUniversalTime();
+            var repeated = e.Count is > 1;
+            if (at < now - ConnectionEventMaxAge || at > now + ConnectionEventMaxAhead) continue;
+            result.Add(new AgentConnectionEvent(e.Kind, at, e.Outcome, e.Stage, e.Error, ConnectionCode(e.Code),
+                Clamp(e.DurationMs, MaxConnectionDurationMs),
+                e.Bytes is { } bytes ? Math.Clamp(bytes, 0, MaxConnectionBytes) : null,
+                e.TotalBytes is { } total ? Math.Clamp(total, 0, MaxConnectionBytes) : null,
+                e.Transport is "bundled" or "system" ? e.Transport : null,
+                Clamp(e.Attempt, MaxConnectionAttempt),
+                repeated ? Math.Min(e.Count!.Value, MaxConnectionCount) : null,
+                repeated && e.LastAt is { } last && last.ToUniversalTime() >= at && last.ToUniversalTime() <= now + ConnectionEventMaxAhead ? last.ToUniversalTime() : null));
+        }
+        return result;
+    }
+
+    /// <summary>连接记录里的 Code（SocketError 的名字、HTTP 状态号、异常类型名）：1–40 个字母、数字、_ . -，别的当空。</summary>
+    public static string? ConnectionCode(string? code) =>
+        code is { Length: > 0 and <= 40 } && code.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '.' or '-') ? code : null;
+
     /// <summary>被控端数据通道怎么断的："closed:1001"（对面关的，关闭码）、"error:ConnectionClosedPrematurely"（出错的种类）。</summary>
     private static readonly System.Text.RegularExpressions.Regex WsClose = new(@"^(closed:\d{1,5}|error:[A-Za-z]{1,40})$");
     /// <summary>控制端中继连接的关闭码："1006"，不是正常关闭的后面写"非正常"。</summary>

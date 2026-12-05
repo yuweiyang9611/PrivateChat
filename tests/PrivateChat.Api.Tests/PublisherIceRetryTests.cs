@@ -38,6 +38,70 @@ public class PublisherIceRetryTests
     }
 
     [Fact]
+    public void After_a_turn_only_success_reconnects_start_with_turn()
+    {
+        var retry = new PublisherIceRetry();
+        Assert.False(retry.TakeRelayOnly(Servers)); // 第一次照旧先直连
+        retry.IceTimedOut(Servers);
+        Assert.True(retry.TakeRelayOnly(Servers));
+        retry.Connected(relayOnly: true);
+        retry.Reset(); // 断了（停了快速线路）
+        Assert.True(retry.TakeRelayOnly(Servers)); // 重连直接只走 TURN，不再白等直连超时
+        retry.Connected(relayOnly: true);
+        Assert.True(retry.TakeRelayOnly(Servers));
+    }
+
+    [Fact]
+    public void A_direct_success_clears_the_turn_preference()
+    {
+        var retry = new PublisherIceRetry();
+        Assert.True(retry.TakeRelayOnly(Servers, preferRelay: true));
+        retry.IceTimedOut(Servers); // 先走 TURN 也超时了：再试一次直连
+        Assert.False(retry.TakeRelayOnly(Servers, preferRelay: true));
+        retry.Connected(relayOnly: false);
+        Assert.False(retry.TakeRelayOnly(Servers));
+    }
+
+    [Fact]
+    public void Server_hint_starts_with_turn_but_needs_turn_servers()
+    {
+        RemoteIceServer[] stunOnly = [new(["stun:example.test:3478"])];
+        Assert.True(new PublisherIceRetry().TakeRelayOnly(Servers, preferRelay: true));
+        Assert.False(new PublisherIceRetry().TakeRelayOnly(stunOnly, preferRelay: true));
+        Assert.False(new PublisherIceRetry().TakeRelayOnly(Servers, preferRelay: false));
+    }
+
+    [Fact]
+    public void Turn_first_then_direct_does_not_flip_back_and_forth_in_one_round()
+    {
+        var retry = new PublisherIceRetry();
+        Assert.True(retry.TakeRelayOnly(Servers, preferRelay: true));
+        retry.IceTimedOut(Servers);
+        Assert.False(retry.TakeRelayOnly(Servers, preferRelay: true));
+        retry.IceTimedOut(Servers);
+        Assert.False(retry.TakeRelayOnly(Servers, preferRelay: true));
+        retry.Reset(); // 新的一轮：照提示再先走 TURN
+        Assert.True(retry.TakeRelayOnly(Servers, preferRelay: true));
+    }
+
+    [Fact]
+    public void Ice_hint_follows_the_newest_session_with_a_connected_attempt()
+    {
+        static string Agent(params (string Strategy, string Outcome)[] attempts) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            publisherAttempts = attempts.Select((a, i) => new { attempt = i + 1, outcome = a.Outcome, strategy = a.Strategy, totalMs = 1000 }),
+        });
+        var weak = Agent(("all", "failed"), ("relay", "connected"));
+        var good = Agent(("all", "connected"));
+        var onlyFailures = Agent(("all", "failed"), ("relay", "failed"));
+        Assert.True(Features.Remote.RealtimeIceHint.PreferRelay([weak]));
+        Assert.False(Features.Remote.RealtimeIceHint.PreferRelay([good, weak]));
+        Assert.True(Features.Remote.RealtimeIceHint.PreferRelay([onlyFailures, "{}", "坏的 JSON", weak, good]));
+        Assert.False(Features.Remote.RealtimeIceHint.PreferRelay([]));
+        Assert.False(Features.Remote.RealtimeIceHint.PreferRelay([onlyFailures]));
+    }
+
+    [Fact]
     public void Direct_attempt_uses_short_gather_budget_and_turn_retry_keeps_full_budget()
     {
         Assert.Equal(800, PublisherIceRetry.GatherTimeoutMs(false));

@@ -51,3 +51,37 @@ public class RemoteSessionTelemetry
     /// <summary>ViewerSessionTelemetry 的 JSON，控制端还没报过时为空。</summary>
     public string? Viewer { get; set; }
 }
+
+/// <summary>
+/// 被控端连服务器的经过（弱网时连不上 / 掉线），一条一行（<c>DeviceConnectionLogService</c>）：
+/// Source "agent" 是被控端攒在本地、连上后补报的（<c>AgentConnectionEvent</c>，At 是被控电脑自己的时钟）；
+/// Source "server" 是服务器在 /hubs/agent 上记的上线（online）/ 下线（offline），旧版被控端不报也有。
+/// 每台设备只留最新 1000 条、不超过 30 天；跟着设备行删。
+/// </summary>
+public class DeviceConnectionEvent
+{
+    public long Id { get; set; }
+    public Guid DeviceId { get; set; }
+    /// <summary>"agent" / "server"。</summary>
+    public string Source { get; set; } = "";
+    /// <summary>agent：connect / disconnect / update；server：online / offline。</summary>
+    public string Kind { get; set; } = "";
+    /// <summary>发生的时间：agent 的是被控电脑自己的时钟，server 的是服务器的。</summary>
+    public DateTimeOffset At { get; set; }
+    /// <summary>服务器收到（记下）的时间。</summary>
+    public DateTimeOffset ReceivedAt { get; set; }
+    public string Outcome { get; set; } = "";
+    public string? Stage { get; set; }
+    public string? Error { get; set; }
+    public string? Code { get; set; }
+    public int? DurationMs { get; set; }
+    public long? Bytes { get; set; }
+    public long? TotalBytes { get; set; }
+    public string? Transport { get; set; }
+    public int? Attempt { get; set; }
+    /// <summary>连着几次一模一样的连接失败合成的这一条：一共几次（单独一次为空）和最后一次的时间（被控端的时钟）。</summary>
+    public int? Count { get; set; }
+    public DateTimeOffset? LastAt { get; set; }
+    /// <summary>记下这一条时 devices.agent_version 是什么（被控端最近一次报的版本）。</summary>
+    public string? AgentVersion { get; set; }
+}

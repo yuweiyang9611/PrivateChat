@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Auth;
 using PrivateChat.Api.Infrastructure;
 using PrivateChat.Api.Infrastructure.Realtime;
@@ -94,11 +95,31 @@ public sealed class RemoteRealtimeService(AppDbContext db, CloudflareRealtimeCli
     /// </summary>
     public async Task<RemoteRealtimeInfo> InfoAsync(ClaimsPrincipal user, Guid id, bool includeIce, CancellationToken ct)
     {
-        await ActiveAsync(user, id, null, ct);
+        var (session, party) = await ActiveAsync(user, id, null, ct);
         if (!realtime.IsConfigured) return new RemoteRealtimeInfo(false, []);
         if (!includeIce) return new RemoteRealtimeInfo(true, []);
         var servers = await realtime.GenerateIceServersAsync(ct);
-        return new RemoteRealtimeInfo(true, [.. servers.Select(s => new RemoteIceServer(s.Urls, s.Username, s.Credential))]);
+        // 只给被控端：它上次远程直连不通、只走 TURN 才接通的话，这次先只走 TURN（RealtimeIceHint）
+        var preferRelay = party == Party.Agent && await PreferRelayAsync(session.TargetDeviceId, id, ct);
+        return new RemoteRealtimeInfo(true, [.. servers.Select(s => new RemoteIceServer(s.Urls, s.Username, s.Credential))], preferRelay);
+    }
+
+    /// <summary>这台电脑最近几次远程（7 天内、不含这一次）被控端报的快速线路接通记录，交给 <see cref="RealtimeIceHint.PreferRelay"/> 判断。出错就当没有提示。</summary>
+    private async Task<bool> PreferRelayAsync(Guid deviceId, Guid currentSession, CancellationToken ct)
+    {
+        try
+        {
+            var since = DateTimeOffset.UtcNow.AddDays(-RealtimeIceHint.LookbackDays);
+            var recent = await db.RemoteSessionTelemetry.AsNoTracking()
+                .Where(t => t.DeviceId == deviceId && t.SessionId != currentSession && t.UpdatedAt > since && t.Agent != null)
+                .OrderByDescending(t => t.UpdatedAt).Take(RealtimeIceHint.MaxSessions).Select(t => t.Agent!).ToListAsync(ct);
+            return RealtimeIceHint.PreferRelay(recent);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "读取快速线路接通记录失败，这次不给只走 TURN 的提示");
+            return false;
+        }
     }
 
     /// <summary>被控端发布画面和声音：每次都用一个新的 Cloudflare 会话（重新发布 = 换一条连接）。</summary>
@@ -175,7 +196,7 @@ public sealed class RemoteRealtimeService(AppDbContext db, CloudflareRealtimeCli
     }
 
     /// <summary>会话要在进行中，来的人要是这次会话的被控端或控制端（别人一律当作没有这个会话）。</summary>
-    private async Task ActiveAsync(ClaimsPrincipal user, Guid id, Party? only, CancellationToken ct)
+    private async Task<(RemoteSession Session, Party Party)> ActiveAsync(ClaimsPrincipal user, Guid id, Party? only, CancellationToken ct)
     {
         var session = await db.RemoteSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id, ct) ?? throw ApiException.NotFound("会话");
         var deviceId = user.DeviceId();
@@ -186,6 +207,7 @@ public sealed class RemoteRealtimeService(AppDbContext db, CloudflareRealtimeCli
         if (only is not null && only != party)
             throw ApiException.Forbidden(only == Party.Agent ? "只有被控电脑上的远程协助程序可以发布画面" : "只有发起远程的人可以接收画面");
         if (session.State != RemoteSessionState.Active || session.EndedAt is not null) throw ApiException.Conflict("这次远程不在进行中");
+        return (session, party);
     }
 
     /// <summary>登记完再看一眼：会话恰好在这期间结束的话，刚登记的这份没人会来收，自己收掉。</summary>

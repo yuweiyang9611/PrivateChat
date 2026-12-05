@@ -31,6 +31,20 @@ public sealed class RemoteTelemetryController(RemoteTelemetryService telemetry) 
     }
 
     /// <summary>
+    /// 被控端补报攒在本地的连接记录（AgentConnectionLogReport，连上服务器后，一次最多 200 条）。只认设备令牌，浏览器登录的人 403。
+    /// 多于 200 条的只留最新的 200 条、照样 204；不认得的记录丢掉（<see cref="TelemetrySanitizer.ConnectionLog"/>）；重报的不重复存。
+    /// </summary>
+    [HttpPut("/api/remote/agent/connection-log")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> PutConnectionLog([FromServices] DeviceConnectionLogService connections, CancellationToken ct)
+    {
+        if (User.DeviceId() is not { } deviceId) throw ApiException.Forbidden("只有被控电脑上的远程协助程序可以上报");
+        var report = await TelemetryBody.ReadAsync<AgentConnectionLogReport>(Request, ct);
+        await connections.PutAsync(deviceId, report, ct);
+        return NoContent();
+    }
+
+    /// <summary>
     /// 被控端上报这台电脑的硬件和能力（AgentTelemetrySnapshot，连上服务器后一次）。只认设备令牌，浏览器登录的人 403。
     /// /api/remote/agent 这个前缀在设备令牌能用的路径里，下面只放被控端自己用的接口。
     /// </summary>
@@ -84,6 +98,15 @@ public sealed class TelemetryController(RemoteTelemetryService telemetry) : Cont
         // /api/telemetry 本来就不在设备令牌能用的路径里（认证这一步就是 401），这里再拦一道，免得以后放宽路径时漏掉
         if (User.DeviceId() is not null) throw ApiException.Forbidden("设备不能查看遥测");
         return telemetry.DeviceAsync(deviceId, limit, ct);
+    }
+
+    /// <summary>这台电脑最近 limit 条（1–1000，默认 200）连接记录：被控端补报的和服务器记的上线 / 下线，新的在前。没有这台被控电脑 404。</summary>
+    [HttpGet("devices/{deviceId:guid}/connections")]
+    public Task<DeviceConnectionLogDto> GetConnections(Guid deviceId, [FromServices] DeviceConnectionLogService connections, CancellationToken ct,
+        [FromQuery] int limit = DeviceConnectionLogService.DefaultLimit)
+    {
+        if (User.DeviceId() is not null) throw ApiException.Forbidden("设备不能查看遥测");
+        return connections.ListAsync(deviceId, limit, ct);
     }
 }
 

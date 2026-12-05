@@ -40,6 +40,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<DeviceTelemetry> DeviceTelemetry => Set<DeviceTelemetry>();
     public DbSet<DeviceUpdateStatus> DeviceUpdateStatuses => Set<DeviceUpdateStatus>();
     public DbSet<RemoteSessionTelemetry> RemoteSessionTelemetry => Set<RemoteSessionTelemetry>();
+    public DbSet<DeviceConnectionEvent> DeviceConnectionEvents => Set<DeviceConnectionEvent>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<Job> Jobs => Set<Job>();
 
@@ -181,6 +182,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             e.HasKey(x => x.DeviceId);
             e.HasOne<Device>().WithOne().HasForeignKey<DeviceUpdateStatus>(x => x.DeviceId).OnDelete(DeleteBehavior.Cascade);
+        });
+        // 连接记录：按设备、时间倒着查，删旧的也走这个索引
+        b.Entity<DeviceConnectionEvent>(e =>
+        {
+            e.HasIndex(x => new { x.DeviceId, x.At });
+            e.HasOne<Device>().WithMany().HasForeignKey(x => x.DeviceId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<RemoteSessionTelemetry>(e =>
         {

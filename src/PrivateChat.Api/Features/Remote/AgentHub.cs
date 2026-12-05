@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -12,41 +13,61 @@ namespace PrivateChat.Api.Features.Remote;
 /// Agent 连着不算主人"在线"（否则主人永远收不到推送），也收不到聊天消息。
 /// </summary>
 [Authorize(AuthenticationSchemes = AuthSchemes.DeviceToken)]
-public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteNotifier notifier, AppDbContext db, ILogger<AgentHub> logger) : Hub
+public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteNotifier notifier, DeviceConnectionLogService connections,
+    AppDbContext db, ILogger<AgentHub> logger) : Hub
 {
+    /// <summary>Context.Items 里这个连接连上的时刻（Stopwatch 时间戳），下线时算连了多久。</summary>
+    private const string ConnectedAtKey = "privatechat.connectedAt";
+
     private Guid DeviceId => Context.User?.DeviceId() ?? throw new HubException("需要设备令牌");
 
     public override async Task OnConnectedAsync()
     {
         var deviceId = DeviceId;
+        Context.Items[ConnectedAtKey] = Stopwatch.GetTimestamp();
         // 同一台设备的旧连接（网络切换后旧连接还没超时）：断掉
         agents.Connected(deviceId, Context)?.Context.Abort();
         try
         {
             logger.LogInformation("Agent 上线：设备 {Device}", deviceId);
+            await connections.RecordServerAsync(deviceId, "online", "ok");
             await notifier.DeviceChangedAsync(deviceId);
             foreach (var request in await remote.OpenRequestsAsync(deviceId, Context.ConnectionAborted))
                 await Clients.Caller.SendAsync(AgentHubEvents.SessionRequested, request);
             await base.OnConnectedAsync();
         }
-        catch
+        catch (Exception ex)
         {
-            // OnConnectedAsync 抛异常时 SignalR 不会再调 OnDisconnectedAsync：自己把登记撤掉，免得一直显示在线
-            if (agents.Disconnected(deviceId, Context.ConnectionId)) await notifier.DeviceChangedAsync(deviceId);
+            // OnConnectedAsync 抛异常时 SignalR 不会再调 OnDisconnectedAsync：自己把登记撤掉，免得一直显示在线；连接记录也在这里记下线
+            var current = agents.Disconnected(deviceId, Context.ConnectionId);
+            await connections.RecordServerAsync(deviceId, "offline", DeviceConnectionLogService.OfflineOutcome(ex, current),
+                DeviceConnectionLogService.CodeOf(ex), ConnectedMs());
+            if (current) await notifier.DeviceChangedAsync(deviceId);
             throw;
         }
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
-        if (Context.User?.DeviceId() is { } deviceId && agents.Disconnected(deviceId, Context.ConnectionId))
+        if (Context.User?.DeviceId() is { } deviceId)
         {
-            logger.LogInformation("Agent 下线：设备 {Device}", deviceId);
-            await remote.TouchAsync(deviceId);
-            await notifier.DeviceChangedAsync(deviceId);
+            var current = agents.Disconnected(deviceId, Context.ConnectionId);
+            var outcome = DeviceConnectionLogService.OfflineOutcome(exception, current);
+            var connectedMs = ConnectedMs();
+            await connections.RecordServerAsync(deviceId, "offline", outcome, DeviceConnectionLogService.CodeOf(exception), connectedMs);
+            if (current)
+            {
+                logger.LogInformation("Agent 下线：设备 {Device}（{Outcome}，连了 {Seconds} 秒）", deviceId, outcome, connectedMs / 1000);
+                await remote.TouchAsync(deviceId);
+                await notifier.DeviceChangedAsync(deviceId);
+            }
         }
         await base.OnDisconnectedAsync(exception);
     }
+
+    private int? ConnectedMs() => Context.Items.TryGetValue(ConnectedAtKey, out var value) && value is long start
+        ? (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(start).TotalMilliseconds)
+        : null;
 
     /// <summary>Agent 问：这次远程现在在服务器上的档位（见 <see cref="AgentHubEvents.SessionLevel"/>）。</summary>
     public Task<int?> SessionLevel(Guid sessionId) => remote.SessionLevelAsync(DeviceId, sessionId, Context.ConnectionAborted);

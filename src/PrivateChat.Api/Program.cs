@@ -147,6 +147,7 @@ builder.Services.AddScoped<RemoteRealtimeService>();
 builder.Services.AddScoped<RemoteService>();
 builder.Services.AddScoped<RemoteTelemetryService>();
 builder.Services.AddScoped<DeviceUpdateStatusService>();
+builder.Services.AddScoped<DeviceConnectionLogService>();
 builder.Services.AddScoped<SearchService>();
 builder.Services.AddHostedService<RemoteMaintenanceWorker>();
 builder.Services.AddHostedService<RemoteTelemetryRetentionWorker>();

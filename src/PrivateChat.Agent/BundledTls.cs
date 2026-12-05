@@ -99,6 +99,9 @@ public static class AgentTransport
         return $"程序自带的 TLS 1.3（BouncyCastle {LibraryVersion}，首选后量子 X25519MLKEM768；{why}）";
     }
 
+    /// <summary>连接记录里写的 Transport：自带的 TLS 是 bundled，别的（系统 TLS、明文 http）是 system。</summary>
+    public static string LogName(Uri server) => ModeFor(server) == TlsMode.Bundled ? "bundled" : "system";
+
     /// <summary>请求实际要用的地址：自带 TLS 时 https → http、wss → ws，端口由处理器决定；否则原样。</summary>
     public static Uri Address(Uri uri)
     {
