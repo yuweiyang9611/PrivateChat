@@ -24,7 +24,11 @@ export function diagnosticNote(value: unknown): string | undefined {
   return Array.from(text).slice(0, 160).join('')
 }
 
-type AttemptDetails = Pick<ViewerFastAttemptTelemetry, 'gatherMs' | 'localCandidateType' | 'remoteCandidateType' | 'failureReason'>
+/** 出第一帧之前的经过（时长、计数），见 FastAttemptProgress */
+const PROGRESS_FIELDS = ['answerMs', 'iceMs', 'connectedMs', 'firstPacketMs', 'packets', 'packetsLost', 'bytes', 'nacks', 'plis', 'framesDecoded', 'rttMs'] as const
+type ProgressField = typeof PROGRESS_FIELDS[number]
+
+type AttemptDetails = Pick<ViewerFastAttemptTelemetry, 'gatherMs' | 'localCandidateType' | 'remoteCandidateType' | 'failureReason' | ProgressField>
 
 type Line = NonNullable<ViewerStartupTelemetry['firstFrameLine']>
 type Outcome = ViewerFastAttemptTelemetry['outcome']
@@ -93,6 +97,10 @@ export class ViewerStartup {
     if (update.localCandidateType !== undefined) row.localCandidateType = candidateType(update.localCandidateType)
     if (update.remoteCandidateType !== undefined) row.remoteCandidateType = candidateType(update.remoteCandidateType)
     if (update.failureReason) row.failureReason = diagnosticNote(update.failureReason)
+    for (const field of PROGRESS_FIELDS) {
+      const v = duration(update[field])
+      if (v !== null) row[field] = v
+    }
     this.changed()
   }
 

@@ -91,10 +91,75 @@ export interface RemoteRealtimeEvents {
   stuck: () => void
   /** WebRTC 刚连上但首帧还没出来：可经控制通道立刻要一帧关键帧，不必等浏览器 PLI 或保活周期 */
   connected?: () => void
+  /** 出第一帧之前（和出第一帧那一刻）的经过，见 FastAttemptProgress：每次都是到现在为止的全部 */
+  progress?: (p: FastAttemptProgress) => void
 }
 
-/** 接上之后这么久还没出第一帧：算接不上 */
-const FIRST_FRAME_TIMEOUT_MS = 10_000
+/** 交回 answer 之后这么久还没出第一帧，而且最近一个画面包都没收到：算接不上 */
+export const FIRST_FRAME_TIMEOUT_MS = 10_000
+/**
+ * 画面包一直在来、只是第一帧还没齐（弱网上第一个关键帧要一轮一轮地补包）：最多等到这么久。
+ * 2026-12-05 那台电脑实测第一帧要 12 秒，原来 10 秒一到就掐掉重来，每次重来又要多花十几秒。
+ * 被控端那边等控制端确认等 35 秒（LineConfirmMs），比这里久。
+ */
+export const FIRST_FRAME_MAX_MS = 25_000
+/** 这么久里收到过新的画面包，就算"还在来" */
+const FIRST_FRAME_PROGRESS_MS = 3_000
+/** 出第一帧之前多久看一次接收统计（"包还在不在来"，顺带给遥测记下第一个包什么时候到） */
+const STARTUP_POLL_MS = 250
+
+/**
+ * 判断"第一帧还要不要接着等"：10 秒内不管；过了 10 秒，最近 3 秒还有新的画面包到就接着等，最多等到 25 秒。
+ * 一个包都没来过、或者包停了，过了 10 秒就算接不上（和以前一样）。
+ */
+export class FirstFrameWatch {
+  private packets = 0
+  private lastPacketAt = Number.NEGATIVE_INFINITY
+  private readonly since: number
+
+  constructor(since: number) { this.since = since }
+
+  /** 取到一次接收统计：packets 是到现在一共收到的画面包 */
+  packetsSeen(now: number, packets: number): void {
+    if (packets > this.packets) {
+      this.packets = packets
+      this.lastPacketAt = now
+    }
+  }
+
+  /** 接不上了的话返回原因；还该接着等是 null */
+  expired(now: number): string | null {
+    const waited = now - this.since
+    if (waited >= FIRST_FRAME_MAX_MS) return `${FIRST_FRAME_MAX_MS / 1000} 秒没有出画面（收到了画面包）`
+    if (waited >= FIRST_FRAME_TIMEOUT_MS && now - this.lastPacketAt > FIRST_FRAME_PROGRESS_MS)
+      return this.packets > 0 ? `${Math.floor(waited / 1000)} 秒没有出画面（画面包停了）` : `${FIRST_FRAME_TIMEOUT_MS / 1000} 秒没有出画面`
+    return null
+  }
+}
+
+/**
+ * 一次拉流从开始到出第一帧（或失败）的经过，给遥测看慢在哪一步：时间都从开始拉流算起（毫秒），
+ * 计数是到现在为止这条线路上的画面（不含声音）。没量到的不给。
+ */
+export interface FastAttemptProgress {
+  /** 交回 answer */
+  answerMs?: number
+  /** ICE 连上 */
+  iceMs?: number
+  /** DTLS 也握完（WebRTC 连上） */
+  connectedMs?: number
+  /** 收到第一个画面包（每 250 ms 看一次统计，精度就是这么多） */
+  firstPacketMs?: number
+  packets?: number
+  packetsLost?: number
+  bytes?: number
+  nacks?: number
+  /** 向对方要过几次关键帧（PLI + FIR） */
+  plis?: number
+  framesDecoded?: number
+  /** 到 SFU 的往返 */
+  rttMs?: number
+}
 /** 出过画面之后这么久没有新的一帧：算断了。屏幕不动时被控端也会每 2 秒发一帧保活 */
 const STALL_TIMEOUT_MS = 7_000
 /** 连接断开这么久没恢复：算断了 */
@@ -276,6 +341,11 @@ export class RemoteRealtime {
   private previous: Sample | null = null
   private readonly playbackCounters = new FastPlaybackCounters()
   private firstTimer: number | undefined
+  private firstWatch: FirstFrameWatch | null = null
+  private startupStatsPending = false
+  /** 这次拉流从什么时候开始（performance.now()），和已经量到的经过 */
+  private startedAt = 0
+  private readonly startup: FastAttemptProgress = {}
   private disconnectTimer: number | undefined
   private meter: { context: AudioContext; analyser: AnalyserNode; data: Float32Array<ArrayBuffer> } | null = null
   /** 测试用：最近一次量到的声音峰值（0..1） */
@@ -318,6 +388,7 @@ export class RemoteRealtime {
   async start(): Promise<void> {
     const path = { id: this.sessionId }
     let stage = '获取快速线路配置或拉流'
+    this.startedAt = performance.now()
     try {
       const infoPromise = this.prefetchedInfo
         ? this.prefetchedInfo.then((cached) => cached ?? unwrap(api.GET('/api/remote/sessions/{id}/realtime', { params: { path } })))
@@ -334,6 +405,9 @@ export class RemoteRealtime {
       this.pc = pc
       pc.ontrack = (e) => this.onTrack(e)
       pc.onconnectionstatechange = () => this.onConnectionState(pc)
+      pc.oniceconnectionstatechange = () => {
+        if (this.pc === pc && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')) this.noteStartup('iceMs')
+      }
 
       stage = '应用 offer'
       await pc.setRemoteDescription({ type: 'offer', sdp: pulled.offer })
@@ -356,9 +430,12 @@ export class RemoteRealtime {
       stage = '提交 answer'
       await unwrap(api.POST('/api/remote/sessions/{id}/realtime/renegotiate', { params: { path }, body: { answer: pc.localDescription?.sdp ?? '' } }))
       if (this.closed) return
-      this.firstTimer = window.setTimeout(() => {
-        if (!this.started) this.fail('10 秒没有出画面')
-      }, FIRST_FRAME_TIMEOUT_MS)
+      this.noteStartup('answerMs')
+      // 还没出第一帧就一直看着：画面包在来就接着等（最多 25 秒），没来 / 停了 10 秒算接不上（见 FirstFrameWatch）
+      if (!this.started) {
+        this.firstWatch = new FirstFrameWatch(performance.now())
+        this.firstTimer = window.setInterval(() => this.checkStartup(), STARTUP_POLL_MS)
+      }
     } catch (e) {
       const detail = e instanceof RemoteApiError ? (e.status ? `HTTP ${e.status}` : '网络不通')
         : e instanceof DOMException && ['OperationError', 'InvalidStateError', 'NotSupportedError', 'SyntaxError'].includes(e.name) ? e.name : '失败'
@@ -404,7 +481,11 @@ export class RemoteRealtime {
         this.paint(video, this.mediaTimeOf(metadata), perFrame ? metadata?.receiveTime ?? _now ?? performance.now() : Number.NEGATIVE_INFINITY, this.fastRttMs)
         if (!this.started) {
           this.started = true
-          window.clearTimeout(this.firstTimer)
+          window.clearInterval(this.firstTimer)
+          this.firstWatch = null
+          // 出第一帧时一共收了多少包、补了几次：再取一次统计记下来（第一帧来得比 250 ms 一次的统计还快时，第一个包就算这时候到的）
+          this.startup.firstPacketMs ??= Math.round(performance.now() - this.startedAt)
+          void this.sampleStartup()
           this.stuckTimer = window.setInterval(() => void this.checkReceiving(), STUCK_POLL_MS)
           this.applyAudio()
           this.on.first()
@@ -448,6 +529,7 @@ export class RemoteRealtime {
     window.clearTimeout(this.disconnectTimer)
     if (pc.connectionState === 'connected' && !this.started && !this.notifiedConnected) {
       this.notifiedConnected = true
+      this.noteStartup('connectedMs')
       this.on.connected?.()
       if (this.on.candidates) void pc.getStats().then((stats) => this.observeCandidatePair(stats)).catch(() => undefined)
     }
@@ -458,6 +540,57 @@ export class RemoteRealtime {
         if (this.pc === pc && pc.connectionState !== 'connected') this.fail('连接断开')
       }, DISCONNECT_TIMEOUT_MS)
     }
+  }
+
+  /** 出第一帧之前的某一步到了：记下从开始拉流起用了多久（只记第一次） */
+  private noteStartup(step: 'answerMs' | 'iceMs' | 'connectedMs' | 'firstPacketMs'): void {
+    if (this.closed || this.started || this.startup[step] !== undefined) return
+    this.startup[step] = Math.round(performance.now() - this.startedAt)
+    this.on.progress?.({ ...this.startup })
+  }
+
+  /** 出第一帧之前每 250 ms：到点了没有（见 FirstFrameWatch），再取一次统计看包还在不在来 */
+  private checkStartup(): void {
+    const watch = this.firstWatch
+    if (!watch || this.closed || this.started) return
+    const reason = watch.expired(performance.now())
+    if (reason) {
+      this.fail(reason)
+      return
+    }
+    // 上一次还没取回来（浏览器忙）就不再叠一次
+    if (!this.startupStatsPending) void this.sampleStartup()
+  }
+
+  /** 取一次接收统计：给 FirstFrameWatch 看包数，给遥测报到现在为止的经过 */
+  private async sampleStartup(): Promise<void> {
+    const pc = this.pc
+    if (!pc || this.closed) return
+    this.startupStatsPending = true
+    let stats: RTCStatsReport
+    try {
+      stats = await pc.getStats()
+    } catch {
+      return
+    } finally {
+      this.startupStatsPending = false
+    }
+    if (this.closed || this.pc !== pc) return
+    const p = this.startup
+    stats.forEach((s: Record<string, unknown>) => {
+      if (s.type !== 'inbound-rtp' || s.kind !== 'video') return
+      p.packets = Number(s.packetsReceived ?? 0)
+      p.packetsLost = Math.max(0, Number(s.packetsLost ?? 0))
+      p.bytes = Number(s.bytesReceived ?? 0)
+      p.nacks = Number(s.nackCount ?? 0)
+      p.plis = Number(s.pliCount ?? 0) + Number(s.firCount ?? 0)
+      p.framesDecoded = Number(s.framesDecoded ?? 0)
+    })
+    const rtt = selectedCandidatePair(stats)?.currentRoundTripTime
+    if (typeof rtt === 'number') p.rttMs = Math.round(rtt * 1000)
+    if (!this.started && (p.packets ?? 0) > 0 && p.firstPacketMs === undefined) p.firstPacketMs = Math.round(performance.now() - this.startedAt)
+    this.firstWatch?.packetsSeen(performance.now(), p.packets ?? 0)
+    this.on.progress?.({ ...p })
   }
 
   /**
@@ -637,7 +770,8 @@ export class RemoteRealtime {
   close(): void {
     if (this.closed) return
     this.closed = true
-    window.clearTimeout(this.firstTimer)
+    window.clearInterval(this.firstTimer)
+    this.firstWatch = null
     window.clearTimeout(this.disconnectTimer)
     window.clearInterval(this.stuckTimer)
     const pc = this.pc
@@ -645,6 +779,7 @@ export class RemoteRealtime {
     if (pc) {
       pc.ontrack = null
       pc.onconnectionstatechange = null
+      pc.oniceconnectionstatechange = null
       pc.close()
     }
     this.video.pause()

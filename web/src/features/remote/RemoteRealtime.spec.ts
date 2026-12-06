@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { RemoteRealtime, SilenceWatch, StallWatch, StuckWatch, candidateTypeOf, gatherAnswer, nominatedTypes, withStereo } from './RemoteRealtime'
+import { FIRST_FRAME_MAX_MS, FirstFrameWatch, RemoteRealtime, SilenceWatch, StallWatch, StuckWatch, candidateTypeOf, gatherAnswer, nominatedTypes, withStereo } from './RemoteRealtime'
 import { ViewerStartup } from './viewerStartup'
 
 it('回退到已提名且成功的候选对，仅上传类型', () => {
@@ -361,5 +361,87 @@ describe('快速线路：answer ICE 收集不再死等满 1 秒', () => {
     vi.advanceTimersByTime(1)
     await p
     expect(resolved).toBe(true)
+  })
+})
+
+describe('快速线路：第一帧还没出来时，画面包在来就接着等', () => {
+  /** 每 250 毫秒看一次；packets(now) 说到这一刻一共收到多少个画面包。返回第一次判定接不上的时刻和原因 */
+  const firstExpiry = (packets: (now: number) => number, until = 40_000): [number, string] | null => {
+    const watch = new FirstFrameWatch(0)
+    for (let now = 0; now <= until; now += 250) {
+      const reason = watch.expired(now)
+      if (reason) return [now, reason]
+      watch.packetsSeen(now, packets(now))
+    }
+    return null
+  }
+
+  it('一个包都没来：10 秒算接不上（和以前一样）', () => {
+    expect(firstExpiry(() => 0)).toEqual([10_000, '10 秒没有出画面'])
+  })
+
+  it('包一直在来（弱网上第一个关键帧在一轮一轮补）：过了 10 秒接着等，最多等到 25 秒', () => {
+    const at = firstExpiry((now) => Math.floor(now / 100))
+    expect(at?.[0]).toBe(FIRST_FRAME_MAX_MS)
+    expect(at?.[1]).toContain('25 秒没有出画面')
+  })
+
+  it('12 秒才出第一帧的那种（2026-12-05 实测）：10 秒时包还在来，不掐掉', () => {
+    expect(firstExpiry((now) => Math.floor(now / 100), 12_000)).toBeNull()
+  })
+
+  it('来过包、后来停了：过了 10 秒、停了 3 秒以上就算接不上', () => {
+    // 2 秒到 6 秒之间来了包，之后再没有：10 秒时已经停了 4 秒
+    expect(firstExpiry((now) => (now < 2000 ? 0 : Math.floor((Math.min(now, 6000) - 2000) / 100)))).toEqual([10_000, '10 秒没有出画面（画面包停了）'])
+    // 一直来到 11 秒才停：停满 3 秒之后（14.25 秒）判定
+    expect(firstExpiry((now) => Math.floor(Math.min(now, 11_000) / 100))).toEqual([14_250, '14 秒没有出画面（画面包停了）'])
+  })
+})
+
+describe('快速线路：出第一帧之前的经过（遥测）', () => {
+  it('取统计时报到现在为止的包数、丢包、重发、关键帧请求和往返，第一个包到的时间只记一次', async () => {
+    const progress = vi.fn()
+    const realtime = new RemoteRealtime('session', vi.fn(), { first: vi.fn(), failed: vi.fn(), audio: vi.fn(), stuck: vi.fn(), progress })
+    const video = { type: 'inbound-rtp', kind: 'video', packetsReceived: 0, packetsLost: 0, bytesReceived: 0, nackCount: 0, pliCount: 0, firCount: 0, framesDecoded: 0 }
+    const stats = new Map<string, object>([
+      ['v', video], ['a', { type: 'inbound-rtp', kind: 'audio', packetsReceived: 50 }],
+      ['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+      ['p', { type: 'candidate-pair', currentRoundTripTime: 0.24, localCandidateId: 'l', remoteCandidateId: 'r' }],
+    ])
+    const now = vi.spyOn(performance, 'now')
+    Object.assign(realtime, { pc: { getStats: vi.fn(async () => stats) }, startedAt: 1000, firstWatch: new FirstFrameWatch(1500) })
+    const sample = () => (realtime as unknown as { sampleStartup(): Promise<void> }).sampleStartup()
+
+    now.mockReturnValue(3000)
+    await sample()
+    expect(progress).toHaveBeenLastCalledWith({ packets: 0, packetsLost: 0, bytes: 0, nacks: 0, plis: 0, framesDecoded: 0, rttMs: 240 })
+
+    Object.assign(video, { packetsReceived: 40, packetsLost: 9, bytesReceived: 46_000, nackCount: 12, pliCount: 1, firCount: 1 })
+    now.mockReturnValue(5250)
+    await sample()
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ firstPacketMs: 4250, packets: 40, packetsLost: 9, bytes: 46_000, nacks: 12, plis: 2 }))
+
+    Object.assign(video, { packetsReceived: 80 })
+    now.mockReturnValue(6000)
+    await sample()
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ firstPacketMs: 4250, packets: 80 }))
+    now.mockRestore()
+  })
+
+  it('交回 answer 之后改成按"包在不在来"判定：包一直在来，过了 10 秒也不报失败', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] })
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined) // jsdom 没有实现
+    const failed = vi.fn()
+    const realtime = new RemoteRealtime('session', vi.fn(), { first: vi.fn(), failed, audio: vi.fn(), stuck: vi.fn() })
+    let packets = 0
+    const getStats = vi.fn(async () => new Map<string, object>([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: (packets += 5) }]]))
+    Object.assign(realtime, { pc: { getStats, close: vi.fn() }, startedAt: performance.now(), firstWatch: new FirstFrameWatch(performance.now()) })
+    Object.assign(realtime, { firstTimer: setInterval(() => (realtime as unknown as { checkStartup(): void }).checkStartup(), 250) })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(failed).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(failed).toHaveBeenCalledWith(expect.stringContaining('25 秒没有出画面'), expect.anything())
+    pause.mockRestore()
+    vi.useRealTimers()
   })
 })

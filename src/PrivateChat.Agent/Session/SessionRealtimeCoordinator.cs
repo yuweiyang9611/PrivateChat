@@ -9,8 +9,13 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
     NetworkEstimator relay, SessionTelemetry? telemetry, CancellationToken stopped, Func<bool> peerConnected,
     Action<RemoteTransportState, int, string> sendTransport)
 {
-    /// <summary>接通之后控制端这么久还没说收到画面：它那边没接上，回中继。</summary>
-    private const int LineConfirmMs = 12_000;
+    /// <summary>
+    /// 接通之后控制端这么久还没说收到画面：它那边没接上，回中继。
+    /// 控制端自己只要画面包还在来就最多等 25 秒（弱网上第一个关键帧要补好几轮才齐，见网页 FirstFrameWatch），
+    /// 再加上它拉流、交回 answer 的那几秒：这边要等得比它久，不然它就要出画面时被这边先掐掉（2026-12-05 实测首帧要 12 秒，原来只等 12 秒）。
+    /// 控制端真接不上时它会先说（改回中继），这里只是它那边没了音讯时的兜底。
+    /// </summary>
+    private const int LineConfirmMs = 35_000;
     /// <summary>控制端这么久没有汇报接收情况：它那边多半收不到了，回中继。</summary>
     private const int LineSilenceMs = 10_000;
     /// <summary>快速线路的连接断开这么久没恢复：回中继。</summary>

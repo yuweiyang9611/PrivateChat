@@ -98,6 +98,19 @@ function viewerMetrics(a: ViewerFastAttemptTelemetry): Metric[] {
   const metrics: Metric[] = [['publisherWait', elapsed(a.publisherWaitMs)], ['pullToFirstFrame', elapsed(a.pullToFirstFrameMs)]]
   if (a.gatherMs != null) metrics.push(['gather', elapsed(a.gatherMs)])
   if (a.localCandidateType || a.remoteCandidateType) metrics.push(['selectedPath', selectedPath(a)])
+  // 0.8.22 起：拉流之后每一步到了没有、第一帧之前收了多少包（老网页报的没有这些，不显示）
+  const steps = [['answer', a.answerMs], ['iceConnected', a.iceMs], ['dtlsConnected', a.connectedMs], ['firstPacket', a.firstPacketMs]] as const
+  for (const [key, ms] of steps) if (ms != null) metrics.push([key, elapsed(ms)])
+  if (a.packets != null) {
+    const lost = a.packetsLost ?? 0
+    metrics.push(['videoPackets', t('remote.diagnostics.media.packetsValue', {
+      received: value(a.packets), lost: value(lost), share: a.packets + lost > 0 ? value((100 * lost) / (a.packets + lost)) : '0' })])
+  }
+  if (a.bytes != null) metrics.push(['videoBytes', `${value(a.bytes / 1000)} KB`])
+  if (a.nacks != null) metrics.push(['nackRequests', value(a.nacks)])
+  if (a.plis != null) metrics.push(['keyRequests', value(a.plis)])
+  if (a.framesDecoded != null) metrics.push(['decodedFrames', value(a.framesDecoded)])
+  if (a.rttMs != null) metrics.push(['sfuRtt', elapsed(a.rttMs)])
   return metrics
 }
 

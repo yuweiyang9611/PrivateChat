@@ -632,6 +632,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             var screens = _source.Screens();
             var screen = screens.FirstOrDefault(s => s.Index == controls._monitor) ?? screens.FirstOrDefault(s => s.IsPrimary) ?? screens[0];
             var (width, height) = CaptureSize(settings, screen, net, frameInterval, now);
+            // 快速线路刚接通、控制端还没在上面出画面：先编小一点（见 LineStart）
+            if (line is { Confirmed: false }) (width, height) = LineStart.Size((width, height), screen.Bounds.Width, screen.Bounds.Height);
 
             // 采集（含比较变化）、编码（含转 NV12）各用了多久：统计里报给控制端，自动档据此判断这台电脑忙不忙得过来。
             // 先采集、再（需要时）重建编码器：桌面复制第一次采集时才知道这块显示器接在哪张卡上（编码器挑同一张卡上的），
@@ -740,7 +742,9 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 }
                 controls._announce = false;
                 controls._keyRequested = true;
-                var lowered = !settings.AutoResolution ? "" : _auto.Reason switch
+                var normal = settings.AutoResolution ? _auto.Size : settings.Box(screen.Bounds.Width, screen.Bounds.Height);
+                var lowered = line is { Confirmed: false } && (width, height) != normal ? "（快速线路刚接通，先发小画面）"
+                    : !settings.AutoResolution ? "" : _auto.Reason switch
                 {
                     AutoResolutionReason.Network => "（网络慢，降了分辨率）",
                     AutoResolutionReason.Cpu => "（电脑忙不过来，降了分辨率）",
@@ -868,6 +872,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
         {
             var (settings, line, _, net, now, frameInterval, frameMs) = context;
             var key = controls._keyRequested || _needEpochKey || firstContent;
+            // 快速线路刚接通、控制端还没在上面出画面（见 LineStart）：每帧都卡在小预算里，也不补清晰（确认后按正常大小重建，补了也白补）
+            var starting = line is { Confirmed: false };
             var sustained = now - _lastChangeAt < 300;
             var refining = false;
             var quality = 0;
@@ -880,9 +886,10 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             {
                 if (key || changedTiles > 0)
                 {
-                    quality = _planner!.Plan(_changed, changedTiles, key, sustained, net.ChangeBudget(now, sustained && !key, frameMs), net.Credit(now));
+                    var budget = net.ChangeBudget(now, sustained && !key, frameMs);
+                    quality = _planner!.Plan(_changed, changedTiles, key, sustained, starting ? LineStart.Budget(budget) : budget, net.Credit(now));
                 }
-                else if (now - _lastChangeAt >= 150 && net.InFlight == 0
+                else if (!starting && now - _lastChangeAt >= 150 && net.InFlight == 0
                     && _planner!.Refine(net.Credit(now), force: net.Idle(now) && now - _lastSentAt >= 1000) is { } to)
                 {
                     // 画面停了：等前面的帧都确认了（线路是空的）再补清晰，一步一步来
@@ -900,19 +907,20 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             {
                 if (changedTiles == 0 && _fallbackRefine <= 0 && !key && !keepAlive) return null;
                 _fallbackRefine = changedTiles > 0 ? (int)Math.Ceiling(FallbackRefineMs / frameInterval) : Math.Max(0, _fallbackRefine - 1);
-                bitrate = Math.Clamp(net.TargetKbps, MinKbps, settings.MaxKbps);
+                bitrate = Math.Clamp(starting ? LineStart.Kbps(net.TargetKbps) : net.TargetKbps, MinKbps, settings.MaxKbps);
             }
             return new FramePlan(key, sustained, refining, quality, forceFresh, learn, bitrate);
         }
 
         private void TrackFrameCost(FrameContext context, int changedTiles, bool sustained, long captureTicks, long encodeTicks)
         {
-            var (settings, _, _, _, now, frameInterval, _) = context;
+            var (settings, line, _, _, now, frameInterval, _) = context;
             media.Counters.MeasureFrame(captureTicks, encodeTicks);
             // 自动档只看画面持续在动时的帧：偶尔一帧（打字、鼠标）慢一点不要紧。
             // 电脑忙降了一级、或者降了发现没快多少又退回去：下一轮按新的大小重建编码器
             var rungBefore = _auto.Rung;
-            if (settings.AutoResolution && changedTiles > 0 && sustained
+            // 快速线路刚接通时编的是小画面（见 LineStart），量到的用时不是自动档这一级的
+            if (settings.AutoResolution && changedTiles > 0 && sustained && line is not { Confirmed: false }
                 && _auto.OnFrameCost((captureTicks + encodeTicks) * 1000.0 / Stopwatch.Frequency, frameInterval, now) is { } cpuStep)
             {
                 AgentLog.Info(cpuStep);

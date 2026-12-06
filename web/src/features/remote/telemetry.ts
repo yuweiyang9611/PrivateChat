@@ -136,6 +136,19 @@ export interface ViewerFastAttemptTelemetry {
   localCandidateType?: IceCandidateType | null
   remoteCandidateType?: IceCandidateType | null
   failureReason?: string | null
+  /** 0.8.22 起：从开始拉流起到交回 answer、ICE 连上、DTLS 握完、收到第一个画面包各用了多久 */
+  answerMs?: number | null
+  iceMs?: number | null
+  connectedMs?: number | null
+  firstPacketMs?: number | null
+  /** 0.8.22 起：到出第一帧（没出就是到失败 / 取消）为止的画面包、丢包、字节、重发请求、关键帧请求（PLI + FIR）、解出的帧、到 SFU 的往返 */
+  packets?: number | null
+  packetsLost?: number | null
+  bytes?: number | null
+  nacks?: number | null
+  plis?: number | null
+  framesDecoded?: number | null
+  rttMs?: number | null
 }
 
 export interface ViewerStartupTelemetry {

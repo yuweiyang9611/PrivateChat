@@ -88,7 +88,10 @@ public static class TelemetrySanitizer
             (start.Attempts ?? []).Where(a => a is { Attempt: > 0, Outcome: "firstFrame" or "failed" or "cancelled" or "pending" })
                 .TakeLast(8).Select(a => new ViewerFastAttemptTelemetry(a.Attempt, a.Outcome, Duration(a.TotalMs),
                     DurationOrNull(a.PublisherWaitMs), DurationOrNull(a.PullToFirstFrameMs), Clamp(a.GatherMs, 86_400_000),
-                    Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType), a.Outcome == "failed" ? Diagnostic(a.FailureReason) : null)).ToArray()) : null,
+                    Candidate(a.LocalCandidateType), Candidate(a.RemoteCandidateType), a.Outcome == "failed" ? Diagnostic(a.FailureReason) : null,
+                    DurationOrNull(a.AnswerMs), DurationOrNull(a.IceMs), DurationOrNull(a.ConnectedMs), DurationOrNull(a.FirstPacketMs),
+                    NonnegativeOrNull(a.Packets), NonnegativeOrNull(a.PacketsLost), NonnegativeOrNull(a.Bytes), NonnegativeOrNull(a.Nacks),
+                    NonnegativeOrNull(a.Plis), NonnegativeOrNull(a.FramesDecoded), Clamp(a.RttMs, 60_000))).ToArray()) : null,
         v.Playback is { } p ? new ViewerPlaybackTelemetry(
             NonnegativeOrNull(p.FastFramesDecoded), NonnegativeOrNull(p.FastFramesDropped), NonnegativeOrNull(p.FastNackRequests),
             NonnegativeOrNull(p.FastRetransmittedPackets), p.FastDecodeMs is { Samples: > 0 } ? Stat(p.FastDecodeMs) : null,

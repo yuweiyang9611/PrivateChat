@@ -159,9 +159,18 @@ public sealed record ViewerDesktopTelemetry(int? PauseCount = null, int? PausedM
 public sealed record ViewerStartupTelemetry(int? RequestToFirstFrameMs, int? ConnectToFirstFrameMs,
     string? FirstFrameLine, IReadOnlyList<ViewerFastAttemptTelemetry> Attempts);
 
+/// <summary>
+/// 控制端一次拉快速线路的经过。0.8.22 起还有：从开始拉流起到交回 answer（AnswerMs）、ICE 连上（IceMs）、DTLS 也握完（ConnectedMs）、
+/// 收到第一个画面包（FirstPacketMs，每 250 ms 看一次统计，精度就是这么多）各用了多久；
+/// 到出第一帧（没出就是到失败 / 取消）为止收到的画面包、丢的包、字节、要过几次重发（NACK）、几次关键帧（PLI + FIR）、
+/// 解出几帧、到 SFU 的往返（毫秒）。弱网上用来分清慢在握手、在第一个包、还是在补包。
+/// </summary>
 public sealed record ViewerFastAttemptTelemetry(int Attempt, string Outcome, int TotalMs,
     int? PublisherWaitMs, int? PullToFirstFrameMs, int? GatherMs = null, string? LocalCandidateType = null,
-    string? RemoteCandidateType = null, string? FailureReason = null);
+    string? RemoteCandidateType = null, string? FailureReason = null,
+    int? AnswerMs = null, int? IceMs = null, int? ConnectedMs = null, int? FirstPacketMs = null,
+    int? Packets = null, int? PacketsLost = null, int? Bytes = null, int? Nacks = null, int? Plis = null,
+    int? FramesDecoded = null, int? RttMs = null);
 
 public sealed record ViewerPlaybackTelemetry(int? FastFramesDecoded, int? FastFramesDropped, int? FastNackRequests,
     int? FastRetransmittedPackets, TelemetryStat? FastDecodeMs, TelemetryStat? RelayDecodeQueue, int? RelaySkippedUntilKey);

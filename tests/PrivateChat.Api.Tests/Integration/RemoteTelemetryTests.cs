@@ -246,7 +246,8 @@ public partial class RemoteTelemetryTests
         var session = await ActiveSessionAsync(agent, x.Admin); // 管理员控制 Bob 的电脑
 
         var publisherAttempt = new PublisherAttemptTelemetry(2, "connected", "relay", 820, 20, 100, 200, 500, "relay", "host");
-        var viewerAttempt = new ViewerFastAttemptTelemetry(1, "firstFrame", 1830, 1000, 830, 205, "srflx", "relay");
+        var viewerAttempt = new ViewerFastAttemptTelemetry(1, "firstFrame", 1830, 1000, 830, 205, "srflx", "relay",
+            AnswerMs: 300, IceMs: 450, ConnectedMs: 520, FirstPacketMs: 600, Packets: 96, PacketsLost: 19, Bytes: 104_000, Nacks: 23, Plis: 1, FramesDecoded: 1, RttMs: 240);
         var agentReport = TelemetrySamples.Agent() with {
             PublisherAttempts = [publisherAttempt], Desktop = new(Transitions: 3, LastCaptureProblem: "DuplicateOutput1：E_ACCESSDENIED (0x80070005)"),
             Connection = new("service", "managed", 0, 45, 312, "X25519MLKEM768")
@@ -651,6 +652,20 @@ public class TelemetrySanitizerTests
         Assert.Equal(["NotYet", "CannotFollow"], v.Desktop.PauseReasons);
         Assert.Equal((100_000_000, 0, (string?)null), (v.RelayReconnects, v.AudioSeconds, v.Kex));
         Assert.Equal(new ViewerFastAttemptTelemetry(1, "failed", 10, 1, 9, 0, "host", null, "<已脱敏>"), Assert.Single(v.Startup!.Attempts));
+    }
+
+    [Fact]
+    public void Viewer_fast_attempt_progress_drops_negative_values_and_caps_durations()
+    {
+        var v = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with
+        {
+            Startup = new(null, null, null, [new(1, "failed", 26_000, 6_000, 25_000,
+                AnswerMs: 1_200, IceMs: -1, ConnectedMs: int.MaxValue, FirstPacketMs: 9_000,
+                Packets: 140, PacketsLost: -3, Bytes: 151_000, Nacks: 37, Plis: -1, FramesDecoded: 0, RttMs: 90_000)])
+        });
+        var a = Assert.Single(v.Startup!.Attempts);
+        Assert.Equal((1_200, (int?)null, 86_400_000, 9_000), (a.AnswerMs, a.IceMs, a.ConnectedMs, a.FirstPacketMs));
+        Assert.Equal((140, (int?)null, 151_000, 37, (int?)null, 0, 60_000), (a.Packets, a.PacketsLost, a.Bytes, a.Nacks, a.Plis, a.FramesDecoded, a.RttMs));
     }
 
     [Fact]

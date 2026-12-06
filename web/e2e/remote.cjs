@@ -577,8 +577,11 @@ async function moveOnCanvas(page, fx, fy) {
 
     // 掐掉 SFU 上网页这一头的连接：网页收不到画面，不拿中继的顶上；画面上说明原因，自己重新接上；会话不断
     const subscriber = await liveSubscriber()
+    const dropMark = agent.out.length
+    const droppedAt = Date.now()
     await sfu.drop(subscriber.id)
     const broke = await until(async () => (await lineNow()) === 'connecting', 20000, 100)
+    const brokeAfterMs = Date.now() - droppedAt
     const toldText = await lineProblem.waitFor({ timeout: 5000 }).then(() => lineProblem.textContent(), () => '')
     const seen = new Set()
     const reconnected = await until(async () => {
@@ -589,7 +592,8 @@ async function moveOnCanvas(page, fx, fy) {
     check('快速线路断了：不换到标准线路，画面上说明原因，自己重新接上这条线路，会话不断',
       !!broke && toldText.includes('快速线路接不上') && !!reconnected && !seen.has('relay')
         && (await until(async () => (await fpsNow()) >= 5, 10000)) !== null && (await lineProblem.count()) === 0 && !(await ended()),
-      { broke: !!broke, told: toldText, reconnected: !!reconnected, lines: [...seen] })
+      { broke: !!broke, brokeAfterMs, told: toldText, reconnected: !!reconnected, lines: [...seen],
+        agent: agent.out.slice(dropMark).match(/[\d:.]+ \[\w+\] (快速线路|控制端)[^\r\n]*/g)?.slice(0, 8) })
 
     // 页面进了后台（切到别的标签页、窗口被盖住）：浏览器不再回调"出了一帧"，这段时间不能算成"没有画面"；
     // 线路要是真断了，后台时不去重新接（接上了也等不到第一帧，白算一次失败），回到前台马上接。
@@ -641,9 +645,11 @@ async function moveOnCanvas(page, fx, fy) {
     // Agent 每分钟上报一次；下面故意产生的一连串失败可能把成功记录挤出最近八次的窗口。
     connectedPublisher = await until(async () =>
       (await persistedSession())?.agent?.publisherAttempts?.find((a) => a.outcome === 'connected'), 65000, 1000)
+    // 停之前记时间：停的过程中 api 正在发给它的请求会被半路掐断（ResponseEnded，带堆栈的警告），那也属于预期。
+    // 往前多留 2 秒：docker 日志的时间是服务器的时钟，和这台电脑的可能差一点
+    sfuStoppedAt = new Date(Date.now() - 2000).toISOString()
     await sfu.close()
     sfu = null
-    sfuStoppedAt = new Date().toISOString()
     const broke3 = await until(async () => (await lineNow()) === 'connecting', 40000)
     const relayBefore = relayed.video
     const noPicture = await until(async () => (await fpsNow()) === 0, 15000)

@@ -472,6 +472,9 @@ export class RemoteClient {
       candidates: (local, remote) => {
         if (attempt !== undefined) this.telemetry?.startup.details(attempt, { localCandidateType: local, remoteCandidateType: remote })
       },
+      progress: p => {
+        if (attempt !== undefined) this.telemetry?.startup.details(attempt, p)
+      },
       audioPlayed: ms => this.telemetry?.audioPlayed(ms),
       failed: (reason, diagnostic) => {
         if (this.realtime === realtime) this.failRealtime(reason, true, diagnostic)

@@ -86,6 +86,29 @@ describe('会话诊断详情', () => {
     expect(root.textContent).toContain('HTTP 503')
   })
 
+  it('控制端拉流的每一步和首帧前收到的包（0.8.22 起）：有就显示，老网页没报就不显示', async () => {
+    const root = await display(null, {
+      startup: { requestToFirstFrameMs: null, connectToFirstFrameMs: null, firstFrameLine: null,
+        attempts: [{ attempt: 1, outcome: 'failed', totalMs: 26_000, publisherWaitMs: 6300, pullToFirstFrameMs: 25_100,
+          answerMs: 1200, iceMs: 3100, connectedMs: 4800, firstPacketMs: 5250,
+          packets: 80, packetsLost: 20, bytes: 92_500, nacks: 37, plis: 2, framesDecoded: 0, rttMs: 240 }] },
+    })
+    expect(reading(root, '拉流到交回 answer')).toBe('1.2 s')
+    expect(reading(root, '拉流到 ICE 连上')).toBe('3.1 s')
+    expect(reading(root, '拉流到 DTLS 握完')).toBe('4.8 s')
+    expect(reading(root, '拉流到收到第一个画面包')).toBe('5.25 s')
+    expect(reading(root, '首帧前的画面包')).toBe('收到 80 个，丢了 20 个（20%）')
+    expect(reading(root, '首帧前收到的画面数据')).toBe('92.5 KB')
+    expect(reading(root, 'NACK 请求数')).toBe('37')
+    expect(reading(root, '要关键帧次数（PLI + FIR）')).toBe('2')
+    expect(reading(root, '解码帧数')).toBe('0')
+    expect(reading(root, '到 SFU 的往返')).toBe('240 ms')
+    const old = await display(null, { startup: { requestToFirstFrameMs: null, connectToFirstFrameMs: null, firstFrameLine: null,
+      attempts: [{ attempt: 1, outcome: 'failed', totalMs: 300, publisherWaitMs: 0, pullToFirstFrameMs: 300 }] } })
+    expect(reading(old, '拉流到 ICE 连上')).toBeNull()
+    expect(reading(old, '首帧前的画面包')).toBeNull()
+  })
+
   it('托盘和系统 TLS 使用本地化名称，仅被控端上报零秒也显示声音说明', async () => {
     const root = await display({ connection: { agentMode: 'user', tlsMode: 'system', audioSeconds: 0 } }, null)
     expect(reading(root, '程序运行模式')).toBe('用户托盘')

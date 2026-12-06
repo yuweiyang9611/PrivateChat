@@ -119,4 +119,21 @@ describe('控制端起播计时', () => {
       firstFrameLine: 'relay', requestToFirstFrameMs: null, connectToFirstFrameMs: null,
     })
   })
+
+  it('出第一帧之前的经过按尝试序号记下：只收非负整数，第一帧之后才取回的统计也填回那一次，刷新后还在', () => {
+    const t = new ViewerTelemetry()
+    const attempt = t.startup.pulling(0)
+    t.startup.details(attempt, { answerMs: 1200, iceMs: 3100 })
+    t.startup.details(attempt, { connectedMs: 4800, firstPacketMs: 5250, packets: 40, packetsLost: -1, bytes: 46_000, nacks: 12.5, plis: 2, rttMs: 240 })
+    t.startup.painted(11_900, 'realtime')
+    t.startup.details(attempt, { packets: 96, framesDecoded: 1 })
+    const expected = { attempt: 1, outcome: 'firstFrame', answerMs: 1200, iceMs: 3100, connectedMs: 4800, firstPacketMs: 5250,
+      packets: 96, bytes: 46_000, plis: 2, framesDecoded: 1, rttMs: 240 }
+    const row = t.startup.snapshot(12_000)!.attempts[0]!
+    expect(row).toMatchObject(expected)
+    expect(row.packetsLost).toBeUndefined()
+    expect(row.nacks).toBeUndefined()
+    const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(12_000))))!
+    expect(restored.startup.snapshot(1)!.attempts[0]).toMatchObject(expected)
+  })
 })

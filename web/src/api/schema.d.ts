@@ -4934,6 +4934,28 @@ export interface components {
             localCandidateType?: null | string;
             remoteCandidateType?: null | string;
             failureReason?: null | string;
+            /** Format: int32 */
+            answerMs?: null | number;
+            /** Format: int32 */
+            iceMs?: null | number;
+            /** Format: int32 */
+            connectedMs?: null | number;
+            /** Format: int32 */
+            firstPacketMs?: null | number;
+            /** Format: int32 */
+            packets?: null | number;
+            /** Format: int32 */
+            packetsLost?: null | number;
+            /** Format: int32 */
+            bytes?: null | number;
+            /** Format: int32 */
+            nacks?: null | number;
+            /** Format: int32 */
+            plis?: null | number;
+            /** Format: int32 */
+            framesDecoded?: null | number;
+            /** Format: int32 */
+            rttMs?: null | number;
         };
         ViewerLinesTelemetry: {
             initial?: null | string;
