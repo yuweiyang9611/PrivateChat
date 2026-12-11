@@ -5,7 +5,7 @@ import {
 import { DesktopSeenTracker } from './desktopSeen'
 import { RemoteAudio } from './RemoteAudio'
 import { diagnosticNote } from './viewerStartup'
-import { RemoteRealtime, pageVisible, realtimeSupported, type RealtimeInfo } from './RemoteRealtime'
+import { RemoteRealtime, pageVisible, realtimeSupported, type LineReasonKind, type RealtimeInfo } from './RemoteRealtime'
 import { FrameRateGovernor } from './FrameRateGovernor'
 import type { ViewerState, ViewerTelemetry } from './viewerTelemetry'
 
@@ -35,8 +35,23 @@ export type AudioState = 'off' | 'playing' | 'blocked' | 'unsupported'
  */
 export type LineState = 'relay' | 'connecting' | 'realtime'
 
-/** 快速线路出了什么问题；retrying：还在自己重新接（false = 试过几次停下来了，等用户点重试或者切到标准线路） */
-export interface LineProblem { reason: string; retrying: boolean }
+/**
+ * 快速线路出了什么问题。原因一直留到出画面、用户切线路或对方重新连上：重试期间不撤掉
+ * （弱网上一次握手十几秒，用户得知道上次为什么没接上、现在在第几次重试）。
+ * - reason / kind：最近一次失败的原因（中文原文）和种类（页面按种类翻译，没有种类就照原文）
+ * - phase：waiting 等着下一次自动重试；trying 自动重试已经发出去、正在接；manual 用户点了"重试"、正在接；
+ *   stopped 自动重试用完了，等用户点重试或者切到标准线路
+ * - attempt / max：第几次自动重试、一共几次（waiting、trying 时有意义）
+ * - retrying：还在自己重新接（= phase 不是 stopped）
+ */
+export interface LineProblem {
+  reason: string
+  kind?: LineReasonKind
+  retrying: boolean
+  phase: 'waiting' | 'trying' | 'manual' | 'stopped'
+  attempt: number
+  max: number
+}
 
 /** 快速线路出问题后隔多久重新接一次（接的还是这条线路）。都试完还不行就停下来，等用户决定 */
 const REALTIME_RETRY_DELAYS_MS = [300, 2_000, 5_000, 10_000, 15_000]
@@ -119,6 +134,8 @@ export class RemoteClient {
   private realtimeInfoPrefetch: { at: number; promise: Promise<RealtimeInfo | null> } | null = null
   private reportTimer: number | undefined
   private line: LineState = 'relay'
+  /** 快速线路最近一次的问题（见 LineProblem）。出画面、用户切线路、对方重新连上时清掉 */
+  private problem: LineProblem | null = null
   private fps = 0
   private shownMonitor = -1
   width = 0
@@ -352,6 +369,7 @@ export class RemoteClient {
   setTransport(realtime: boolean): void {
     this.wantRealtime = realtime
     this.realtimeFailures = 0
+    this.problem = null
     this.applyTransport()
   }
 
@@ -362,7 +380,8 @@ export class RemoteClient {
     this.realtimeTimer = undefined
     this.realtimeFailures = 0
     this.telemetry?.realtimeRetried()
-    this.on.line?.('connecting')
+    // 上次的原因留着，只是换成"正在重新连接"：这一轮接上或再失败之前，用户仍然看得到为什么
+    if (this.problem) this.showProblem({ ...this.problem, retrying: true, phase: 'manual' })
     this.requestRealtime()
   }
 
@@ -385,7 +404,8 @@ export class RemoteClient {
         // 从标准线路换过来：中继那边的声音停掉，画面也不再解（见 onVideo）
         this.audio?.close()
         this.audio = null
-        this.setLine('connecting')
+        // 还不知道对方支不支持快速线路时就失败过（提前发的请求）：原因这时才摆出来
+        this.setLine('connecting', this.problem ?? undefined)
         // 为中继这边解码请对方少发的帧数，快速线路上不作数（那边不靠这边确认）
         const uncapped = this.governor.reset()
         if (uncapped !== null) this.send(encode.maxFps(uncapped))
@@ -429,9 +449,10 @@ export class RemoteClient {
     if (!this.send(encode.setTransport(Transport.Realtime))) return
     this.realtimeAsked = true
     this.telemetry?.startup.fastRequested(performance.now())
-    if (this.realtimeFailures > 0) this.on.line?.('connecting')
+    // 自动重试发出去了：原因不撤，只把"等着重试"换成"正在重试"
+    if (this.problem?.phase === 'waiting') this.showProblem({ ...this.problem, phase: 'trying' })
     this.prefetchRealtimeInfo()
-    this.realtimeTimer = window.setTimeout(() => this.failRealtime('对方电脑没有回应'), REALTIME_REQUEST_TIMEOUT_MS)
+    this.realtimeTimer = window.setTimeout(() => this.failRealtime('对方电脑没有回应', true, undefined, { code: 'noAnswer' }), REALTIME_REQUEST_TIMEOUT_MS)
   }
 
   private prefetchRealtimeInfo(): void {
@@ -476,8 +497,8 @@ export class RemoteClient {
         if (attempt !== undefined) this.telemetry?.startup.details(attempt, p)
       },
       audioPlayed: ms => this.telemetry?.audioPlayed(ms),
-      failed: (reason, diagnostic) => {
-        if (this.realtime === realtime) this.failRealtime(reason, true, diagnostic)
+      failed: (reason, diagnostic, kind) => {
+        if (this.realtime === realtime) this.failRealtime(reason, true, diagnostic, kind)
       },
       audio: (state) => {
         if (this.realtime === realtime && realtime.active) this.on.audio?.(state)
@@ -509,7 +530,7 @@ export class RemoteClient {
    * 快速线路没接上，或者接上以后断了：不换到标准线路。收掉这次的连接，把原因告诉页面，过一会儿重新接这条线路；
    * 连着几次都不行就停下来，等用户点"重试"或者自己切到标准线路。
    */
-  private failRealtime(reason: string, tellAgent = true, diagnostic = reason): void {
+  private failRealtime(reason: string, tellAgent = true, diagnostic = reason, kind?: LineReasonKind): void {
     // 用户已经切走了；或者这次失败已经算过了（两边各报一次）
     if (!this.wantRealtime || (!this.realtime && !this.realtimeAsked)) return
     const safe = diagnosticNote(diagnostic) ?? '快速线路失败'
@@ -525,7 +546,17 @@ export class RemoteClient {
       }, delay)
     }
     this.telemetry?.realtimeFailed(safe, delay !== undefined)
-    if (this.onFastLine) this.setLine('connecting', { reason, retrying: delay !== undefined })
+    const max = REALTIME_RETRY_DELAYS_MS.length
+    this.showProblem({
+      reason, kind, retrying: delay !== undefined, phase: delay !== undefined ? 'waiting' : 'stopped',
+      attempt: Math.min(this.realtimeFailures, max), max,
+    })
+  }
+
+  /** 记下快速线路的问题；选着快速线路（并且对方支持）就摆到页面上，否则先记着（见 applyTransport） */
+  private showProblem(problem: LineProblem): void {
+    this.problem = problem
+    if (this.onFastLine) this.setLine('connecting', problem)
   }
 
   /** 收掉快速线路这边正在接 / 已经接上的连接 */
@@ -544,6 +575,7 @@ export class RemoteClient {
 
   private setLine(line: LineState, problem?: LineProblem): void {
     if (this.line === line && !problem) return
+    if (line !== 'connecting') this.problem = null
     if ((this.line === 'realtime') !== (line === 'realtime')) this.telemetry?.fastShowing(performance.now(), line === 'realtime')
     this.line = line
     this.noteState()
@@ -586,6 +618,7 @@ export class RemoteClient {
       // 快速线路这一段到此为止（对面换了连接或走了）：直接改 line 不经过 setLine，这里单独记
       if (this.line === 'realtime') this.telemetry?.fastShowing(performance.now(), false)
       this.line = next
+      this.problem = null
       this.noteState()
       this.on.line?.(this.line) // 之前提示过的问题也一并清掉
       if (this.peer) {
@@ -643,7 +676,7 @@ export class RemoteClient {
             this.pullRealtime(f.generation)
           }
         }
-        else if (f.state === TransportState.RealtimeFailed) this.failRealtime(f.detail || '对方电脑接不上快速线路', false)
+        else if (f.state === TransportState.RealtimeFailed) this.failRealtime(f.detail || '对方电脑接不上快速线路', false, undefined, { code: 'agent' })
         // Relay：被控端回应"改回中继"（这边切到了标准线路，或者刚告诉它这条线路断了），不用再做什么
         return
       case 'video':

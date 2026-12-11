@@ -521,3 +521,75 @@ it('鼠标移动合并着发，按键、滚轮之前先发；对方的指针：�
     root.remove()
   }
 })
+
+it('快速线路出问题：原因一直摆着并说明在第几次重试，正在接时不摆"重试"，停下来后工具栏不再写"正在接"；英文界面原因也是英文', async () => {
+  vi.stubGlobal('RTCPeerConnection', class {})
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  const problem = (phase: 'waiting' | 'trying' | 'manual' | 'stopped', attempt = 2) =>
+    ({ reason: '14 秒没有出画面（画面包停了）', kind: { code: 'firstFrameStalled' as const, seconds: 14 }, retrying: phase !== 'stopped', phase, attempt, max: 5 })
+  const locale = i18n.global.locale.value
+  try {
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('connecting')
+    await nextTick()
+    expect(byId('remote-line-problem')).toBeNull()
+    expect(byId('remote-line-retry')).toBeNull()
+    expect(byId('remote-line-fast')?.textContent).toContain('正在接快速线路')
+
+    events.line('connecting', problem('waiting'))
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('上次没接上（14 秒没有出画面（画面包停了））。稍后进行第 2/5 次自动重试。')
+    expect(byId('remote-line-problem')?.dataset).toMatchObject({ phase: 'waiting', attempt: '2', retrying: 'true' })
+    expect(byId('remote-line-retry')).not.toBeNull()
+
+    // 自动重试发出去了：原因还在，"重试"收起来（握手中点了没反应）
+    events.line('connecting', problem('trying'))
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('上次没接上（14 秒没有出画面（画面包停了））。正在进行第 2/5 次自动重试。')
+    expect(byId('remote-line-retry')).toBeNull()
+    expect(byId('remote-line-use-standard')).not.toBeNull()
+
+    events.line('connecting', problem('manual'))
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('上次没接上（14 秒没有出画面（画面包停了））。正在重新连接快速线路。')
+    expect(byId('remote-line-retry')).toBeNull()
+
+    // 自动重试用完：说明停了、能做什么；工具栏不再写"正在接"
+    events.line('connecting', problem('stopped', 5))
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('快速线路接不上（14 秒没有出画面（画面包停了））。自动重试已停止。你可以重试或切到标准线路。')
+    expect(byId('remote-line-problem')?.dataset.retrying).toBe('false')
+    expect(byId('remote-line-retry')).not.toBeNull()
+    expect(byId('remote-line-fast')?.textContent?.trim()).toBe('快速线路')
+
+    // 英文界面：原因按种类翻译；对方电脑给的原文（中文）换成一句通用的
+    i18n.global.locale.value = 'en'
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('Fast connection failed (no picture after 14 seconds, and video data stopped). Automatic retries have stopped. Retry, or use the standard connection.')
+    events.line('connecting', { reason: '控制端没有接上快速线路', kind: { code: 'agent' }, retrying: true, phase: 'trying', attempt: 1, max: 5 })
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('Last attempt failed (the other computer could not connect). Automatic retry 1 of 5 is in progress.')
+    i18n.global.locale.value = 'zh-CN'
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toBe('上次没接上（控制端没有接上快速线路）。正在进行第 1/5 次自动重试。')
+    // 没有种类的原因（老写法）照原文
+    events.line('connecting', { reason: '别的原因', retrying: true, phase: 'waiting', attempt: 1, max: 5 })
+    await nextTick()
+    expect(byId('remote-line-problem')?.textContent).toContain('上次没接上（别的原因）')
+
+    // 出画面：提示撤掉
+    events.line('realtime')
+    await nextTick()
+    expect(byId('remote-line-problem')).toBeNull()
+    expect(byId('remote-line-wait')).toBeNull()
+  } finally {
+    i18n.global.locale.value = locale
+    app.unmount()
+    root.remove()
+    vi.unstubAllGlobals()
+  }
+})

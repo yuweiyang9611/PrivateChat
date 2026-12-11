@@ -84,7 +84,7 @@ export interface RemoteRealtimeEvents {
   /** 第一帧画面已经出来：可以从中继切过来了 */
   first: () => void
   /** 接不上，或者接上以后断了、不出画面了 */
-  failed: (reason: string, diagnostic?: string) => void
+  failed: (reason: string, diagnostic?: string, kind?: LineReasonKind) => void
   /** 声音：playing 在放；blocked 浏览器要先点一下页面才让出声；off 没开 */
   audio: (state: 'off' | 'playing' | 'blocked') => void
   /** 画面卡在一个怎么要都补不回来的包上：该让对方发一个关键帧了（见 StuckWatch） */
@@ -109,6 +109,15 @@ const FIRST_FRAME_PROGRESS_MS = 3_000
 const STARTUP_POLL_MS = 250
 
 /**
+ * 快速线路失败原因的种类：页面按它翻译成界面的语言（原因文字本身是中文，英文界面不该冒出中文），
+ * 遥测和诊断仍记中文原文。seconds：原因里带的秒数。不认识的种类（或没给）页面就照原文显示。
+ */
+export type LineReasonCode =
+  | 'noAnswer' | 'serverOff' | 'setup' | 'disconnected' | 'noData' | 'noPicture'
+  | 'firstFrame' | 'firstFrameSlow' | 'firstFrameStalled' | 'agent'
+export interface LineReasonKind { code: LineReasonCode; seconds?: number }
+
+/**
  * 判断"第一帧还要不要接着等"：10 秒内不管；过了 10 秒，最近 3 秒还有新的画面包到就接着等，最多等到 25 秒。
  * 一个包都没来过、或者包停了，过了 10 秒就算接不上（和以前一样）。
  */
@@ -127,12 +136,21 @@ export class FirstFrameWatch {
     }
   }
 
-  /** 接不上了的话返回原因；还该接着等是 null */
-  expired(now: number): string | null {
+  /** 接不上了的话返回原因（中文原文 + 种类）；还该接着等是 null */
+  expired(now: number): { reason: string; kind: LineReasonKind } | null {
     const waited = now - this.since
-    if (waited >= FIRST_FRAME_MAX_MS) return `${FIRST_FRAME_MAX_MS / 1000} 秒没有出画面（收到了画面包）`
-    if (waited >= FIRST_FRAME_TIMEOUT_MS && now - this.lastPacketAt > FIRST_FRAME_PROGRESS_MS)
-      return this.packets > 0 ? `${Math.floor(waited / 1000)} 秒没有出画面（画面包停了）` : `${FIRST_FRAME_TIMEOUT_MS / 1000} 秒没有出画面`
+    if (waited >= FIRST_FRAME_MAX_MS) {
+      const seconds = FIRST_FRAME_MAX_MS / 1000
+      return { reason: `${seconds} 秒没有出画面（收到了画面包）`, kind: { code: 'firstFrameSlow', seconds } }
+    }
+    if (waited >= FIRST_FRAME_TIMEOUT_MS && now - this.lastPacketAt > FIRST_FRAME_PROGRESS_MS) {
+      if (this.packets > 0) {
+        const seconds = Math.floor(waited / 1000)
+        return { reason: `${seconds} 秒没有出画面（画面包停了）`, kind: { code: 'firstFrameStalled', seconds } }
+      }
+      const seconds = FIRST_FRAME_TIMEOUT_MS / 1000
+      return { reason: `${seconds} 秒没有出画面`, kind: { code: 'firstFrame', seconds } }
+    }
     return null
   }
 }
@@ -396,7 +414,7 @@ export class RemoteRealtime {
       const pullPromise = unwrap(api.POST('/api/remote/sessions/{id}/realtime/pull', { params: { path } }))
       const [info, pulled] = await Promise.all([infoPromise, pullPromise])
       if (this.closed) return
-      if (!info.available) { this.fail('服务器没有开快速线路'); return }
+      if (!info.available) { this.fail('服务器没有开快速线路', undefined, { code: 'serverOff' }); return }
       stage = '创建 WebRTC 连接'
       const pc = new RTCPeerConnection({
         bundlePolicy: 'max-bundle',
@@ -439,7 +457,7 @@ export class RemoteRealtime {
     } catch (e) {
       const detail = e instanceof RemoteApiError ? (e.status ? `HTTP ${e.status}` : '网络不通')
         : e instanceof DOMException && ['OperationError', 'InvalidStateError', 'NotSupportedError', 'SyntaxError'].includes(e.name) ? e.name : '失败'
-      this.fail(e instanceof Error ? e.message : String(e), `${stage}：${detail}`)
+      this.fail(e instanceof Error ? e.message : String(e), `${stage}：${detail}`, { code: 'setup' })
     }
   }
 
@@ -533,11 +551,11 @@ export class RemoteRealtime {
       this.on.connected?.()
       if (this.on.candidates) void pc.getStats().then((stats) => this.observeCandidatePair(stats)).catch(() => undefined)
     }
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.fail('连接断开')
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.fail('连接断开', undefined, { code: 'disconnected' })
     else if (pc.connectionState === 'disconnected') {
       // 网络抖一下可能自己恢复
       this.disconnectTimer = window.setTimeout(() => {
-        if (this.pc === pc && pc.connectionState !== 'connected') this.fail('连接断开')
+        if (this.pc === pc && pc.connectionState !== 'connected') this.fail('连接断开', undefined, { code: 'disconnected' })
       }, DISCONNECT_TIMEOUT_MS)
     }
   }
@@ -553,9 +571,9 @@ export class RemoteRealtime {
   private checkStartup(): void {
     const watch = this.firstWatch
     if (!watch || this.closed || this.started) return
-    const reason = watch.expired(performance.now())
-    if (reason) {
-      this.fail(reason)
+    const expired = watch.expired(performance.now())
+    if (expired) {
+      this.fail(expired.reason, undefined, expired.kind)
       return
     }
     // 上一次还没取回来（浏览器忙）就不再叠一次
@@ -624,7 +642,7 @@ export class RemoteRealtime {
     this.fastRttMs = rttMs
     const now = performance.now()
     if (this.silence.sample(now, packets)) {
-      this.fail('收不到对方的数据')
+      this.fail('收不到对方的数据', undefined, { code: 'noData' })
       return
     }
     if (this.stuck.sample(now, { framesDecoded, nackCount, retransmitted, rttMs })) this.on.stuck()
@@ -639,7 +657,7 @@ export class RemoteRealtime {
     if (!pc || !this.active) return null
     const now = performance.now()
     if (this.stall.stalled(now, pageVisible())) {
-      this.fail('很久没有收到画面')
+      this.fail('很久没有收到画面', undefined, { code: 'noPicture' })
       return null
     }
     let lost = 0
@@ -761,10 +779,10 @@ export class RemoteRealtime {
     this.playedSeconds = seconds
   }
 
-  private fail(reason: string, diagnostic = reason): void {
+  private fail(reason: string, diagnostic = reason, kind?: LineReasonKind): void {
     if (this.closed) return
     this.close()
-    this.on.failed(reason, diagnostic)
+    this.on.failed(reason, diagnostic, kind)
   }
 
   close(): void {

@@ -578,21 +578,42 @@ async function moveOnCanvas(page, fx, fy) {
     // 掐掉 SFU 上网页这一头的连接：网页收不到画面，不拿中继的顶上；画面上说明原因，自己重新接上；会话不断
     const subscriber = await liveSubscriber()
     const dropMark = agent.out.length
+    // 提示上每一次变化（哪一步、第几次、写的什么）都在页面里记下来，事后看：不靠"正好在那一刻读到"。
+    // 以前原因在自动重试发出去时（0.3 秒后）就撤掉，这里偶尔读不到；现在原因要一直留到重新出画面
+    await admin.evaluate(() => {
+      const seen = (window.__lineProblems = [])
+      const note = () => {
+        const el = document.querySelector('[data-testid=remote-line-problem]')
+        const now = el ? `${el.dataset.phase}#${el.dataset.attempt}:${el.textContent}` : ''
+        if (seen.at(-1) !== now) seen.push(now)
+      }
+      note()
+      window.__lineProblemWatch = new MutationObserver(note)
+      window.__lineProblemWatch.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['data-phase', 'data-attempt'] })
+    })
     const droppedAt = Date.now()
     await sfu.drop(subscriber.id)
     const broke = await until(async () => (await lineNow()) === 'connecting', 20000, 100)
     const brokeAfterMs = Date.now() - droppedAt
-    const toldText = await lineProblem.waitFor({ timeout: 5000 }).then(() => lineProblem.textContent(), () => '')
     const seen = new Set()
     const reconnected = await until(async () => {
       const now = await lineNow()
       seen.add(now)
       return now === 'realtime'
     }, 40000, 100)
-    check('快速线路断了：不换到标准线路，画面上说明原因，自己重新接上这条线路，会话不断',
-      !!broke && toldText.includes('快速线路接不上') && !!reconnected && !seen.has('relay')
-        && (await until(async () => (await fpsNow()) >= 5, 10000)) !== null && (await lineProblem.count()) === 0 && !(await ended()),
-      { broke: !!broke, brokeAfterMs, told: toldText, reconnected: !!reconnected, lines: [...seen],
+    const backOn = (await until(async () => (await fpsNow()) >= 5, 10000)) !== null
+    const gone = await until(async () => (await lineProblem.count()) === 0, 5000, 100)
+    const told = await admin.evaluate(() => {
+      window.__lineProblemWatch.disconnect()
+      return window.__lineProblems
+    })
+    // 从第一次说明原因起，到重新出画面撤掉为止，中间一直有原因：等着重试、重试发出去以后都在
+    const firstTold = told.findIndex(Boolean)
+    const keptTelling = firstTold >= 0 && told.at(-1) === '' && told.slice(firstTold, -1).every(Boolean)
+      && told.some((t) => t.startsWith('waiting#1:上次没接上（')) && told.some((t) => t.startsWith('trying#1:上次没接上（'))
+    check('快速线路断了：不换到标准线路，画面上说明原因（重试期间原因一直在），自己重新接上这条线路，会话不断',
+      !!broke && keptTelling && !!reconnected && !seen.has('relay') && backOn && !!gone && !(await ended()),
+      { broke: !!broke, brokeAfterMs, told, reconnected: !!reconnected, lines: [...seen],
         agent: agent.out.slice(dropMark).match(/[\d:.]+ \[\w+\] (快速线路|控制端)[^\r\n]*/g)?.slice(0, 8) })
 
     // 页面进了后台（切到别的标签页、窗口被盖住）：浏览器不再回调"出了一帧"，这段时间不能算成"没有画面"；
@@ -657,17 +678,23 @@ async function moveOnCanvas(page, fx, fy) {
     const seen3 = new Set()
     const gaveUp = await until(async () => {
       seen3.add(await lineNow())
-      return (await admin.locator('[data-testid=remote-line-problem][data-retrying=false]').count()) > 0
+      return (await admin.locator('[data-testid=remote-line-problem][data-phase=stopped][data-retrying=false]').count()) > 0
     }, 120000, 250)
     const stillNoPicture = (await fpsNow()) === 0
+    // 停下来以后：说明自动重试停了、能做什么；工具栏上不再写"正在接"；"重试"摆出来
+    const stoppedText = await lineProblem.textContent().catch(() => '')
+    const fastLabel = ((await admin.locator('[data-testid=remote-line-fast]').textContent().catch(() => '')) ?? '').trim()
     check('快速线路接不上：不自动换到标准线路（中继上有画面帧来也不画），试几次之后停下来等用户决定，会话不断',
-      !!broke3 && !!noPicture && !!gaveUp && stillNoPicture && relayed.video > relayBefore && !seen3.has('relay') && !seen3.has('realtime') && !(await ended()),
-      { broke: !!broke3, noPicture: !!noPicture, gaveUp: !!gaveUp, relayFramesIgnored: relayed.video - relayBefore, lines: [...seen3], told: await lineProblem.textContent().catch(() => '') })
+      !!broke3 && !!noPicture && !!gaveUp && stillNoPicture && relayed.video > relayBefore && !seen3.has('relay') && !seen3.has('realtime') && !(await ended())
+        && stoppedText.includes('自动重试已停止') && fastLabel === '快速线路' && (await retry.count()) === 1,
+      { broke: !!broke3, noPicture: !!noPicture, gaveUp: !!gaveUp, relayFramesIgnored: relayed.video - relayBefore, lines: [...seen3], told: stoppedText, fastLabel })
     // 点"重试"：再接一轮（还是接不上），线路仍然没有自己换
     mark = agent.out.length
     await retry.click()
     const retried = await until(() => agent.out.slice(mark).includes('控制端要走快速线路'), 10000)
-    const failedAgain = await until(async () => (await admin.locator('[data-testid=remote-line-problem][data-retrying=true]').count()) > 0, 20000)
+    // 手动重试期间原因也留着（phase=manual），单看"有提示"说明不了什么：要等这一轮真的又失败、回到自动重试
+    // （点之前是 stopped，所以看到 waiting / trying 就是又失败过了）
+    const failedAgain = await until(async () => (await admin.locator('[data-testid=remote-line-problem][data-phase=waiting], [data-testid=remote-line-problem][data-phase=trying]').count()) > 0, 40000)
     check('点"重试"：重新去接快速线路，接不上照样只是提示', !!retried && !!failedAgain && (await lineNow()) === 'connecting',
       { retried: !!retried, told: await lineProblem.textContent().catch(() => ''), line: await lineNow() })
 

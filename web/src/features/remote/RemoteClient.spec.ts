@@ -4,13 +4,14 @@ import { ViewerTelemetry } from './viewerTelemetry'
 import { DesktopKind, DesktopReason, Features, FrameType, Transport, TransportState, ViewerFeatures } from './protocol'
 
 let paintFast: (video: HTMLVideoElement, mediaMs: number | null, received?: number, rtt?: number) => void
-let lastRealtimeEvents: { first?: () => void; connected?: () => void } | undefined
+type RealtimeEvents = { first?: () => void; connected?: () => void; failed?: (reason: string, diagnostic?: string, kind?: { code: string; seconds?: number }) => void }
+let lastRealtimeEvents: RealtimeEvents | undefined
 let realtimeStarts = 0
 vi.mock('./RemoteRealtime', async (load) => ({
   ...await load<typeof import('./RemoteRealtime')>(),
   RemoteRealtime: class {
     active = false
-    constructor(_id: string, paint: typeof paintFast, on?: { first?: () => void; connected?: () => void }) {
+    constructor(_id: string, paint: typeof paintFast, on?: RealtimeEvents) {
       paintFast = paint
       lastRealtimeEvents = on
     }
@@ -171,6 +172,8 @@ it('退避到期时页面在后台，回到前台才发起一次握手', () => {
   agent.fail()
   vi.advanceTimersByTime(1000)
   expect(agent.transports).toHaveLength(1)
+  // 没发出去：还是"等着第 1 次重试"，原因也在
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ phase: 'waiting', attempt: 1 }))
   visibility.mockReturnValue('visible')
   document.dispatchEvent(new Event('visibilitychange'))
   agent.config()
@@ -180,10 +183,63 @@ it('退避到期时页面在后台，回到前台才发起一次握手', () => {
 it('用户可以提前重试，握手中连点和旧的倒计时都不会再发请求', () => {
   agent.fail()
   client.retryRealtime()
-  expect(line).toHaveBeenLastCalledWith('connecting')
+  // 上次的原因留着，换成"正在重新连接"
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ reason: '对方电脑接不上快速线路', phase: 'manual', retrying: true }))
   client.retryRealtime()
   vi.advanceTimersByTime(1000)
   expect(agent.transports).toEqual([Transport.Realtime, Transport.Realtime])
+  // 手动重试的这一轮又失败：自动重试从第 1 次重新数
+  agent.fail()
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ phase: 'waiting', attempt: 1, max: 5 }))
+})
+
+/** 被控端发布好了 → 这边去拉流（之后用 lastRealtimeEvents 模拟出画面 / 失败） */
+const published = () => agent.onmessage?.({ data: Uint8Array.of(FrameType.Transport, TransportState.Realtime, 1).buffer })
+
+it('自动重试发出去以后原因不撤（以前 0.3 秒就没了），只从"等着重试"变成"正在重试"；再失败换成新的原因', () => {
+  agent.fail()
+  expect(line).toHaveBeenLastCalledWith('connecting', {
+    reason: '对方电脑接不上快速线路', kind: { code: 'agent' }, retrying: true, phase: 'waiting', attempt: 1, max: 5,
+  })
+  vi.advanceTimersByTime(299)
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ phase: 'waiting' }))
+  vi.advanceTimersByTime(1)
+  expect(agent.transports).toHaveLength(2)
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ reason: '对方电脑接不上快速线路', phase: 'trying', attempt: 1, retrying: true }))
+  // 握手再久（弱网上十几秒）原因也还在
+  vi.advanceTimersByTime(12_000)
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ phase: 'trying', attempt: 1 }))
+  published()
+  lastRealtimeEvents?.failed?.('收不到对方的数据', undefined, { code: 'noData' })
+  expect(line).toHaveBeenLastCalledWith('connecting', {
+    reason: '收不到对方的数据', kind: { code: 'noData' }, retrying: true, phase: 'waiting', attempt: 2, max: 5,
+  })
+})
+
+it('出了画面才把原因清掉；之后再断，自动重试从第 1 次数', () => {
+  agent.fail()
+  vi.advanceTimersByTime(300)
+  published()
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ phase: 'trying' }))
+  lastRealtimeEvents?.first?.()
+  expect(line.mock.lastCall).toEqual(['realtime', undefined])
+  lastRealtimeEvents?.failed?.('很久没有收到画面', undefined, { code: 'noPicture' })
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ reason: '很久没有收到画面', phase: 'waiting', attempt: 1 }))
+})
+
+it.each(['切到标准', '对方重新连上'])('%s 时把原因清掉，旧的原因不会再冒出来', (action) => {
+  agent.fail()
+  vi.advanceTimersByTime(300)
+  if (action === '切到标准') {
+    client.setTransport(false)
+    expect(line.mock.lastCall).toEqual(['relay', undefined])
+    client.setTransport(true)
+  } else {
+    agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+    agent.config()
+  }
+  expect(line.mock.lastCall?.[0]).toBe('connecting')
+  expect(line.mock.lastCall?.[1]).toBeUndefined()
 })
 
 it.each(['切到标准', '关闭会话'])('%s 后取消还在等待的重试', (action) => {
@@ -209,12 +265,13 @@ it('五次自动重试耗尽后保持快速线路的失败提示，用户可重�
     vi.advanceTimersByTime(delay)
   }
   agent.fail()
-  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ retrying: false }))
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ retrying: false, phase: 'stopped', max: 5 }))
   vi.advanceTimersByTime(60_000)
   agent.config()
   expect(agent.transports).toEqual(Array(6).fill(Transport.Realtime))
   client.retryRealtime()
   expect(agent.transports).toEqual(Array(7).fill(Transport.Realtime))
+  expect(line).toHaveBeenLastCalledWith('connecting', expect.objectContaining({ retrying: true, phase: 'manual' }))
 })
 
 it('快速线路没有逐帧显示回调时继续暂停，切回中继重新声明能回执', () => {
@@ -290,10 +347,15 @@ it('提前请求的等待时间从实际发送算起，收到视频配置继续�
 it.each([100, 500])('配置延迟 %d ms，提前收到的失败按退避重试', (configDelay) => {
   client.close()
   connectBeforeVideoConfig()
+  line.mockClear()
   vi.advanceTimersByTime(50)
   agent.fail()
+  // 还不知道对方支不支持快速线路：原因先记着，不摆出来
+  expect(line).not.toHaveBeenCalled()
   vi.advanceTimersByTime(configDelay)
   agent.config()
+  // 知道支持了：这时把那次失败的原因摆出来
+  expect(line).toHaveBeenCalledWith('connecting', expect.objectContaining({ reason: '对方电脑接不上快速线路', attempt: 1 }))
   if (configDelay < 300) {
     expect(agent.transports).toEqual([Transport.Realtime])
     vi.advanceTimersByTime(300 - configDelay)

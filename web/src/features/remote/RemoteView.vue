@@ -21,7 +21,7 @@ import { useViewerTelemetry } from './useViewerTelemetry'
 import { requestedSessionRoute } from './viewerStartup'
 
 const props = defineProps<{ id: string }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const remote = useRemoteStore()
 const family = useFamilyStore()
@@ -523,6 +523,24 @@ function setFast(value: boolean, source: 'menu' | 'overlay' = 'menu'): void {
   stage.value?.focus()
 }
 
+/**
+ * 快速线路出问题时摆在画面上的那句话：上次的原因 + 现在在做什么（等着第几次重试 / 正在重试 / 停下来了）。
+ * 原因按种类翻译成界面的语言；没有种类的照原文。
+ */
+const lineProblemText = computed(() => {
+  const p = lineProblem.value
+  if (!p) return ''
+  // setup、agent 这两种的原文是服务器 / 对方电脑给的中文，比通用的那句具体：中文界面照原文，别的语言用通用的
+  const original = !p.kind || ((p.kind.code === 'setup' || p.kind.code === 'agent') && locale.value.startsWith('zh'))
+  const reason = original ? p.reason : t(`remote.viewer.lineReasons.${p.kind!.code}`, { seconds: p.kind!.seconds ?? 0 })
+  const key = { waiting: 'lineProblemWaiting', trying: 'lineProblemTrying', manual: 'lineProblemManual', stopped: 'lineProblemStopped' }[p.phase]
+  return t(`remote.viewer.${key}`, { reason, n: p.attempt, max: p.max })
+})
+/** 自动重试用完停下来了：不再是"正在接" */
+const lineStopped = computed(() => lineProblem.value?.phase === 'stopped')
+/** "重试"只在点了有用时给：等着下一次自动重试（跳过等待）、或者已经停下来；正在接的时候点了没反应，不摆 */
+const canRetryFast = computed(() => lineProblem.value?.phase === 'waiting' || lineProblem.value?.phase === 'stopped')
+
 /** 跳过自动重试的等待，或在尝试用尽后再试一轮 */
 function retryFast(): void {
   client?.retryRealtime()
@@ -622,7 +640,7 @@ function onFullscreenChange(): void {
           </template>
         </el-dropdown>
         <el-radio-group v-if="canFast" :model-value="fast" size="small" :title="t('remote.viewer.lineTitle')" @update:model-value="(v) => setFast(v as boolean)">
-          <el-radio-button :value="true" data-testid="remote-line-fast">{{ line === 'connecting' ? t('remote.viewer.lineConnecting') : t('remote.viewer.lineFast') }}</el-radio-button>
+          <el-radio-button :value="true" data-testid="remote-line-fast">{{ line === 'connecting' && !lineStopped ? t('remote.viewer.lineConnecting') : t('remote.viewer.lineFast') }}</el-radio-button>
           <el-radio-button :value="false" data-testid="remote-line-standard">{{ t('remote.viewer.lineStandard') }}</el-radio-button>
         </el-radio-group>
         <!-- 全屏时弹层要留在全屏元素里面，不能挂到 body 上 -->
@@ -780,10 +798,10 @@ function onFullscreenChange(): void {
         <!-- 选的是快速线路，但它还没接上 / 出了问题：这期间没有画面（不拿标准线路的顶上），在这里说明并给出手动切换的入口 -->
         <div v-else-if="line === 'connecting'" class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-sm"
           style="background: rgba(0, 0, 0, 0.55)" data-testid="remote-line-wait">
-          <div v-if="lineProblem" :data-retrying="lineProblem.retrying" data-testid="remote-line-problem">{{ t(lineProblem.retrying ? 'remote.viewer.lineProblemRetrying' : 'remote.viewer.lineProblem', { reason: lineProblem.reason }) }}</div>
+          <div v-if="lineProblem" :data-retrying="lineProblem.retrying" :data-phase="lineProblem.phase" :data-attempt="lineProblem.attempt" data-testid="remote-line-problem">{{ lineProblemText }}</div>
           <div v-else class="text-gray-300">{{ t('remote.viewer.lineConnecting') }}</div>
           <div class="pointer-events-auto flex gap-2">
-            <el-button v-if="lineProblem" round size="small" data-testid="remote-line-retry" @click="retryFast">{{ t('remote.viewer.lineRetry') }}</el-button>
+            <el-button v-if="canRetryFast" round size="small" data-testid="remote-line-retry" @click="retryFast">{{ t('remote.viewer.lineRetry') }}</el-button>
             <el-button round size="small" type="primary" data-testid="remote-line-use-standard" @click="setFast(false, 'overlay')">{{ t('remote.viewer.lineUseStandard') }}</el-button>
           </div>
         </div>

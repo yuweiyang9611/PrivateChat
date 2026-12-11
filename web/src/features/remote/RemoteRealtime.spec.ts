@@ -369,8 +369,8 @@ describe('快速线路：第一帧还没出来时，画面包在来就接着等'
   const firstExpiry = (packets: (now: number) => number, until = 40_000): [number, string] | null => {
     const watch = new FirstFrameWatch(0)
     for (let now = 0; now <= until; now += 250) {
-      const reason = watch.expired(now)
-      if (reason) return [now, reason]
+      const expired = watch.expired(now)
+      if (expired) return [now, expired.reason]
       watch.packetsSeen(now, packets(now))
     }
     return null
@@ -384,6 +384,21 @@ describe('快速线路：第一帧还没出来时，画面包在来就接着等'
     const at = firstExpiry((now) => Math.floor(now / 100))
     expect(at?.[0]).toBe(FIRST_FRAME_MAX_MS)
     expect(at?.[1]).toContain('25 秒没有出画面')
+  })
+
+  it('原因带着种类和秒数：页面按种类翻译，英文界面不会冒出中文原因', () => {
+    const kindAt = (packets: (now: number) => number) => {
+      const watch = new FirstFrameWatch(0)
+      for (let now = 0; now <= 40_000; now += 250) {
+        const expired = watch.expired(now)
+        if (expired) return expired.kind
+        watch.packetsSeen(now, packets(now))
+      }
+      return null
+    }
+    expect(kindAt(() => 0)).toEqual({ code: 'firstFrame', seconds: 10 })
+    expect(kindAt((now) => Math.floor(now / 100))).toEqual({ code: 'firstFrameSlow', seconds: 25 })
+    expect(kindAt((now) => Math.floor(Math.min(now, 11_000) / 100))).toEqual({ code: 'firstFrameStalled', seconds: 14 })
   })
 
   it('12 秒才出第一帧的那种（2026-12-05 实测）：10 秒时包还在来，不掐掉', () => {
@@ -440,7 +455,7 @@ describe('快速线路：出第一帧之前的经过（遥测）', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     expect(failed).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(5_000)
-    expect(failed).toHaveBeenCalledWith(expect.stringContaining('25 秒没有出画面'), expect.anything())
+    expect(failed).toHaveBeenCalledWith(expect.stringContaining('25 秒没有出画面'), expect.anything(), { code: 'firstFrameSlow', seconds: 25 })
     pause.mockRestore()
     vi.useRealTimers()
   })
