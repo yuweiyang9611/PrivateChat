@@ -222,7 +222,8 @@ function valueText(v: unknown): string {
   return String(v)
 }
 
-const mediaFields = new Set(['startup', 'publisherAttempts', 'playback', 'desktop', 'connection', 'relayReconnects', 'audioSeconds'])
+const mediaFields = new Set(['startup', 'publisherAttempts', 'playback', 'desktop', 'connection', 'relayReconnects', 'audioSeconds',
+  'visibleSeconds', 'pageLoads', 'quiet'])
 
 function sides(s: SessionTelemetryDto): { key: string; label: string; empty: string; fields: { key: string; value: string }[] }[] {
   const fields = (o: object | null) => Object.entries(o ?? {})

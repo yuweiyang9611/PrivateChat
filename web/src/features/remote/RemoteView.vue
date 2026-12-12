@@ -14,6 +14,7 @@ import {
   normalizeVideoSettings, Quality, StatsFlags, StatusCode, VIDEO_MODE_KEYS, VIDEO_PRESETS, VideoMode,
   type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
+import { loadSavedLine, saveLine } from './savedLine'
 import { formatKbps } from './format'
 import { useRemoteInput } from './useRemoteInput'
 import { useRemoteCursor } from './useRemoteCursor'
@@ -60,10 +61,16 @@ const audioState = ref<AudioState>('off')
  * 画面和声音走哪条线路：快速（经 Cloudflare Realtime，不绕回家里的服务器）还是标准（经服务器中继）。
  * 记在这台设备上，默认快速。两条线路之间不自动换：快速线路出了问题只提示（lineProblem），要不要切到标准线路由用户决定。
  */
-const LINE_KEY = 'remote.transport'
 const fast = ref(loadFast())
+/**
+ * 这次从标准线路开始，只是因为这个浏览器上次选了它（存法不变：整个浏览器一个值）。用户常常忘了以前切过，以为快速线路坏了，
+ * 所以在线路按钮旁边说一句；在这个页面上自己选过一次就不再说
+ */
+const lineFromLastTime = ref(!fast.value)
 const line = ref<LineState>('relay')
 const lineProblem = ref<LineProblem | null>(null)
+/** 对方电脑在中继上已经静了几秒（RemoteClient 的 quiet 事件，≥ 5 才有）；0 = 没静 */
+const peerQuiet = ref(0)
 /** 已经排上去播放的声音（采样点数、最近的峰值）：端到端测试靠它确认真的解出了声音 */
 const audioInfo = ref({ scheduled: 0, peak: 0 })
 const fullscreen = ref(false)
@@ -145,6 +152,12 @@ const soundTitle = computed(() => {
 /** 对方的程序和这个浏览器都能走快速线路（服务器没配 Cloudflare Realtime 时对方不会声明支持） */
 const canFast = computed(() => (features.value & Features.Realtime) !== 0 && realtimeSupported())
 /**
+ * "对方电脑暂时没有响应"：只是提示，不挡操作。暂停 / 安全桌面、截屏失败、等对方连上来、重连中这些遮罩说得更准，那时不摆
+ * （那些状态下要么对方自己说了原因，要么这边已经知道断了）
+ */
+const showQuiet = computed(() => peerQuiet.value > 0 && state.value === 'Active' && !replaced.value && !unsupported.value
+  && !secureDesktop.value && !blocked.value && link.value === 'streaming')
+/**
  * 告诉用户画面糊是因为网络：自动画质因为网速降了分辨率，或者码率被压到了档位上限的四成以下而且不到 2 Mbps
  * （上限高的档位，5 Mbps 也够看清楚了，不算慢）
  */
@@ -219,11 +232,7 @@ function loadVideo(): { current: VideoSettings; custom: VideoSettings } {
 }
 
 function loadFast(): boolean {
-  try {
-    return localStorage.getItem(LINE_KEY) !== 'relay'
-  } catch {
-    return true
-  }
+  return loadSavedLine() !== 'relay'
 }
 
 function loadSound(): boolean {
@@ -277,6 +286,7 @@ watch(() => props.id, (id, old) => {
   audioState.value = 'off'
   line.value = 'relay'
   lineProblem.value = null
+  peerQuiet.value = 0
   monitors.value = []
   stats.value = null
   blocked.value = null
@@ -305,6 +315,7 @@ function startClient(): void {
   audioInfo.value = { scheduled: 0, peak: 0 }
   line.value = 'relay'
   lineProblem.value = null
+  peerQuiet.value = 0
   input.resetDesktop()
   remoteCursor.reset()
   const data = telemetryFor(props.id)
@@ -381,6 +392,10 @@ function startClient(): void {
       // 快速线路接不上、中途断了：不自动换线路，把原因摆在画面上，由用户决定要不要切到标准线路
       lineProblem.value = problem ?? null
     },
+    // 只提示，不做别的（不重连、不换线路）：恢复以后自己接着来
+    quiet: (seconds) => {
+      if (client === c) peerQuiet.value = seconds
+    },
   }, data)
   client = c
   // 画质按这台设备上记着的来：先交给它记着，对方连上来就发（老版本的程序按最接近的那一档）
@@ -396,6 +411,7 @@ function stopClient(): void {
   if (!client) return
   client.close()
   client = null
+  peerQuiet.value = 0
   input.clearPendingInput()
   remoteCursor.reset()
 }
@@ -514,11 +530,9 @@ function closeCustom(): void {
 function setFast(value: boolean, source: 'menu' | 'overlay' = 'menu'): void {
   if (value !== fast.value) telemetryFor(props.id).lineChosen(value, source)
   fast.value = value
-  try {
-    localStorage.setItem(LINE_KEY, value ? 'realtime' : 'relay')
-  } catch {
-    // 无痕窗口等存不了：这次会话里照样生效
-  }
+  lineFromLastTime.value = false
+  // 无痕窗口等存不了也没关系：这次会话里照样生效
+  saveLine(value ? 'realtime' : 'relay')
   client?.setTransport(value)
   stage.value?.focus()
 }
@@ -643,6 +657,10 @@ function onFullscreenChange(): void {
           <el-radio-button :value="true" data-testid="remote-line-fast">{{ line === 'connecting' && !lineStopped ? t('remote.viewer.lineConnecting') : t('remote.viewer.lineFast') }}</el-radio-button>
           <el-radio-button :value="false" data-testid="remote-line-standard">{{ t('remote.viewer.lineStandard') }}</el-radio-button>
         </el-radio-group>
+        <span
+          v-if="canFast && !fast && lineFromLastTime" class="text-xs text-gray-400" :title="t('remote.viewer.lineRememberedTitle')"
+          data-testid="remote-line-remembered"
+        >{{ t('remote.viewer.lineRemembered') }}</span>
         <!-- 全屏时弹层要留在全屏元素里面，不能挂到 body 上 -->
         <el-select v-if="monitors.length > 1" :model-value="video?.monitor" size="small" class="!w-36" :teleported="false" data-testid="remote-monitor" @update:model-value="selectMonitor">
           <el-option v-for="m in monitors" :key="m.index" :value="m.index" :label="`${t('remote.viewer.monitor', { n: m.index + 1 })} ${m.width}×${m.height}`" />
@@ -792,12 +810,16 @@ function onFullscreenChange(): void {
         <div v-else-if="blocked" class="absolute inset-x-0 top-0 p-3 text-center text-sm" style="background: rgba(217, 48, 37, 0.85)" data-testid="remote-blocked">
           {{ t('remote.viewer.captureFailed', { msg: blocked.message }) }}
         </div>
-        <div v-else-if="link !== 'streaming' || !video" class="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-gray-300" data-testid="remote-link">
+        <div
+          v-else-if="link !== 'streaming' || !video" class="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-gray-300"
+          :class="{ 'pt-16': showQuiet }" data-testid="remote-link"
+        >
           {{ link === 'reconnecting' ? t('remote.viewer.reconnecting') : link === 'waiting-agent' ? t('remote.viewer.waitingAgent') : t('remote.viewer.connecting') }}
         </div>
         <!-- 选的是快速线路，但它还没接上 / 出了问题：这期间没有画面（不拿标准线路的顶上），在这里说明并给出手动切换的入口 -->
+        <!-- "对方暂时没响应"的提示条压在顶上：这时把中间的内容往下让，两句话不叠在一起 -->
         <div v-else-if="line === 'connecting'" class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-sm"
-          style="background: rgba(0, 0, 0, 0.55)" data-testid="remote-line-wait">
+          :class="{ 'pt-16': showQuiet }" style="background: rgba(0, 0, 0, 0.55)" data-testid="remote-line-wait">
           <div v-if="lineProblem" :data-retrying="lineProblem.retrying" :data-phase="lineProblem.phase" :data-attempt="lineProblem.attempt" data-testid="remote-line-problem">{{ lineProblemText }}</div>
           <div v-else class="text-gray-300">{{ t('remote.viewer.lineConnecting') }}</div>
           <div class="pointer-events-auto flex gap-2">
@@ -806,6 +828,15 @@ function onFullscreenChange(): void {
           </div>
         </div>
       </template>
+      <!-- 对方电脑那边网络断了时中继还挂着（服务器 90 秒后才判断开），画面只是不动：说一声，不挡操作，也不替用户做什么 -->
+      <div
+        v-if="showQuiet" class="pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center px-3"
+        role="status" :data-seconds="peerQuiet" data-testid="remote-peer-quiet"
+      >
+        <div class="max-w-xl rounded px-3 py-1.5 text-center text-sm" style="background: rgba(92, 69, 20, 0.92); color: #ffe2a8">
+          {{ t('remote.viewer.peerQuiet', { n: peerQuiet }) }}
+        </div>
+      </div>
     </div>
   </div>
 </template>

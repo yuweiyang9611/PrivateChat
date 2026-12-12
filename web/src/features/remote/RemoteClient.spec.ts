@@ -52,11 +52,12 @@ const line = vi.fn()
 const desktop = vi.fn()
 const desktopSeen = vi.fn()
 const cursor = vi.fn()
+const quiet = vi.fn()
 function connectBeforeVideoConfig(): void {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
-  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen, cursor }, telemetry)
+  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen, cursor, quiet }, telemetry)
   client.setTransport(true)
   client.connect()
   agent = AgentSocket.current
@@ -82,6 +83,7 @@ afterEach(() => {
   desktop.mockClear()
   desktopSeen.mockClear()
   cursor.mockClear()
+  quiet.mockClear()
   realtimeStarts = 0
   lastRealtimeEvents = undefined
 })
@@ -414,4 +416,96 @@ it('指针的形状、位置交给页面（画面在快速线路上也走中继�
   expect(cursor).toHaveBeenLastCalledWith({ type: 'cursorPosition', id: 7, x: 10, y: 20, frameWidth: 640, frameHeight: 480, visible: true, inVideo: false })
   agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
   expect(cursor).toHaveBeenLastCalledWith(null)
+})
+
+const ping = () => agent.onmessage?.({ data: Uint8Array.of(FrameType.Ping, 1, 0, 0, 0).buffer })
+/** 告诉页面"已静 N 秒"的那些（0 是收起） */
+const quietSeconds = () => quiet.mock.calls.map(([s]) => s as number).filter((s) => s > 0)
+const quietEnv = { browser: 'Edge 158', platform: 'Windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, hardwareConcurrency: 8 }
+
+it('对方连续 5 秒什么都没发过来才告诉页面，之后每秒更新；收到任何一帧就收起；次数和最长一次记进遥测', () => {
+  vi.advanceTimersByTime(4999)
+  expect(quiet).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(quiet).toHaveBeenLastCalledWith(5)
+  vi.advanceTimersByTime(2000)
+  expect(quietSeconds()).toEqual([5, 6, 7])
+  ping()
+  expect(quiet).toHaveBeenLastCalledWith(0)
+  // 收到了：重新从 0 数，4 秒不报
+  vi.advanceTimersByTime(4000)
+  expect(quietSeconds()).toEqual([5, 6, 7])
+  expect(telemetry.snapshot(performance.now(), quietEnv, false).quiet).toEqual({ count: 1, longestMs: 7000 })
+  // 只是提示：没有因为静了去换线路、重连
+  expect(agent.transports).toEqual([Transport.Realtime])
+})
+
+it('对方一直在发心跳就不报', () => {
+  for (let i = 0; i < 40; i++) {
+    vi.advanceTimersByTime(500)
+    ping()
+  }
+  expect(quiet).not.toHaveBeenCalled()
+})
+
+it('页面在后台时不算；回到前台重新给足 5 秒，不拿后台那段误报', () => {
+  vi.advanceTimersByTime(6000)
+  expect(quiet).toHaveBeenLastCalledWith(6)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  document.dispatchEvent(new Event('visibilitychange'))
+  expect(quiet).toHaveBeenLastCalledWith(0)
+  vi.advanceTimersByTime(20_000)
+  expect(quietSeconds()).toEqual([5, 6])
+  visibility.mockReturnValue('visible')
+  document.dispatchEvent(new Event('visibilitychange'))
+  vi.advanceTimersByTime(4999)
+  expect(quietSeconds()).toEqual([5, 6])
+  vi.advanceTimersByTime(1)
+  expect(quietSeconds()).toEqual([5, 6, 5])
+  expect(telemetry.snapshot(performance.now(), quietEnv, false).quiet).toEqual({ count: 2, longestMs: 6000 })
+})
+
+it('对端重新连上时重新给足 5 秒', () => {
+  vi.advanceTimersByTime(4000)
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: true }) })
+  vi.advanceTimersByTime(4999)
+  expect(quiet).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(quiet).toHaveBeenLastCalledWith(5)
+  // 对端走了（等它连上来另有遮罩）：收起，不再数
+  agent.onmessage?.({ data: JSON.stringify({ type: 'peer', connected: false }) })
+  expect(quiet).toHaveBeenLastCalledWith(0)
+  vi.advanceTimersByTime(30_000)
+  expect(quietSeconds()).toEqual([5])
+})
+
+it('中继断了要重连：收起，不再数', () => {
+  vi.advanceTimersByTime(5000)
+  expect(quiet).toHaveBeenLastCalledWith(5)
+  ;(agent as unknown as { onclose?: (e: { code: number; wasClean: boolean }) => void }).onclose?.({ code: 1006, wasClean: false })
+  expect(quiet).toHaveBeenLastCalledWith(0)
+  vi.advanceTimersByTime(400)
+  expect(quietSeconds()).toEqual([5])
+})
+
+it('画面在快速线路上出着时不报（那边自己看收不收得到画面）；快速线路断了、画面回到等待中，从那时起再给足 5 秒', () => {
+  published()
+  lastRealtimeEvents?.first?.()
+  vi.advanceTimersByTime(20_000)
+  expect(quiet).not.toHaveBeenCalled()
+  lastRealtimeEvents?.failed?.('收不到对方的数据', undefined, { code: 'noData' })
+  vi.advanceTimersByTime(4999)
+  expect(quiet).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(quiet).toHaveBeenLastCalledWith(5)
+})
+
+it('标准线路上也一样算；关掉客户端时正静着的那一段也记进遥测', () => {
+  client.setTransport(false)
+  expect(line.mock.lastCall?.[0]).toBe('relay')
+  vi.advanceTimersByTime(8000)
+  expect(quiet).toHaveBeenLastCalledWith(8)
+  vi.advanceTimersByTime(500)
+  client.close()
+  expect(telemetry.snapshot(performance.now(), quietEnv, false).quiet).toEqual({ count: 1, longestMs: 8500 })
 })

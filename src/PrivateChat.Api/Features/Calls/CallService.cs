@@ -5,6 +5,7 @@ using PrivateChat.Api.Features.Chat;
 using PrivateChat.Api.Features.Notifications;
 using PrivateChat.Api.Infrastructure;
 using PrivateChat.Api.Infrastructure.Realtime;
+using PrivateChat.Contracts.Calls;
 
 namespace PrivateChat.Api.Features.Calls;
 
@@ -205,7 +206,11 @@ public sealed class CallService(
         var cleanup = new List<CallCleanup>();
         var firstTime = call.Participants.All(p => p.UserId != me);
         var replaced = call.Participants.Where(p => p.UserId == me && p.LeftAt == null).ToList();
-        foreach (var old in replaced) CallParticipantDeparture.MarkLeft(call, old, now, cleanup);
+        foreach (var old in replaced)
+        {
+            old.Telemetry = CallTelemetryStore.WithServerLeave(old.Telemetry, "replaced", null, now);
+            CallParticipantDeparture.MarkLeft(call, old, now, cleanup);
+        }
 
         // 主键是客户端生成的：必须显式 Add，只挂到导航属性上会被 EF 当成已存在的行去 UPDATE
         var participant = new CallParticipant { CallId = call.Id, UserId = me, JoinedAt = now, LastSeenAt = now, ReplacesId = replacing };
@@ -277,15 +282,35 @@ public sealed class CallService(
         }
     }
 
-    /// <summary>离开。带 participantId 时只离开这台设备（别的设备上的同一个人不受影响）；不带时离开这个人的所有设备（旧客户端）。</summary>
-    public async Task LeaveAsync(Guid me, Guid callId, CancellationToken ct, Guid? participantId = null)
+    /// <summary>
+    /// 离开。带 participantId 时只离开这台设备（别的设备上的同一个人不受影响）；不带时离开这个人的所有设备（旧客户端）。
+    /// via：客户端说明是怎么离开的（关页面时是 unload），只记进遥测。
+    /// </summary>
+    public async Task LeaveAsync(Guid me, Guid callId, CancellationToken ct, Guid? participantId = null, string? via = null)
     {
         using var _ = await locks.AcquireAsync(callId, ct);
         var call = await Query().FirstOrDefaultAsync(c => c.Id == callId, ct) ?? throw ApiException.NotFound("通话");
         if (call.EndedAt is not null) return;
         var mine = call.Participants.Where(p => p.UserId == me && p.LeftAt == null && (participantId == null || p.Id == participantId)).ToList();
         if (mine.Count == 0) return;
-        await LeaveCoreAsync(call, mine, "left", DateTimeOffset.UtcNow, ct);
+        await LeaveCoreAsync(call, mine, "left", DateTimeOffset.UtcNow, ct, via);
+    }
+
+    /// <summary>
+    /// 网页上报这台设备的重连遥测（整通通话的累计，整份覆盖到这个参与者行的 client 部分）。
+    /// 离开之后也收（收场时的最后一份可能比 leave 晚到）；只能写自己在这通通话里的行。
+    /// 在通话锁里写：和离开时记 server 部分的读改写不会互相盖掉。
+    /// </summary>
+    public async Task SaveTelemetryAsync(Guid me, Guid callId, Guid participantId, CallTelemetryReport report, CancellationToken ct)
+    {
+        var clean = CallTelemetrySanitizer.Report(report);
+        using var _ = await locks.AcquireAsync(callId, ct);
+        var p = await db.CallParticipants.FirstOrDefaultAsync(x => x.Id == participantId && x.CallId == callId && x.UserId == me, ct)
+                ?? throw ApiException.NotFound("通话参与者");
+        p.Telemetry = CallTelemetryStore.WithClient(p.Telemetry, clean, DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync(ct);
+        logger.LogInformation("通话 {CallId} 参与者 {ParticipantId} 遥测：{Seconds} 秒，重建 {Rebuilds} 次（{Reasons}），拉流重试 {PullRetries} 次，离开 {Leave}",
+            callId, participantId, clean.Seconds, clean.Rebuilds, CallTelemetryStore.ReasonSummary(clean), clean.PullRetries, clean.Leave ?? "-");
     }
 
     /// <summary>结束整通通话：发起人或管理员。会议室不会结束，管理员可以清场。</summary>
@@ -667,8 +692,10 @@ public sealed class CallService(
     /// </summary>
     private void Cleanup(List<CallCleanup> items) => cleanupQueue.Enqueue(items);
 
-    private async Task LeaveCoreAsync(CallSession call, List<CallParticipant> leaving, string reason, DateTimeOffset now, CancellationToken ct)
+    private async Task LeaveCoreAsync(CallSession call, List<CallParticipant> leaving, string reason, DateTimeOffset now, CancellationToken ct, string? via = null)
     {
+        // 先记进遥测：下面通话可能整个结束，那条路径的保存会把它一起带上
+        foreach (var p in leaving) p.Telemetry = CallTelemetryStore.WithServerLeave(p.Telemetry, reason, via, now);
         if (call.RoomSlug is null)
         {
             var active = ActiveUsers(call.Participants.Except(leaving));

@@ -126,6 +126,10 @@ public sealed record TelemetrySizeUse(int Width, int Height, int Seconds);
 /// </summary>
 /// <param name="Freezes">该有画面却超过 500 ms 没出新帧算一次卡住：次数（最长一次、加起来多久见后两个）。</param>
 /// <param name="Kex">浏览器到服务器这条连接用的密钥交换，取值同 <see cref="AgentConnectionTelemetry.Kex"/>。</param>
+/// <param name="VisibleSeconds">页面在前台、连着对方的累计秒数（2026-12-12 起）：Seconds 连页面在后台的时间也算，
+/// 解码帧率、卡住只在前台看，拿它当分母才不偏乐观。老页面没有，是 null。</param>
+/// <param name="PageLoads">这次远程里这个浏览器标签页加载了几次（刷新后接着同一次远程 +1；2026-12-12 起，老页面是 null）。</param>
+/// <param name="Quiet">标准线路上对方电脑连续 5 秒以上什么都没发过来（中继连接还挂着）的次数和最长一次（2026-12-12 起）。</param>
 public sealed record ViewerSessionTelemetry(
     bool Final, string Browser, string Platform,
     int ScreenWidth, int ScreenHeight, double DevicePixelRatio, int HardwareConcurrency,
@@ -137,7 +141,14 @@ public sealed record ViewerSessionTelemetry(
     TelemetryStat? JitterBufferMs, TelemetryStat? LossPermille,
     IReadOnlyList<string> Errors, ViewerStartupTelemetry? Startup = null, ViewerPlaybackTelemetry? Playback = null,
     ViewerDesktopTelemetry? Desktop = null, int? RelayReconnects = null, int? AudioSeconds = null, string? Kex = null,
-    ViewerLinesTelemetry? Lines = null, ViewerNetworkTelemetry? Network = null);
+    ViewerLinesTelemetry? Lines = null, ViewerNetworkTelemetry? Network = null,
+    int? VisibleSeconds = null, int? PageLoads = null, ViewerQuietTelemetry? Quiet = null);
+
+/// <summary>
+/// 标准线路上"对方暂时没响应"（2026-12-12 起）：页面在前台、画面不在快速线路上时，连续 5 秒没从中继收到对方电脑的任何帧算一次。
+/// Count：几次；LongestMs：最长一次从最后收到帧起到又收到帧（或者不再看）为止多少毫秒。
+/// </summary>
+public sealed record ViewerQuietTelemetry(int? Count = null, int? LongestMs = null);
 
 /// <summary>
 /// 控制端的线路（0.8.18 起）。Initial：开始时用的哪条（relay / realtime，就是用户上次的选择）；ToRealtime / ToRelay：在菜单里手动切了几次；

@@ -1,6 +1,7 @@
 import { api } from '@/api/client'
 import type { components } from '@/api/schema'
 import { SignalingError, type Signaling } from './rtc/RealtimeSession'
+import type { CallTelemetryReport } from './telemetry'
 
 export type CallDto = components['schemas']['CallDto']
 export type CallType = components['schemas']['CallType']
@@ -93,6 +94,22 @@ export const callsApi = {
         console.warn('[calls] sendBeacon 失败，改用 fetch keepalive')
         void this.leave(id, participantId)
       }
+    } catch {
+      // ignore
+    }
+  },
+
+  /**
+   * 上报这台设备到目前为止的重连遥测（整通通话的累计，服务器整份覆盖）。不走 api 客户端：
+   * 这个接口不在生成的类型里，而且关页面时要用 keepalive 发出去。失败只吞掉：遥测不能影响通话。
+   */
+  async telemetry(id: string, participantId: string, report: CallTelemetryReport, keepalive = false): Promise<void> {
+    try {
+      await fetch(`/api/calls/${id}/telemetry?${new URLSearchParams({ participantId })}`, {
+        method: 'PUT', credentials: 'include', keepalive, redirect: 'manual',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(report),
+      })
     } catch {
       // ignore
     }

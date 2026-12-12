@@ -158,6 +158,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             e.HasIndex(x => new { x.CallId, x.UserId });
             e.HasMany(x => x.Tracks).WithOne().HasForeignKey(x => x.ParticipantId);
+            e.Property(x => x.Telemetry).HasColumnType("jsonb");
         });
 
         b.Entity<RemoteSession>(e =>

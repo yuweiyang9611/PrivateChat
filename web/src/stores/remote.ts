@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { ElNotification } from 'element-plus'
 import { api } from '@/api/client'
 import type { components } from '@/api/schema'
+import { loadSavedLine } from '@/features/remote/savedLine'
 import { unwrap, type DeviceDto, type RemoteSessionDto, type RemoteSessionMode } from '@/features/remote/api'
 import { useSessionStore } from './session'
 import { useFamilyStore } from './family'
@@ -82,7 +83,7 @@ export const useRemoteStore = defineStore('remote', () => {
   }
 
   async function start(deviceId: string, mode: RemoteSessionMode, pin?: string): Promise<RemoteSessionDto> {
-    const s = await unwrap(api.POST('/api/remote/sessions', { body: { targetDeviceId: deviceId, mode, pin: pin || null } }))
+    const s = await unwrap(api.POST('/api/remote/sessions', { body: { targetDeviceId: deviceId, mode, pin: pin || null, startLine: loadSavedLine() } }))
     remember(s)
     return s
   }

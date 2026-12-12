@@ -34,6 +34,10 @@ public sealed class DeviceUpdateStatusService(AppDbContext db, AgentRegistry age
                 !Advances(row, report)) return;
         }
         else if (checkedAt <= row.CheckedAt) return;
+        // 升级已经确认过（ConfirmedAt 有值），之后的检查只说"已是最新"、版本正是升到的那个：这条说不出比"升级成功并已重新上线"更多的东西，
+        // 整行原样保留（Source、CheckedAt、TargetVersion、State、ConfirmedAt 都是那次升级的），诊断页才看得出什么时候升的级。
+        // 别的结果（有更新、失败、版本不同……）照常覆盖。
+        else if (row.ConfirmedAt is not null && report.State == "current" && row.TargetVersion == report.CurrentVersion) return;
 
         if (row.CheckId != report.CheckId)
         {

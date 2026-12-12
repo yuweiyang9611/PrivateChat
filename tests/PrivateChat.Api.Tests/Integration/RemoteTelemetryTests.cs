@@ -255,7 +255,8 @@ public partial class RemoteTelemetryTests
         var viewerReport = TelemetrySamples.Viewer() with {
             Desktop = new(2, 1500, ["Unknown（2 次）"], 8, 0), RelayReconnects = 1, AudioSeconds = 41, Kex = "X25519",
             Startup = new(3000, 2100, "realtime", [viewerAttempt]),
-            Playback = new(120, 3, 2, 5, TelemetrySamples.Stat(4), null, null)
+            Playback = new(120, 3, 2, 5, TelemetrySamples.Stat(4), null, null),
+            VisibleSeconds = 50, PageLoads = 2, Quiet = new(1, 7_200)
         };
         Assert.Equal(HttpStatusCode.NoContent, (await PutAgentAsync(agent.Http, session.Id, agentReport)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await PostViewerAsync(x.Admin, session.Id, viewerReport)).StatusCode);
@@ -285,6 +286,7 @@ public partial class RemoteTelemetryTests
         Assert.Equal((1500, 1, 41, "X25519"), (seen.Viewer.Desktop.PausedMs, seen.Viewer.RelayReconnects, seen.Viewer.AudioSeconds, seen.Viewer.Kex));
         Assert.Equal(3000, seen.Viewer.Startup.RequestToFirstFrameMs);
         Assert.Equal(3, seen.Viewer.Playback!.FastFramesDropped);
+        Assert.Equal((50, 2, new ViewerQuietTelemetry(1, 7_200)), (seen.Viewer.VisibleSeconds, seen.Viewer.PageLoads, seen.Viewer.Quiet));
         Assert.Equal((60, "Edge 131"), (seen.Agent!.VideoSeconds, seen.Viewer!.Browser));
         Assert.Empty((await DiagnosticsAsync(x.Admin, other.DeviceId)).Sessions);
 
@@ -652,6 +654,22 @@ public class TelemetrySanitizerTests
         Assert.Equal(["NotYet", "CannotFollow"], v.Desktop.PauseReasons);
         Assert.Equal((100_000_000, 0, (string?)null), (v.RelayReconnects, v.AudioSeconds, v.Kex));
         Assert.Equal(new ViewerFastAttemptTelemetry(1, "failed", 10, 1, 9, 0, "host", null, "<已脱敏>"), Assert.Single(v.Startup!.Attempts));
+    }
+
+    [Fact]
+    public void Viewer_visible_seconds_page_loads_and_quiet_are_optional_and_clamped()
+    {
+        var legacy = TelemetrySanitizer.Viewer(JsonSerializer.Deserialize<ViewerSessionTelemetry>("{}")!);
+        Assert.Equal(((int?)null, (int?)null, (ViewerQuietTelemetry?)null), (legacy.VisibleSeconds, legacy.PageLoads, legacy.Quiet));
+
+        var ok = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer(seconds: 120) with { VisibleSeconds = 90, PageLoads = 2, Quiet = new(3, 41_000) });
+        Assert.Equal((90, 2, new ViewerQuietTelemetry(3, 41_000)), (ok.VisibleSeconds, ok.PageLoads, ok.Quiet));
+
+        // 可见的不能比总的多；负数当 0；太大的夹住；Quiet 里缺的照样是 null
+        var bad = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer(seconds: 60) with { VisibleSeconds = 600, PageLoads = int.MaxValue, Quiet = new(-1, int.MaxValue) });
+        Assert.Equal((60, 100_000, new ViewerQuietTelemetry(0, 604_800_000)), (bad.VisibleSeconds, bad.PageLoads, bad.Quiet));
+        var negative = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { VisibleSeconds = -5, PageLoads = -1, Quiet = new() });
+        Assert.Equal((0, 0, new ViewerQuietTelemetry()), (negative.VisibleSeconds, negative.PageLoads, negative.Quiet));
     }
 
     [Fact]

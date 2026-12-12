@@ -593,3 +593,103 @@ it('快速线路出问题：原因一直摆着并说明在第几次重试，正�
     vi.unstubAllGlobals()
   }
 })
+
+it('对方暂时没响应：提示条带着秒数、不挡操作；和快速线路的问题提示同时摆着时把中间那块往下让；暂停、等对方连上来时不摆', async () => {
+  vi.stubGlobal('RTCPeerConnection', class {})
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  const locale = i18n.global.locale.value
+  try {
+    app.mount(root)
+    await nextTick()
+    const canvas = byId('remote-canvas')!
+    Object.defineProperty(canvas, 'getContext', { value: () => ({ clearRect: vi.fn() }) })
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    await nextTick()
+    expect(byId('remote-peer-quiet')).toBeNull()
+
+    events.quiet(5)
+    await nextTick()
+    const bar = byId('remote-peer-quiet')!
+    expect(bar.dataset.seconds).toBe('5')
+    expect(bar.textContent?.trim()).toBe('对方电脑暂时没有响应（已 5 秒）。连接还在，恢复后会自动继续。')
+    expect(bar.className).toContain('pointer-events-none')
+    events.quiet(12)
+    await nextTick()
+    expect(byId('remote-peer-quiet')?.dataset.seconds).toBe('12')
+
+    // 和快速线路的问题提示一起：两句都在，中间那块往下让出提示条的位置
+    events.line('connecting', { reason: '收不到对方的数据', kind: { code: 'noData' }, retrying: true, phase: 'waiting', attempt: 1, max: 5 })
+    await nextTick()
+    expect(byId('remote-line-problem')).not.toBeNull()
+    expect(byId('remote-peer-quiet')).not.toBeNull()
+    expect(byId('remote-line-wait')?.classList.contains('pt-16')).toBe(true)
+
+    i18n.global.locale.value = 'en'
+    await nextTick()
+    expect(byId('remote-peer-quiet')?.textContent?.trim()).toBe('The other computer isn’t responding right now (12 s). The connection is still open and will pick up again once it recovers.')
+    i18n.global.locale.value = locale
+    await nextTick()
+
+    // 暂停（安全桌面）、截屏失败时那些遮罩说得更准：不摆
+    events.status(StatusCode.SecureDesktop, '')
+    await nextTick()
+    expect(byId('remote-peer-quiet')).toBeNull()
+    events.status(StatusCode.Ok, '')
+    await nextTick()
+    expect(byId('remote-peer-quiet')).not.toBeNull()
+    events.state('waiting-agent')
+    await nextTick()
+    expect(byId('remote-peer-quiet')).toBeNull()
+    events.state('streaming')
+    await nextTick()
+
+    // 又收到了对方的帧：收起，让出来的位置也还回去
+    events.quiet(0)
+    await nextTick()
+    expect(byId('remote-peer-quiet')).toBeNull()
+    expect(byId('remote-line-wait')?.classList.contains('pt-16')).toBe(false)
+  } finally {
+    i18n.global.locale.value = locale
+    app.unmount()
+    root.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([
+  ['上次选了标准线路', 'relay', true],
+  ['上次选了快速线路', 'realtime', false],
+  ['从没选过', null, false],
+] as const)('%s：线路按钮旁说明"沿用上次的选择"，自己在菜单里选过一次就不再说', async (_name, saved, shown) => {
+  vi.stubGlobal('RTCPeerConnection', class {})
+  if (saved) localStorage.setItem('remote.transport', saved)
+  else localStorage.removeItem('remote.transport')
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  try {
+    app.mount(root)
+    await nextTick()
+    // 还不知道对方支不支持快速线路（没有线路按钮）：也不说
+    expect(byId('remote-line-remembered')).toBeNull()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    await nextTick()
+    expect(byId('remote-line-remembered')?.textContent?.trim()).toBe(shown ? '上次选的是标准线路，这次沿用' : undefined)
+    if (!shown) return
+    byId('remote-line-fast')!.querySelector('input')!.click()
+    await nextTick()
+    expect(byId('remote-line-remembered')).toBeNull()
+    // 再切回标准线路：这是这次自己选的，不再说"沿用上次"
+    byId('remote-line-standard')!.querySelector('input')!.click()
+    await nextTick()
+    expect(localStorage.getItem('remote.transport')).toBe('relay')
+    expect(byId('remote-line-remembered')).toBeNull()
+  } finally {
+    app.unmount()
+    root.remove()
+    localStorage.removeItem('remote.transport')
+    vi.unstubAllGlobals()
+  }
+})

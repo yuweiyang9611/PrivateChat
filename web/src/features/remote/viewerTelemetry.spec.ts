@@ -349,6 +349,25 @@ describe('时长、线路、帧率上限、快速线路的问题', () => {
     expect(new ViewerTelemetry().started).toBe(false)
   })
 
+  it('页面在前台、连着对方的时长单独记（帧率、卡住只在前台看）：后台、没连着的不算；刷新后接着记', () => {
+    const t = started()
+    play(t, 0, 10_000)
+    t.update(10_000, HIDDEN)
+    t.tick(40_000, HIDDEN)
+    t.update(40_000, RELAY)
+    play(t, 40_000, 45_000)
+    t.update(45_000, { ...RELAY, connected: false })
+    t.tick(50_000, { ...RELAY, connected: false })
+    expect(t.snapshot(50_000, ENV, false)).toMatchObject({ seconds: 50, visibleSeconds: 15 })
+    // 还没记下来的这一段（正在前台看着）也算进去
+    t.update(50_000, RELAY)
+    expect(t.snapshot(52_000, ENV, false)).toMatchObject({ seconds: 52, visibleSeconds: 17 })
+    const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(52_000))))!
+    restored.update(60_000, RELAY)
+    restored.tick(63_000, RELAY)
+    expect(restored.snapshot(63_000, ENV, false)).toMatchObject({ visibleSeconds: 18 })
+  })
+
   it('请对方少发：往下压的次数和压到的最低（放开、往上调不算）', () => {
     const t = started()
     for (const cap of [25, 20, 24, 0, 28, 0]) t.maxFps(cap)
@@ -398,11 +417,40 @@ describe('刷新页面接着记', () => {
     t.stop(8000)
     const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t)))
     expect(restored).not.toBeNull()
-    expect(restored!.snapshot(9000, ENV, true)).toEqual(t.snapshot(9000, ENV, true))
+    // 只有"页面加载了几次"不一样：读回来的是刷新后的这一次
+    expect(restored!.snapshot(9000, ENV, true)).toEqual({ ...t.snapshot(9000, ENV, true), pageLoads: 2 })
     // 读回来接着记
     restored!.update(9000, RELAY)
     play(restored!, 9000, 12_000)
     expect(restored!.snapshot(12_000, ENV, true).seconds).toBe(11)
+  })
+
+  it('页面加载次数：新开的是 1，每刷新回来一次加一；老版本存的没有这一项，按加载过一次算', () => {
+    const t = new ViewerTelemetry()
+    expect(t.snapshot(0, ENV, false).pageLoads).toBe(1)
+    const once = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(0))))!
+    const twice = ViewerTelemetry.restore(JSON.parse(JSON.stringify(once.save(0))))!
+    expect([once.snapshot(0, ENV, false).pageLoads, twice.snapshot(0, ENV, false).pageLoads]).toEqual([2, 3])
+    const legacy = { ...t.save(0) } as Record<string, unknown>
+    delete legacy.pageLoads
+    delete legacy.visibleMs
+    delete legacy.quiet
+    expect(ViewerTelemetry.restore(legacy)!.snapshot(0, ENV, false)).toMatchObject({ pageLoads: 2, visibleSeconds: 0, quiet: { count: 0, longestMs: 0 } })
+  })
+
+  it('对方没响应的次数、最长一次存下来接着记；坏的数不读', () => {
+    const t = new ViewerTelemetry()
+    t.peerQuiet(5000, true)
+    t.peerQuiet(9000, false)
+    t.peerQuiet(5000, true)
+    t.peerQuiet(-1, true)
+    t.peerQuiet(Number.NaN, true)
+    expect(t.snapshot(0, ENV, false).quiet).toEqual({ count: 2, longestMs: 9000 })
+    const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(0))))!
+    restored.peerQuiet(12_345.6, true)
+    expect(restored.snapshot(0, ENV, false).quiet).toEqual({ count: 3, longestMs: 12_346 })
+    const junk = ViewerTelemetry.restore({ ...t.save(0), quiet: { count: 'x', longestMs: -5 }, pageLoads: -3, visibleMs: 'y' })!
+    expect(junk.snapshot(0, ENV, false)).toMatchObject({ quiet: { count: 0, longestMs: 0 }, pageLoads: 2, visibleSeconds: 0 })
   })
 
   it('不认识的东西不读', () => {

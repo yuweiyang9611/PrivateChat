@@ -102,7 +102,7 @@ describe('连接记录的汇总', () => {
 describe('连接记录的一句话', () => {
   it('服务器记的上线、下线', () => {
     expect(say(event('online', 'ok'))).toBe('上线')
-    expect(say(event('offline', 'timeout', { durationMs: 32_000 }))).toBe('下线：30 秒没收到心跳（连了 32 秒）')
+    expect(say(event('offline', 'timeout', { durationMs: 32_000 }))).toBe('下线：90 秒没收到心跳（连了 32 秒）')
     expect(say(event('offline', 'closed', { durationMs: 3_720_000 }))).toBe('下线：连接关闭（连了 1 小时 2 分）')
     expect(say(event('offline', 'error'))).toBe('下线：连接出错')
   })

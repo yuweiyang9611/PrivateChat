@@ -247,6 +247,12 @@ export interface ViewerSessionTelemetry {
   network?: ViewerNetworkTelemetry | null
   startup?: ViewerStartupTelemetry | null
   playback?: ViewerPlaybackTelemetry | null
+  /** 页面在前台、连着对方的累计秒数（seconds 连后台的也算；解码帧率、卡住只在前台看）。2026-12-12 起，老页面没有 */
+  visibleSeconds?: number | null
+  /** 这次远程里这个标签页加载了几次（刷新后接着同一次远程 +1）。2026-12-12 起 */
+  pageLoads?: number | null
+  /** 标准线路上对方电脑连续 5 秒以上什么都没发过来的次数、最长一次。2026-12-12 起 */
+  quiet?: ViewerQuietTelemetry | null
   jitterBufferMs: TelemetryStat | null
   lossPermille: TelemetryStat | null
   errors: string[]
@@ -300,6 +306,12 @@ export interface ViewerLinesTelemetry {
   overlayToRelay?: number | null
   fastSegmentMs?: TelemetryStat | null
   relayCloses?: string[] | null
+}
+
+/** 标准线路上"对方暂时没响应"：几次、最长一次从最后收到帧起多少毫秒 */
+export interface ViewerQuietTelemetry {
+  count?: number | null
+  longestMs?: number | null
 }
 
 /** 控制端浏览器的网络（0.8.18 起）：开始时 navigator.connection 报的类型、估计带宽和往返，之后变了几次、断网几次 */

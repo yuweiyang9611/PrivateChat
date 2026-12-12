@@ -1,4 +1,8 @@
-import { ref, type Ref } from 'vue'
+import { computed, ref, type Ref } from 'vue'
+
+/** 正在录音的实例数：录音只在内存里，整页刷新就丢了（更新提示据此避开录音中） */
+const liveRecordings = ref(0)
+export const recordingActive = computed(() => liveRecordings.value > 0)
 
 /** 按浏览器支持度挑录音格式：Chrome / Firefox 给 webm/opus，Safari 给 mp4(AAC)；服务端统一转 m4a */
 const CANDIDATES = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/webm']
@@ -43,6 +47,7 @@ export class VoiceRecorder {
   private timer = 0
   private raf = 0
   private mime = ''
+  private counted = false
 
   private readonly maxSeconds: number
   private readonly onMax?: () => void
@@ -66,6 +71,8 @@ export class VoiceRecorder {
     this.recorder = new MediaRecorder(this.stream, { mimeType: this.mime, audioBitsPerSecond: 48_000 })
     this.recorder.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data) }
     this.recorder.start(250)
+    this.counted = true
+    liveRecordings.value++
     this.startedAt = Date.now()
     this.timer = window.setInterval(() => {
       this.seconds.value = Math.floor((Date.now() - this.startedAt) / 1000)
@@ -116,6 +123,10 @@ export class VoiceRecorder {
   }
 
   private release(): void {
+    if (this.counted) {
+      this.counted = false
+      liveRecordings.value--
+    }
     window.clearInterval(this.timer)
     cancelAnimationFrame(this.raf)
     this.stream?.getTracks().forEach((t) => t.stop())

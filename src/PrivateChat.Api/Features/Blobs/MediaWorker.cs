@@ -326,7 +326,9 @@ public sealed class MediaWorker(
         if (messageIds.Count > 0)
         {
             var messages = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
-                .Where(m => messageIds.Contains(m.Id) && m.DeletedAt == null).ToListAsync(ct);
+                .Where(m => messageIds.Contains(m.Id) && m.DeletedAt == null)
+                // 两个集合一起取会按行数相乘；这里不分页、不靠顺序，拆开取结果一样
+                .AsSplitQuery().ToListAsync(ct);
             foreach (var m in messages)
                 await hub.Clients.Group(ChatEvents.ConversationGroup(m.ConversationId)).SendAsync(ChatEvents.MessageUpdated, MessageDto.From(m), ct);
         }

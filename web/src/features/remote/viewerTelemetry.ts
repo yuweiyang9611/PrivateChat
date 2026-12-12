@@ -179,6 +179,9 @@ interface SavedTelemetry {
   audioMs?: number
   startup?: ViewerStartupTelemetry | null
   playback?: SavedPlayback
+  visibleMs?: number
+  pageLoads?: number
+  quiet?: { count: number; longestMs: number }
   v: 1
   decodedFps: SavedSeries
   jitterBufferMs: SavedSeries
@@ -345,6 +348,13 @@ export class ViewerTelemetry {
     this.revision++
   }
   private totalMs = 0
+  /** 页面在前台、连着对方的时长：totalMs 连后台也算，帧率、卡住只在前台看，分析时拿它当分母 */
+  private visibleMs = 0
+  /** 这个标签页为这次远程加载了几次：新开的是 1，刷新后从 sessionStorage 接着记时加一 */
+  private pageLoads = 1
+  /** 标准线路上对方连续 QUIET_MS 以上没发来任何帧：几次、最长一次 */
+  private quietCount = 0
+  private quietLongestMs = 0
   private relayMs = 0
   private realtimeMs = 0
   private freezes = 0
@@ -523,9 +533,20 @@ export class ViewerTelemetry {
     this.revision++
   }
 
+  /**
+   * 对方电脑在标准线路上已经静了 ms 毫秒（从最后收到帧算起）。started：这一次刚开始算（够了 5 秒、提示刚出来）。
+   * 静着的时候每秒调一次、结束时再调一次：关页面时正静着也已经记下来了（线上就是有人在这时候把页面关了）
+   */
+  peerQuiet(ms: number, started: boolean): void {
+    if (!Number.isFinite(ms) || ms < 0) return
+    if (started) this.quietCount++
+    if (ms > this.quietLongestMs) this.quietLongestMs = ms
+    this.revision++
+  }
+
   /** 到现在为止的汇总。正停着的画面（已经算得上卡住的）也算进去，但不记下来：之后出了帧再按实际的算 */
   snapshot(now: number, env: ViewerEnvironment, final: boolean): ViewerSessionTelemetry {
-    let { freezes, longestFreezeMs, freezeMsTotal, totalMs, relayMs, realtimeMs } = this
+    let { freezes, longestFreezeMs, freezeMsTotal, totalMs, visibleMs, relayMs, realtimeMs } = this
     const last = this.lastFrameAt
     const keyFrom = this.watching && last !== null ? this.keyStallFrom(last) : null
     if (keyFrom !== null && now - keyFrom > FREEZE_MS) {
@@ -536,6 +557,7 @@ export class ViewerTelemetry {
     const pending = this.accountedAt !== null ? now - this.accountedAt : 0
     if (pending > 0 && pending <= MAX_GAP_MS) {
       totalMs += pending
+      if (this.state.connected && this.state.visible) visibleMs += pending
       if (this.state.connected && this.state.line === 'relay') relayMs += pending
       else if (this.state.connected && this.state.line === 'realtime') realtimeMs += pending
     }
@@ -560,6 +582,9 @@ export class ViewerTelemetry {
       seconds: Math.round(totalMs / 1000),
       relaySeconds: Math.round(relayMs / 1000),
       realtimeSeconds: Math.round(realtimeMs / 1000),
+      visibleSeconds: Math.round(visibleMs / 1000),
+      pageLoads: this.pageLoads,
+      quiet: { count: this.quietCount, longestMs: Math.round(this.quietLongestMs) },
       decodedFps: this.decodedFps.stat(),
       freezes,
       longestFreezeMs: Math.round(longestFreezeMs),
@@ -599,6 +624,9 @@ export class ViewerTelemetry {
       lineProblems: this.lineProblems.toJSON(),
       errors: this.errors.toJSON(),
       totalMs: this.totalMs,
+      visibleMs: this.visibleMs,
+      pageLoads: this.pageLoads,
+      quiet: { count: this.quietCount, longestMs: this.quietLongestMs },
       relayMs: this.relayMs,
       realtimeMs: this.realtimeMs,
       freezes: this.freezes,
@@ -654,6 +682,11 @@ export class ViewerTelemetry {
       }
     }
     t.totalMs = Math.max(0, num(o.totalMs))
+    t.visibleMs = Math.min(t.totalMs, Math.max(0, num(o.visibleMs)))
+    // 存的是上一次加载为止的次数（老版本存的没有这一项，那时至少加载过一次）；这一次是接着刷新回来的，再加一
+    t.pageLoads = Math.min(100_000, Math.max(1, count(o.pageLoads))) + 1
+    t.quietCount = count(o.quiet?.count)
+    t.quietLongestMs = Math.max(0, num(o.quiet?.longestMs))
     t.relayMs = Math.max(0, num(o.relayMs))
     t.realtimeMs = Math.max(0, num(o.realtimeMs))
     t.freezes = count(o.freezes)
@@ -687,6 +720,7 @@ export class ViewerTelemetry {
     const dt = now - at
     if (dt <= 0 || dt > MAX_GAP_MS) return
     this.totalMs += dt
+    if (this.state.connected && this.state.visible) this.visibleMs += dt
     if (this.state.connected && this.state.line === 'relay') this.relayMs += dt
     else if (this.state.connected && this.state.line === 'realtime') this.realtimeMs += dt
   }

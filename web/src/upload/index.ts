@@ -1,6 +1,11 @@
+import { computed, ref } from 'vue'
 import { createSHA256 } from 'hash-wasm'
 import * as tus from 'tus-js-client'
 import { api } from '@/api/client'
+
+/** 还没传完的上传数（含暂停的）：朋友圈、相册的上传进度只在各自组件里，更新提示靠这个总数避开上传中 */
+const liveUploads = ref(0)
+export const uploadsActive = computed(() => liveUploads.value > 0)
 
 /** 与后端 Kestrel 64 MB 限制、Cloudflare 100 MB 限制留足余量 */
 export const CHUNK_SIZE = 8 * 1024 * 1024
@@ -74,6 +79,7 @@ export function uploadFile(file: File, opts: UploadOptions = {}): UploadHandle {
     if (upload && ready && !aborted && !paused) upload.start()
   }
 
+  liveUploads.value++
   const done = (async () => {
     const sha256 = opts.sha256 ?? (await sha256Of(file))
     const pre = await api.POST('/api/blobs/precheck', { body: { sha256, size: file.size } })
@@ -110,7 +116,9 @@ export function uploadFile(file: File, opts: UploadOptions = {}): UploadHandle {
         startIfAllowed()
       })
     })
-  })()
+  })().finally(() => {
+    liveUploads.value--
+  })
 
   return {
     done,

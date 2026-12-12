@@ -99,9 +99,20 @@ public partial class RemoteTelemetryTests
             await next.InvokeAsync(AgentHubEvents.Report, target);
             (await PutUpdate(agent.Http, later with { State = "restarting", TargetVersion = "0.8.7" })).EnsureSuccessStatusCode();
             Assert.NotNull((await DiagnosticsAsync(x.Admin, agent.DeviceId)).RecentUpdate!.ConfirmedAt);
-            (await PutUpdate(agent.Http, Check() with { CurrentVersion = "0.8.7", TargetVersion = "0.8.7", State = "current",
+            // 升级确认之后，同版本的"已是最新"检查（比如用户手动点了一次）不抹掉那次升级的记录。
+            var confirmedNow = (await DiagnosticsAsync(x.Admin, agent.DeviceId)).RecentUpdate!;
+            (await PutUpdate(agent.Http, Check() with { Source = "manual", CurrentVersion = "0.8.7", State = "current",
                 CheckedAt = check.CheckedAt.AddSeconds(2) })).EnsureSuccessStatusCode();
-            Assert.Null((await DiagnosticsAsync(x.Admin, agent.DeviceId)).RecentUpdate!.ConfirmedAt);
+            var kept = (await DiagnosticsAsync(x.Admin, agent.DeviceId)).RecentUpdate!;
+            Assert.Equal(confirmedNow, kept);
+            Assert.NotNull(kept.ConfirmedAt);
+            Assert.Equal(("restarting", "0.8.7"), (kept.State, kept.TargetVersion));
+            // 别的结果照常覆盖：又有更新可用，确认信息随旧的一次清掉。
+            (await PutUpdate(agent.Http, Check() with { Source = "manual", CurrentVersion = "0.8.7", TargetVersion = "0.8.8", State = "available",
+                CheckedAt = check.CheckedAt.AddSeconds(3) })).EnsureSuccessStatusCode();
+            var next2 = (await DiagnosticsAsync(x.Admin, agent.DeviceId)).RecentUpdate!;
+            Assert.Null(next2.ConfirmedAt);
+            Assert.Equal(("available", "0.8.8"), (next2.State, next2.TargetVersion));
         }
     }
 }

@@ -59,6 +59,8 @@ public class CallParticipant
     public DateTimeOffset? LeftAt { get; set; }
     /// <summary>管理员清场前的旧席位，只能由用户主动加入客厅取得新席位。</summary>
     public bool RoomCleared { get; set; }
+    /// <summary>重连遥测（jsonb，CallTelemetryDocument）：网页报的累计 + 服务器记的离开。排障时直接查库看，接口不往外给。</summary>
+    public string? Telemetry { get; set; }
     public List<CallTrack> Tracks { get; set; } = [];
 }
 

@@ -7,6 +7,7 @@ using Npgsql;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Auth;
 using PrivateChat.Api.Infrastructure;
+using PrivateChat.Api.Infrastructure.Realtime;
 using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Features.Remote;
@@ -20,7 +21,7 @@ namespace PrivateChat.Api.Features.Remote;
 /// - 状态迁移都是带条件的 UPDATE（WHERE 还没结束 / 还在等同意），同意、超时、挂断同时发生也只会有一个生效。
 /// - 进行中的会话控制端断开超过 30 秒、被控端断开超过 90 秒就结束（RemoteMaintenanceWorker；被控端那边要扛住弱网上 90 秒以内的中断，见 AgentKeepAlive）。
 /// </summary>
-public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteRelay relay, RemoteRealtimeStore realtime, RemoteNotifier notifier, ILogger<RemoteService> logger)
+public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteRelay relay, RemoteRealtimeStore realtime, CloudflareRealtimeClient cloudflare, RemoteNotifier notifier, ILogger<RemoteService> logger)
 {
     public static readonly TimeSpan ConsentTimeout = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan AbsentTimeout = TimeSpan.FromSeconds(30);
@@ -174,7 +175,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
                 open.EndReason = "stopped";
             }
             else if (open.SecureDesktopLevel < before && open.State == RemoteSessionState.Active)
-                refresh = ToAgentRequest(open, controller.DisplayName);
+                refresh = ToAgentRequest(open, controller.DisplayName, null);
         }
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -236,6 +237,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
     {
         if (role == UserRole.Child) throw ApiException.Forbidden("孩子账号不能远程控制电脑");
         if (!Enum.IsDefined(req.Mode)) throw ApiException.BadRequest("模式无效");
+        if (req.StartLine is not (null or "" or "relay" or "realtime")) throw ApiException.BadRequest("线路无效");
         var device = await db.Devices.AsNoTracking()
             .FirstOrDefaultAsync(d => d.Id == req.TargetDeviceId && d.Kind == DeviceKind.Agent && d.RevokedAt == null, ct);
         if (device is null || !(CanControl(device, me, role) || CanManage(device, me, role))) throw ApiException.NotFound("设备");
@@ -252,7 +254,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             // 锁住设备行：同一台设备上的发起排队，"顶掉自己之前那次"和"别人正在用"的判断才可靠；
             // 锁里重新读一遍：刚被吊销、刚把我移出名单的，这里就拦下
             var fresh = await db.Devices.FromSqlInterpolated($"SELECT * FROM devices WHERE id = {device.Id} AND revoked_at IS NULL FOR UPDATE")
-                .AsNoTracking().FirstOrDefaultAsync(ct) ?? throw ApiException.NotFound("设备");
+                .AsNoTracking().SingleOrDefaultAsync(ct) ?? throw ApiException.NotFound("设备");
             if (!CanControl(fresh, me, role)) throw ApiException.Forbidden("你不在这台电脑的远程控制名单里，请让电脑的主人把你加进去");
             // 不用等同意的两种情况：输对了 PIN，或者（按锁里读到的）我在免同意名单里。刚被移出名单的，这次就回到等同意
             if (verifiedHash is not null && fresh.UnattendedPinHash != verifiedHash)
@@ -300,7 +302,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         foreach (var id in replaced) await AfterEndedAsync(id, "replaced");
 
         var controller = await db.Users.Where(u => u.Id == me).Select(u => u.DisplayName).FirstAsync(ct);
-        await notifier.SessionRequestedAsync(device.Id, ToAgentRequest(session, controller));
+        await notifier.SessionRequestedAsync(device.Id, ToAgentRequest(session, controller, string.IsNullOrEmpty(req.StartLine) ? null : req.StartLine));
         var dto = RemoteSessionDto.From(session, device);
         await notifier.SessionChangedAsync(dto);
         logger.LogInformation("远程控制：{User} 请求{Mode} 设备 {Device}（{Consent}）", me, req.Mode, device.Id, session.Consent);
@@ -319,12 +321,17 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
             .Select(s => (int?)s.SecureDesktopLevel)
             .FirstOrDefaultAsync(ct);
 
-    private static AgentSessionRequest ToAgentRequest(RemoteSession s, string controllerName)
+    /// <summary>
+    /// startLine：浏览器这次打算从哪条线路开始。只在创建会话当场推送时有；会话没有存这一列（不加迁移），
+    /// 被控端重连后补发（OpenRequestsAsync）、档位降低后的刷新都给空，被控端按"不知道"处理，回到自己去问的老路径。
+    /// FastLineAvailable 每次都带：它只取决于服务器有没有配 Cloudflare Realtime，和会话无关。
+    /// </summary>
+    private AgentSessionRequest ToAgentRequest(RemoteSession s, string controllerName, string? startLine)
         => new(s.Id, controllerName, s.Mode,
             s.Consent == RemoteConsentType.Trusted ? RemoteConsentType.Unattended : s.Consent,
             s.ExpiresAt, s.State == RemoteSessionState.Active,
             Math.Max(0, (int)Math.Floor((s.ExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)),
-            s.SecureDesktopLevel, s.AllowUac);
+            s.SecureDesktopLevel, s.AllowUac, cloudflare.IsConfigured, startLine);
 
     /// <summary>在设备行锁里校验 PIN：并发猜 PIN 也只能一个个来，错满 5 次立刻锁上。</summary>
     private async Task<string> VerifyPinAsync(Guid deviceId, string pin, CancellationToken ct)
@@ -444,7 +451,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
                           where s.TargetDeviceId == deviceId && s.EndedAt == null
                                 && (s.State == RemoteSessionState.Active || (s.State == RemoteSessionState.Pending && s.ExpiresAt > now))
                           select new { s, u.DisplayName }).ToListAsync(ct);
-        return [.. rows.Select(r => ToAgentRequest(r.s, r.DisplayName))];
+        return [.. rows.Select(r => ToAgentRequest(r.s, r.DisplayName, null))];
     }
 
     /// <summary>带条件地结束：已经结束的不动。返回这次是否真的结束了它。通知不受调用方取消影响。</summary>

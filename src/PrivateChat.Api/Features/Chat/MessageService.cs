@@ -20,7 +20,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
         if (!await IsMemberAsync(req.ConversationId, senderId, ct)) throw ApiException.Forbidden("不是该会话成员");
         await ValidateAsync(senderId, req, ct);
 
-        var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+        var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions).AsSingleQuery()
             .FirstOrDefaultAsync(m => m.SenderId == senderId && m.ClientMessageId == req.ClientMessageId, ct);
         if (existing is not null) return (existing, false);
 
@@ -54,7 +54,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
             // 并发重发命中唯一约束：回滚并返回已有记录
             await tx.RollbackAsync(ct);
             db.ChangeTracker.Clear();
-            var dup = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+            var dup = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions).AsSingleQuery()
                 .FirstOrDefaultAsync(m => m.SenderId == senderId && m.ClientMessageId == req.ClientMessageId, ct);
             if (dup is null) throw;
             return (dup, false);
@@ -80,7 +80,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
         var effectiveClientMessageId = clientMessageId;
         while (true)
         {
-            var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+            var existing = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions).AsSingleQuery()
                 .FirstOrDefaultAsync(m => m.SenderId == senderId && m.ClientMessageId == effectiveClientMessageId, ct);
             if (existing is null) break;
             if (existing.ConversationId == conversationId && existing.Type == type) return (existing, false);
@@ -178,7 +178,8 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
     {
         if (!await IsMemberAsync(conversationId, userId, ct)) throw ApiException.Forbidden("不是该会话成员");
         limit = Math.Clamp(limit, 1, 200);
-        var q = db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+        // 拆成三条查询：一条消息带多个附件和回应时，单条 JOIN 会行数相乘。排序键 (conversation_id, seq) 唯一，拆开后各条查询的顺序一致
+        var q = db.Messages.Include(m => m.Attachments).Include(m => m.Reactions).AsSplitQuery()
             .Where(m => m.ConversationId == conversationId);
         if (beforeSeq is { } b) q = q.Where(m => m.Seq < b);
         if (afterSeq is { } a)
@@ -198,7 +199,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
         foreach (var convId in memberOf)
         {
             var since = lastSeqs.GetValueOrDefault(convId, 0);
-            var msgs = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions)
+            var msgs = await db.Messages.Include(m => m.Attachments).Include(m => m.Reactions).AsSplitQuery()
                 .Where(m => m.ConversationId == convId && m.Seq > since)
                 .OrderBy(m => m.Seq).Take(SyncLimitPerConversation + 1).ToListAsync(ct);
             if (msgs.Count > SyncLimitPerConversation) { result.NeedFullReload.Add(convId); continue; }
@@ -258,7 +259,7 @@ public sealed class MessageService(AppDbContext db, PrivateChat.Api.Features.Blo
     /// <summary>撤回：发送者本人 2 分钟内，或 Admin 任意时间。</summary>
     public async Task<Message> RecallAsync(Guid messageId, Guid userId, UserRole role, CancellationToken ct)
     {
-        var m = await db.Messages.Include(x => x.Attachments).Include(x => x.Reactions)
+        var m = await db.Messages.Include(x => x.Attachments).Include(x => x.Reactions).AsSingleQuery()
             .FirstOrDefaultAsync(x => x.Id == messageId, ct) ?? throw ApiException.NotFound("消息");
         var own = m.SenderId == userId && DateTimeOffset.UtcNow - m.CreatedAt <= TimeSpan.FromMinutes(2);
         if (!own && role != UserRole.Admin) throw ApiException.Forbidden("只能撤回 2 分钟内自己发的消息");

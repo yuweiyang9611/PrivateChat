@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PrivateChat.Api.Features.Auth;
+using PrivateChat.Api.Features.Remote;
 using PrivateChat.Api.Infrastructure;
+using PrivateChat.Contracts.Calls;
 
 namespace PrivateChat.Api.Features.Calls;
 
@@ -118,12 +120,29 @@ public sealed class CallsController(CallService calls) : ControllerBase
         return NoContent();
     }
 
-    /// <summary>离开（只离开 participantId 这台设备）。关页面时浏览器用 sendBeacon 调它（没有请求体，参数都在查询串里）。</summary>
+    /// <summary>
+    /// 离开（只离开 participantId 这台设备）。关页面时浏览器用 sendBeacon 调它（没有请求体，参数都在查询串里），带 via=unload；
+    /// via 只记进这个参与者的遥测。
+    /// </summary>
     [HttpPost("{id:guid}/leave")]
-    public async Task<IActionResult> Leave(Guid id, [FromQuery] Guid? participantId)
+    public async Task<IActionResult> Leave(Guid id, [FromQuery] Guid? participantId, [FromQuery] string? via)
     {
         // 不跟随请求取消：关页面发来的 beacon 连接随时会断，离开必须做完
-        await calls.LeaveAsync(User.UserId(), id, CancellationToken.None, participantId);
+        await calls.LeaveAsync(User.UserId(), id, CancellationToken.None, participantId, via);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// 这台设备的重连遥测（CallTelemetryReport：整通通话到目前为止的累计，整份覆盖）。通话中每次重连完成、离开时各发一次，
+    /// 关页面时用 fetch keepalive。只能写自己在这通通话里的参与者行（不是的 404）；JSON、最多 64 KB（TelemetryBody）。
+    /// </summary>
+    [HttpPut("{id:guid}/telemetry")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> Telemetry(Guid id, [FromQuery] Guid participantId, CancellationToken ct)
+    {
+        var report = await TelemetryBody.ReadAsync<CallTelemetryReport>(Request, ct);
+        // 读完请求体之后不跟随请求取消：关页面时连接随时会断，这一份往往就是最后一份
+        await calls.SaveTelemetryAsync(User.UserId(), id, participantId, report, CancellationToken.None);
         return NoContent();
     }
 

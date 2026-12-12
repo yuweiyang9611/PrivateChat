@@ -38,17 +38,32 @@ export type MediaState = 'connecting' | 'connected' | 'unstable'
 export interface SessionHandlers {
   onRemoteTrack(ref: RemoteTrackRef, track: MediaStreamTrack): void
   onRemoteTrackGone(ref: RemoteTrackRef): void
-  /** 连接断了，或协商走到一半结果不明：这对连接不能再用，上层要重新加入（换新会话）再发布、订阅 */
-  onConnectionLost(reason: string): void
+  /**
+   * 连接断了，或协商走到一半结果不明：这对连接不能再用，上层要重新加入（换新会话）再发布、订阅。
+   * connection：先出问题的是发布还是订阅那条（排障用）
+   */
+  onConnectionLost(reason: string, connection: 'publish' | 'subscribe'): void
+  /** 订阅拉不到（对方的轨道还没就绪），排了一次重试；attempts 是这条轨道已经失败的次数 */
+  onPullRetry?(attempts: number): void
   onState?(state: MediaState): void
 }
 
 const keyOf = (r: { participantId: string; trackName: string }): string => `${r.participantId}/${r.trackName}`
-/** 订阅时源还没出媒体（对方刚发布）会失败：隔一会儿重试，最多这么多次 */
 /** 拉不到的轨道（对方还没开始发媒体）先快速重试这么多次，之后放慢但不放弃：对方的摄像头可能过一会儿才出画面 */
 const MAX_PULL_RETRIES = 8
+/**
+ * 快速重试的间隔按次数递增：重连后对方刚发布、Cloudflare 那边轨道还没就绪，多半零点几秒就好了，
+ * 原来固定等 1.5 秒是白等；再拉不到才退回 1.5 秒，免得对方真没出媒体时请求太密
+ */
+const PULL_RETRY_STEPS_MS = [300, 700]
 const PULL_RETRY_MS = 1500
 const SLOW_PULL_RETRY_MS = 10_000
+
+/** 第 attempts 次拉不到之后等多久再拉（attempts 从 1 起）。新的一轮（新会话、拉到后又要拉的新轨道）重新从 300 毫秒开始 */
+export function pullRetryDelayMs(attempts: number): number {
+  if (attempts >= MAX_PULL_RETRIES) return SLOW_PULL_RETRY_MS
+  return PULL_RETRY_STEPS_MS[attempts - 1] ?? PULL_RETRY_MS
+}
 /** ICE 断开后等这么久还没恢复就整体重连 */
 const DISCONNECT_GRACE_MS = 5000
 /** 这些状态码说明服务器在转发给 Cloudflare 之前就拒绝了：本地回滚即可，连接还能用 */
@@ -229,7 +244,7 @@ export class RealtimeSession {
         // 回滚不了就走重连
       }
     }
-    this.fail('publish')
+    this.fail('publish', 'publish')
   }
 
   // ---------------------------------------------------------------- 订阅
@@ -295,13 +310,14 @@ export class RealtimeSession {
         await this.signaling.renegotiate(describe(this.sub.localDescription))
       }
     } catch (e) {
-      if (!this.closed) this.fail('subscribe')
+      if (!this.closed) this.fail('subscribe', 'subscribe')
       throw e
     }
     if (retry && !this.closed) {
       const attempts = Math.min(...missing.filter((r) => !this.pulled.has(keyOf(r))).map((r) => this.retries.get(keyOf(r)) ?? 0))
       clearTimeout(this.retryTimer)
-      this.retryTimer = setTimeout(() => this.scheduleSync(), attempts < MAX_PULL_RETRIES ? PULL_RETRY_MS : SLOW_PULL_RETRY_MS)
+      this.retryTimer = setTimeout(() => this.scheduleSync(), pullRetryDelayMs(attempts))
+      this.handlers.onPullRetry?.(attempts)
     }
   }
 
@@ -311,14 +327,15 @@ export class RealtimeSession {
     if (this.closed) return
     const timer = this.disconnectTimers.get(pc)
     if (pc.connectionState === 'connected') this.everConnected.add(pc)
+    const which = pc === this.pub ? 'publish' : 'subscribe'
     if (pc.connectionState === 'failed') {
-      this.fail('ice-failed')
+      this.fail('ice-failed', which)
     } else if (this.everConnected.has(pc) && (pc.connectionState === 'closed' || pc.connectionState === 'new')) {
       // 对端关闭了传输（Cloudflare 回收了会话）：按规范聚合状态会回到 new / closed，而不是 failed
-      this.fail('transport-closed')
+      this.fail('transport-closed', which)
     } else if (pc.connectionState === 'disconnected') {
       // 换网络、信号抖动时会短暂断开，多半自己能恢复；过了宽限期再整体重连
-      if (timer === undefined) this.disconnectTimers.set(pc, setTimeout(() => this.fail('ice-disconnected'), DISCONNECT_GRACE_MS))
+      if (timer === undefined) this.disconnectTimers.set(pc, setTimeout(() => this.fail('ice-disconnected', which), DISCONNECT_GRACE_MS))
     } else if (timer !== undefined) {
       clearTimeout(timer)
       this.disconnectTimers.delete(pc)
@@ -338,10 +355,10 @@ export class RealtimeSession {
     }
   }
 
-  private fail(reason: string): void {
+  private fail(reason: string, connection: 'publish' | 'subscribe'): void {
     if (this.lost || this.closed) return
     this.lost = true
-    this.handlers.onConnectionLost(reason)
+    this.handlers.onConnectionLost(reason, connection)
   }
 
   /** 关闭两条连接。本地采集的轨道不在这里停（重连时还要接着用） */

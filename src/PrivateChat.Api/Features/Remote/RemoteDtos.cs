@@ -75,8 +75,11 @@ public sealed record RemoteSessionDto(
 
 public sealed record RemoteSessionPageDto(List<RemoteSessionDto> Items, DateTimeOffset? NextBefore);
 
-/// <summary>pin：无人值守时直接输入设备 PIN，不用等对方点同意。在免同意名单里的人不用带 PIN 也直接开始。</summary>
-public sealed record CreateRemoteSessionRequest(Guid TargetDeviceId, RemoteSessionMode Mode, string? Pin);
+/// <summary>
+/// pin：无人值守时直接输入设备 PIN，不用等对方点同意。在免同意名单里的人不用带 PIN 也直接开始。
+/// startLine：浏览器这次打算从哪条线路开始，"relay" / "realtime"，空 = 不知道；只是转告被控端，不存库。
+/// </summary>
+public sealed record CreateRemoteSessionRequest(Guid TargetDeviceId, RemoteSessionMode Mode, string? Pin, string? StartLine = null);
 
 public sealed record RemoteConsentRequest(bool Accept, bool AllowUac = false);
 

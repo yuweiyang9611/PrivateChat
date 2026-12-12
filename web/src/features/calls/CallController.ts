@@ -3,6 +3,7 @@ import { callsApi, isReplaced, type CallDto, type ParticipantDto } from './api'
 import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
 import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
 import { startRingtone, stopRingtone } from './ringtone'
+import { createCallTelemetry, leaveModeFor, serverLeftReason, sessionLossReason, type LeaveMode, type RebuildConnection, type RebuildReason } from './telemetry'
 
 /** outgoing：已进入、等对方接听；active：通话中；reconnecting：媒体断了，正在换新连接 */
 export type CallPhase = 'outgoing' | 'active' | 'reconnecting'
@@ -92,6 +93,17 @@ export function createCallController(host: CallControllerHost) {
   let stalledWhileHidden = false
   /** 重连时被我自己顶掉的旧参与者：服务器会广播它"被顶掉"，别当成是别的设备接听了 */
   const selfReplaced = new Set<string>()
+  /** 这通通话的重连遥测：重连后写到新的参与者行上，所以每次都带整通的累计 */
+  const telemetry = createCallTelemetry()
+
+  /** 遥测上报：连同步抛错也吞掉，不能让它影响通话 */
+  function uploadTelemetry(callId: string, participantId: string, keepalive = false): void {
+    try {
+      void callsApi.telemetry(callId, participantId, telemetry.report(), keepalive).catch(() => undefined)
+    } catch {
+      // ignore
+    }
+  }
 
   function closeSession(): void {
     session?.close()
@@ -171,6 +183,7 @@ export function createCallController(host: CallControllerHost) {
     try {
       host.saveSnapshot(joined.call)
       const ringing = !joined.call.roomSlug && !joined.call.answeredAt
+      telemetry.reset()
       logCall(`已加入通话 ${callId.slice(0, 8)}，参与者 ${joined.participantId.slice(0, 8)}${ringing ? '，等待接听' : ''}`)
       current.value = {
         callId, participantId: joined.participantId, phase: ringing ? 'outgoing' : 'active',
@@ -185,7 +198,7 @@ export function createCallController(host: CallControllerHost) {
       startSession(callId, joined.participantId, joined.iceServers)
       const ok = await publishLocal(callId)
       // 第一次发布就失败（连接问题）：onConnectionLost 没接住的话在这里补一次重连
-      if (!ok && gen === generation && !restarting) void restart()
+      if (!ok && gen === generation && !restarting) void restart('first-publish')
       // 加入的快照可能比这期间经 SignalR 收到的事件旧（别人几乎同时进来）：再对一次账，补上漏掉的人和轨道
       if (ok && gen === generation && !restarting) void reconcileCurrent()
       return current.value?.callId === callId
@@ -195,17 +208,26 @@ export function createCallController(host: CallControllerHost) {
       logCall('加入后建立通话失败', e)
       const mine = gen === generation
       const participantId = (mine ? current.value?.participantId : undefined) ?? joined.participantId
-      if (mine) finish()
+      if (mine) finish(undefined, 'setup-failed')
       void callsApi.leave(callId, participantId)
       if (mine) notify(callFailureKey(e), 'error')
       return false
     }
   }
 
-  /** 本地收场：停铃声、心跳、连接、采集。不通知服务器（调用方决定） */
-  function finish(noticeKey?: string): void {
+  /**
+   * 本地收场：停铃声、心跳、连接、采集。不通知服务器离开（调用方决定），只把遥测连同离开方式报上去。
+   * leave：离开方式，不给时按提示推断（没有提示 = 自己挂断）
+   */
+  function finish(noticeKey?: string, leave?: LeaveMode): void {
     const cur = current.value
-    if (cur) logCall(`通话收场${noticeKey ? `：${noticeKey}` : ''}`)
+    if (cur) {
+      logCall(`通话收场${noticeKey ? `：${noticeKey}` : ''}`)
+      telemetry.abortPending()
+      telemetry.left(leave ?? leaveModeFor(noticeKey))
+      // 收场多半紧跟着关页面 / 换账号：keepalive 让它发得完
+      uploadTelemetry(cur.callId, cur.participantId, true)
+    }
     generation++
     restarting = false
     camBusy.value = false
@@ -241,12 +263,18 @@ export function createCallController(host: CallControllerHost) {
   function startSession(callId: string, participantId: string, iceServers: IceServerConfig[]): void {
     sessionLost = false
     session = new RealtimeSession(iceServers, callsApi.signaling(callId, participantId), {
-      onRemoteTrack: (r, track) => setRemote(r, track),
-      onRemoteTrackGone: (r) => setRemote(r, null),
-      onConnectionLost: () => {
-        sessionLost = true
-        void restart()
+      onRemoteTrack: (r, track) => {
+        setRemote(r, track)
+        // 重建完成之后才等到对方的媒体：补报一次（拉流慢的那段时间要看得见）
+        const cur = current.value
+        if (telemetry.remoteTrack() && cur && !restarting) uploadTelemetry(cur.callId, cur.participantId)
       },
+      onRemoteTrackGone: (r) => setRemote(r, null),
+      onConnectionLost: (reason, connection) => {
+        sessionLost = true
+        void restart(sessionLossReason(reason), connection)
+      },
+      onPullRetry: () => telemetry.pullRetry(),
       onState: (s) => {
         if (current.value) current.value.mediaState = s
         if (s === 'connected') restartRounds = 0
@@ -314,15 +342,17 @@ export function createCallController(host: CallControllerHost) {
    * 媒体连接断了（ICE 失败、协商结果不明、被服务器按掉线清理）：重新加入换一对新的 Cloudflare 会话，
    * 本地采集的轨道接着用。服务器会把旧的那份标记为"被顶掉"，别人看到的是我短暂离开又回来。
    */
-  async function restart(): Promise<void> {
+  async function restart(reason: RebuildReason, connection: RebuildConnection | null = null): Promise<void> {
     const cur = current.value
     if (!cur || restarting) return
     restarting = true
+    telemetry.begin(reason, connection)
     const gen = generation
     const callId = cur.callId
     const stale = (): boolean => gen !== generation || current.value !== cur
     if (++restartRounds > MAX_RESTART_ROUNDS) {
       logCall('连续重连多轮仍不稳定，放弃')
+      telemetry.end('failed')
       void callsApi.leave(callId, cur.participantId)
       finish('calls.lost')
       return
@@ -331,7 +361,7 @@ export function createCallController(host: CallControllerHost) {
     cur.phase = 'reconnecting'
     closeSession()
     remote.value = {}
-    logCall(`媒体连接断开，重新加入（第 ${restartRounds} 轮）`)
+    logCall(`媒体连接断开（${reason}${connection ? ` / ${connection}` : ''}），重新加入（第 ${restartRounds} 轮）`)
 
     for (const wait of RESTART_DELAYS_MS) {
       if (wait) await delay(wait)
@@ -339,8 +369,11 @@ export function createCallController(host: CallControllerHost) {
       try {
         // 重新加入会把现在这份身份顶掉：先记下来，收到它的 ParticipantLeft 时不当回事
         selfReplaced.add(cur.participantId)
+        telemetry.attempt()
+        const joinStart = Date.now()
         // 带上原来的身份：如果它其实是被我别的设备顶掉的，服务器返回 410 replaced，而不是反过来把那台设备顶掉
         const joined = await callsApi.join(callId, cur.participantId)
+        const joinMs = Date.now() - joinStart
         if (stale()) {
           logCall('重新加入期间通话已收场，退出')
           void callsApi.leave(callId, joined.participantId)
@@ -349,10 +382,15 @@ export function createCallController(host: CallControllerHost) {
         // 重连期间收到的"已接通"比加入快照新：别被快照盖回"响铃中"
         const latest = host.saveSnapshot(joined.call, true)
         cur.participantId = joined.participantId
+        telemetry.joined(joinMs)
         startSession(callId, joined.participantId, joined.iceServers)
+        const publishStart = Date.now()
         const ok = await publishLocal(callId)
         if (stale()) return
         if (ok && !sessionLost) {
+          telemetry.published(Date.now() - publishStart)
+          telemetry.end('ok')
+          uploadTelemetry(callId, cur.participantId)
           cur.phase = !latest.roomSlug && !latest.answeredAt ? 'outgoing' : before === 'outgoing' ? 'active' : before
           if (cur.phase !== 'outgoing') stopRingtone()
           restarting = false
@@ -365,17 +403,20 @@ export function createCallController(host: CallControllerHost) {
         logCall('重新加入失败', e)
         // 我在别的设备上还在这通通话里（这台是被顶掉的）：就地收场
         if (isReplaced(e)) {
+          telemetry.end('ended')
           finish('calls.replaced')
           return
         }
         // 通话已经结束 / 被移出会话：不用再试
         if (e instanceof SignalingError && [403, 404, 410].includes(e.status)) {
+          telemetry.end('ended')
           finish('calls.ended')
           return
         }
       }
     }
     logCall('多次重连失败，放弃')
+    telemetry.end('failed')
     void callsApi.leave(callId, cur.participantId)
     finish('calls.lost')
   }
@@ -399,7 +440,7 @@ export function createCallController(host: CallControllerHost) {
       }
       if (!c.participants.some((p) => p.id === pid)) {
         if (c.participants.some((p) => p.userId === host.userId() && p.id !== pid && !selfReplaced.has(p.id))) finish('calls.replaced')
-        else void restart()
+        else void restart('server-removed')
         return
       }
       if (c.answeredAt || c.roomSlug) markAnswered()
@@ -509,7 +550,7 @@ export function createCallController(host: CallControllerHost) {
       const dead = mic
       cur.micOn = true
       void recoverMic(dead).then(() => {
-        if (current.value === cur && mic !== dead) void restart()
+        if (current.value === cur && mic !== dead) void restart('mic-restored')
       })
       return
     }
@@ -709,7 +750,7 @@ export function createCallController(host: CallControllerHost) {
     if (current.value?.participantId === participantId) {
       if (reason === 'replaced') finish('calls.replaced')
       else if (reason === 'ended') finish('calls.ended')
-      else void restart()
+      else void restart(serverLeftReason(reason))
       return
     }
     dropRemote(participantId)
@@ -729,12 +770,19 @@ export function createCallController(host: CallControllerHost) {
       if (event.type === 'beforeunload' && host.hasPendingUploads()) return
       leftByUnload = cur.participantId
       logCall(`页面关闭（${event.type}），离开通话`)
+      telemetry.abortPending()
+      telemetry.left('unload')
+      uploadTelemetry(cur.callId, cur.participantId, true)
       callsApi.leaveBeacon(cur.callId, cur.participantId)
     }
     window.addEventListener('beforeunload', leaveOnUnload, options)
     window.addEventListener('pagehide', leaveOnUnload, options)
     // 从往返缓存里恢复的页面没有真的离开过：之后再关时还要能发
-    window.addEventListener('pageshow', (e) => { if ((e as PageTransitionEvent).persisted) leftByUnload = null }, options)
+    window.addEventListener('pageshow', (e) => {
+      if (!(e as PageTransitionEvent).persisted) return
+      leftByUnload = null
+      telemetry.left(null)
+    }, options)
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         hiddenAt = Date.now()
@@ -755,7 +803,7 @@ export function createCallController(host: CallControllerHost) {
       stalledWhileHidden = false
       if (away >= BACKGROUND_REPUBLISH_MS && !restarting && suspended) {
         logCall(`在后台 ${Math.round(away / 1000)} 秒，重新发布`)
-        void restart()
+        void restart('background')
       } else {
         void reconcileCurrent()
       }
@@ -764,7 +812,7 @@ export function createCallController(host: CallControllerHost) {
 
   function dispose(): void {
     listeners?.abort()
-    finish()
+    finish(undefined, 'dispose')
   }
 
   return {

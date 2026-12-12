@@ -57,6 +57,11 @@ export interface LineProblem {
 const REALTIME_RETRY_DELAYS_MS = [300, 2_000, 5_000, 10_000, 15_000]
 /** 让被控端接快速线路，这么久没有回音就算了 */
 const REALTIME_REQUEST_TIMEOUT_MS = 30_000
+/**
+ * 对方电脑在的时候约每 0.5 秒发一个 Ping、每秒一个 Stats（锁屏、安全桌面时也照发），所以中继上这么久什么都没收到，
+ * 就是它那边的网络断了——服务器要等 90 秒才判它掉线，这期间画面只是不动（本地画指针以后静止画面每秒约 1 帧，看不出来）
+ */
+export const PEER_QUIET_MS = 5_000
 
 export interface RemoteClientEvents {
   state: (s: LinkState) => void
@@ -79,6 +84,11 @@ export interface RemoteClientEvents {
    * null：对端换了一条连接或者走了，之前收到的形状、位置都作废（它会从头再发）
    */
   cursor: (f: CursorFrame | null) => void
+  /**
+   * 对方电脑在中继上已经静了几秒（≥ 5，每秒更新一次）；0 = 又收到了它的帧，或者不再算了（页面进了后台、断了、画面换到快速线路上）。
+   * 只是提示：不重连、不换线路、不结束会话
+   */
+  quiet: (seconds: number) => void
 }
 
 /**
@@ -138,6 +148,12 @@ export class RemoteClient {
   private problem: LineProblem | null = null
   private fps = 0
   private shownMonitor = -1
+  /** 最近一次从中继收到对方电脑的帧（任何一种）的时刻；重新开始算静默时也从这一刻起算（给足 5 秒） */
+  private lastHeardAt = 0
+  /** 上一秒在不在算静默（见 quietWatchable）：从不算变成算的那一秒重新起算，后台回来、断了又连上不会马上误报 */
+  private quietWatching = false
+  /** 正在提示"对方暂时没响应"：从哪一刻（最后收到帧）静下来的；没在提示是 null */
+  private quietSince: number | null = null
   width = 0
   height = 0
   peer = false
@@ -174,6 +190,8 @@ export class RemoteClient {
   /** 页面回到前台：在后台时没去接（重新接）的快速线路，现在接；在后台时的帧率判断不作数，先缓一缓 */
   private readonly onVisibility = (): void => {
     this.noteState()
+    // 后台时定时器被浏览器压着、帧也可能攒着没处理：回来重新给足 5 秒，不拿后台那段算静默
+    this.restartQuiet(performance.now())
     if (!pageVisible()) return
     this.governor.hold(performance.now(), 2000)
     this.requestRealtime()
@@ -192,16 +210,22 @@ export class RemoteClient {
       if (this.openedBefore) this.telemetry?.relayReconnected()
       this.openedBefore = true
       this.retry = 0
+      this.restartQuiet(performance.now())
     }
     ws.onmessage = (e: MessageEvent) => {
       if (typeof e.data === 'string') this.onNotice(e.data)
-      else this.onFrame(e.data as ArrayBuffer)
+      else {
+        // 文本是服务器的通知；二进制的才是对方电脑发来的
+        this.heard(performance.now())
+        this.onFrame(e.data as ArrayBuffer)
+      }
     }
     ws.onclose = (e: CloseEvent) => {
       if (this.ws !== ws) return
       this.telemetry?.startup.finish(performance.now(), 'cancelled')
       this.ws = null
       this.peer = false
+      this.restartQuiet(performance.now())
       if (e.code === 4001 || e.code === 4000) {
         this.close()
         this.on.state?.('closed')
@@ -224,6 +248,7 @@ export class RemoteClient {
         this.telemetry?.relayQueue(this.decoder.decodeQueueSize)
       }
       this.telemetry?.tick(performance.now(), this.viewerState)
+      this.checkQuiet(performance.now())
     }, 1000)
     window.clearInterval(this.governorTimer)
     this.governorTimer = window.setInterval(() => this.govern(), 500)
@@ -243,8 +268,59 @@ export class RemoteClient {
     }
   }
 
+  /**
+   * 现在要不要算对方静了多久：中继连着、对方在、页面在前台、画面不在快速线路上（标准线路，或者选了快速线路还在等它接通的时候——
+   * 这时 Ping、Stats 照样从中继来；快速线路出着画面时它自己会看收不收得到画面）
+   */
+  private get quietWatchable(): boolean {
+    return !this.closed && !!this.ws && this.peer && pageVisible() && this.line !== 'realtime'
+  }
+
+  /** 收到了对方电脑的一帧：静默到此为止 */
+  private heard(now: number): void {
+    this.lastHeardAt = now
+    this.endQuiet(now)
+  }
+
+  /** 每秒看一次。刚开始算（上一秒还不算）的这一秒只起个头，从现在起再等满 5 秒 */
+  private checkQuiet(now: number): void {
+    if (!this.quietWatchable) {
+      this.quietWatching = false
+      this.endQuiet(now)
+      return
+    }
+    if (!this.quietWatching) {
+      this.quietWatching = true
+      this.lastHeardAt = now
+      return
+    }
+    const ms = now - this.lastHeardAt
+    if (ms < PEER_QUIET_MS) return
+    const started = this.quietSince === null
+    this.quietSince = this.lastHeardAt
+    this.telemetry?.peerQuiet(ms, started)
+    this.on.quiet?.(Math.floor(ms / 1000))
+  }
+
+  /** 后台回到前台、中继重连、对端重新连上、画面换了线路：正在提示的收掉，从现在起重新给足 5 秒 */
+  private restartQuiet(now: number): void {
+    this.endQuiet(now)
+    this.lastHeardAt = now
+    this.quietWatching = this.quietWatchable
+  }
+
+  private endQuiet(now: number): void {
+    if (this.quietSince === null) return
+    this.telemetry?.peerQuiet(now - this.quietSince, false)
+    this.quietSince = null
+    this.on.quiet?.(0)
+  }
+
   close(): void {
-    if (!this.closed) this.telemetry?.stop(performance.now())
+    if (!this.closed) {
+      this.endQuiet(performance.now())
+      this.telemetry?.stop(performance.now())
+    }
     this.closed = true
     this.peer = false
     document.removeEventListener('visibilitychange', this.onVisibility)
@@ -576,8 +652,10 @@ export class RemoteClient {
   private setLine(line: LineState, problem?: LineProblem): void {
     if (this.line === line && !problem) return
     if (line !== 'connecting') this.problem = null
-    if ((this.line === 'realtime') !== (line === 'realtime')) this.telemetry?.fastShowing(performance.now(), line === 'realtime')
+    const fastChanged = (this.line === 'realtime') !== (line === 'realtime')
+    if (fastChanged) this.telemetry?.fastShowing(performance.now(), line === 'realtime')
     this.line = line
+    if (fastChanged) this.restartQuiet(performance.now())
     this.noteState()
     this.on.line?.(line, problem)
   }
@@ -619,6 +697,8 @@ export class RemoteClient {
       if (this.line === 'realtime') this.telemetry?.fastShowing(performance.now(), false)
       this.line = next
       this.problem = null
+      // 对方重新连上（或走了）：之前算的静默作废，重新给足 5 秒
+      this.restartQuiet(performance.now())
       this.noteState()
       this.on.line?.(this.line) // 之前提示过的问题也一并清掉
       if (this.peer) {

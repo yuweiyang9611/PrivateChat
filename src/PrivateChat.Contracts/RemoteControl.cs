@@ -541,9 +541,14 @@ public static class AgentHubEvents
     public const string SessionLevel = "SessionLevel";
 }
 
-/// <summary>ExpiresInSeconds：等同意还剩几秒（相对时间，被控电脑的时钟不准也不影响）。</summary>
+/// <summary>
+/// ExpiresInSeconds：等同意还剩几秒（相对时间，被控电脑的时钟不准也不影响）。
+/// FastLineAvailable：服务器是否配了快速线路（Cloudflare Realtime），空 = 老服务器没说，被控端自己去问。
+/// StartLine：浏览器这次打算从哪条线路开始，"relay" / "realtime"，空 = 不知道（补发的请求、老网页都是空）。
+/// 两个新字段只是让被控端省掉自己先问一次再等 2 秒；老被控端的 JSON 反序列化会忽略不认识的字段。
+/// </summary>
 public sealed record AgentSessionRequest(Guid SessionId, string ControllerName, RemoteSessionMode Mode, RemoteConsentType Consent, DateTimeOffset ExpiresAt, bool Active, int ExpiresInSeconds,
-    int? SecureDesktopLevel = null, bool AllowUac = false);
+    int? SecureDesktopLevel = null, bool AllowUac = false, bool? FastLineAvailable = null, string? StartLine = null);
 
 /// <summary>网页设置用的档位。Follow 是跟那台电脑的设置；发给被控端的只有 0 到 3。</summary>
 public enum RemoteSecureDesktopLevel

@@ -106,7 +106,8 @@ export const useCallsStore = defineStore('calls', () => {
     calls.value = {}
     clearIncoming()
     dismissed.clear()
-    controller.finish()
+    // 换账号 / 退出登录带来的收场：不是用户点的挂断，遥测里别记成 hangup
+    controller.finish(undefined, 'dispose')
     entering.value = starting.value = false
     config.value = null
     notice.value = null

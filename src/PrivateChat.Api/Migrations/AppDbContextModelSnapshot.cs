@@ -230,6 +230,10 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("room_cleared");
 
+                    b.Property<string>("Telemetry")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("telemetry");
+
                     b.Property<Guid>("UserId")
                         .HasColumnType("uuid")
                         .HasColumnName("user_id");

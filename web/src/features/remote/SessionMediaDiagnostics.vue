@@ -136,12 +136,18 @@ const viewerDesktopMetrics = computed<Metric[]>(() => {
 
 const quality = computed<Metric[]>(() => {
   const { agent, viewer } = props.session
-  return [
+  const metrics: Metric[] = [
     ['sentFps', percentiles(agent?.sentFps, 'p10')],
     ['decodedFps', percentiles(viewer?.decodedFps, 'p10')],
     ['freezeCount', value(viewer?.freezes)], ['longestFreeze', elapsed(viewer?.longestFreezeMs)],
     ['loss', percentiles(viewer?.lossPermille ?? agent?.lossPermille)],
   ]
+  // 2026-12-12 起的网页才报：帧率、卡住只在前台看，和总时长摆在一起才知道样本有多少代表性
+  if (viewer?.visibleSeconds != null) metrics.push(['visibleTime', `${seconds(viewer.visibleSeconds)} / ${seconds(viewer.seconds)}`])
+  if (viewer?.quiet != null) {
+    metrics.push(['peerQuiet', t('remote.diagnostics.media.peerQuietValue', { n: value(viewer.quiet.count ?? 0), longest: elapsed(viewer.quiet.longestMs ?? 0) })])
+  }
+  return metrics
 })
 
 const fastPlayback = computed<Metric[]>(() => [
@@ -178,7 +184,10 @@ const relayPlayback = computed<Metric[]>(() => [
       </template>
       <p class="muted metric-note">{{ label('desktopMetricNote') }}</p>
     </section>
-    <section v-if="connection || session.viewer?.relayReconnects != null || session.viewer?.audioSeconds != null || session.viewer?.kex != null" data-testid="diagnostics-connection">
+    <section
+      v-if="connection || session.viewer?.relayReconnects != null || session.viewer?.audioSeconds != null || session.viewer?.kex != null || session.viewer?.pageLoads != null"
+      data-testid="diagnostics-connection"
+    >
       <h4>{{ label('connection') }}</h4>
       <dl class="metrics">
         <template v-if="connection">
@@ -197,6 +206,7 @@ const relayPlayback = computed<Metric[]>(() => [
         <div v-if="session.viewer?.kex != null" data-testid="diagnostics-viewer-kex"><dt>{{ label('viewerKex') }}</dt><dd>{{ kexText(session.viewer.kex) }}</dd></div>
         <div v-if="session.viewer?.relayReconnects != null"><dt>{{ label('relayReconnects') }}</dt><dd>{{ value(session.viewer.relayReconnects) }}</dd></div>
         <div v-if="session.viewer?.audioSeconds != null"><dt>{{ label('playedAudio') }}</dt><dd>{{ seconds(session.viewer.audioSeconds) }}</dd></div>
+        <div v-if="session.viewer?.pageLoads != null" data-testid="diagnostics-page-loads"><dt>{{ label('pageLoads') }}</dt><dd>{{ value(session.viewer.pageLoads) }}</dd></div>
       </dl>
       <p v-if="connection?.audioSeconds != null || session.viewer?.audioSeconds != null" class="muted metric-note">{{ label('audioMetricNote') }}</p>
     </section>

@@ -398,6 +398,42 @@ public class RemoteTests
     }
 
     [PgFact]
+    public async Task Session_request_tells_the_agent_whether_the_fast_line_exists_and_where_the_browser_starts()
+    {
+        foreach (var (configured, startLine, expected) in new (bool, string, string?)[]
+                 { (true, "relay", "relay"), (true, "realtime", "realtime"), (true, "", null), (false, "realtime", "realtime") })
+        {
+            await using var x = await SetupAsync(configured);
+            var agent = await RegisterAsync(x, x.BobClient);
+            await using var hub = await OnlineAsync(x, agent);
+            var session = await (await x.BobClient.PostJsonAsync("/api/remote/sessions",
+                new { targetDeviceId = agent.DeviceId, mode = "Control", startLine })).ReadAsync<RemoteSessionDto>();
+            var live = await hub.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested);
+            Assert.Equal(session.Id, live.SessionId);
+            Assert.Equal(configured, live.FastLineAvailable);
+            Assert.Equal(expected, live.StartLine);
+
+            // 起始线路不落库：被控端重连后补发的请求不知道它，但"快速线路可用"仍然带着。
+            await using var reconnected = await OnlineAsync(x, agent);
+            var resent = await reconnected.WaitAsync<AgentSessionRequest>(AgentHubEvents.SessionRequested);
+            Assert.Equal(session.Id, resent.SessionId);
+            Assert.Equal(configured, resent.FastLineAvailable);
+            Assert.Null(resent.StartLine);
+        }
+    }
+
+    [PgFact]
+    public async Task Session_creation_rejects_an_unknown_start_line()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var response = await x.BobClient.PostJsonAsync("/api/remote/sessions",
+            new { targetDeviceId = agent.DeviceId, mode = "Control", startLine = "lan" });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [PgFact]
     public async Task Device_list_limits_secure_settings_to_managers_and_session_details_to_participants_and_managers()
     {
         await using var x = await SetupAsync();

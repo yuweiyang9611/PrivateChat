@@ -1,6 +1,7 @@
 // 通话 store 的行为测试：真实的 Pinia store，信令接口 / WebRTC 连接 / 摄像头麦克风 / 铃声用可控的假实现。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CallDto, ParticipantDto } from '@/features/calls/api'
+import type { CallTelemetryReport } from '@/features/calls/telemetry'
 
 const ME = 'user-me'
 const DAD = 'user-dad'
@@ -9,7 +10,8 @@ const CONV = 'conv-1'
 
 interface FakeTrack { kind: string; label: string; enabled: boolean; stopped: boolean; stop(): void; addEventListener(type: string, cb: () => void): void; end(): void }
 interface Ref { participantId: string; trackName: string; kind: string }
-interface Handlers { onRemoteTrack(r: Ref, t: unknown): void; onRemoteTrackGone(r: Ref): void; onConnectionLost(reason: string): void; onState?(s: string): void }
+interface Handlers { onRemoteTrack(r: Ref, t: unknown): void; onRemoteTrackGone(r: Ref): void; onConnectionLost(reason: string, connection?: string): void; onState?(s: string): void; onPullRetry?(attempts: number): void }
+interface TelemetryUpload { pid: string; report: CallTelemetryReport; keepalive: boolean }
 interface FakeSession {
   ice: unknown
   handlers: Handlers
@@ -58,6 +60,10 @@ const ctl = vi.hoisted(() => ({
   supported: true,
   createdConversations: [] as unknown[],
   uploadsUnfinished: 0,
+  /** 上报的重连遥测（每次一份整通的累计） */
+  telemetry: [] as TelemetryUpload[],
+  /** 遥测上报出错：同步抛 / 异步失败 */
+  telemetryError: null as 'throw' | 'reject' | null,
   /** 每个用例建的 store：用例结束时挂断，免得它们还挂在 document / 定时器上影响后面的用例 */
   stores: [] as { current: unknown; hangup(): Promise<void>; $dispose(): void }[],
 }))
@@ -210,6 +216,11 @@ vi.mock('@/features/calls/api', async () => {
       setState: async (id: string, _pid: string, micOn: boolean, camOn: boolean) => { ctl.states.push([id, micOn, camOn]) },
       leave: async (id: string) => { ctl.leaves.push(id) },
       leaveBeacon: (id: string) => { ctl.leaves.push(id) },
+      telemetry: async (_id: string, pid: string, report: unknown, keepalive?: boolean) => {
+        ctl.telemetry.push({ pid, report: clone(report) as TelemetryUpload['report'], keepalive: !!keepalive })
+        if (ctl.telemetryError === 'throw') throw new TypeError('telemetry exploded')
+        if (ctl.telemetryError === 'reject') return Promise.reject(new TypeError('Failed to fetch'))
+      },
       signaling: () => ({}),
     },
     isReplaced: (e: unknown) => e instanceof SignalingError && (e as InstanceType<typeof SignalingError>).status === 410 && (e as InstanceType<typeof SignalingError>).detail === 'replaced',
@@ -272,7 +283,7 @@ beforeEach(() => {
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
     starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, tracks: [], ringtone: [], participantSeq: 0, supported: true,
-    createdConversations: [], uploadsUnfinished: 0,
+    createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null,
   })
   localStorage.clear()
 })
@@ -1271,5 +1282,144 @@ describe('客厅与通知入口', () => {
     await store.openFromLink('call-9', 'answer')
     expect(store.notice?.key).toBe('calls.alreadyEnded')
     expect(store.current?.callId).toBe('call-1')
+  })
+})
+
+describe('重连遥测', () => {
+  const lastUpload = () => ctl.telemetry.at(-1)!
+
+  it('连接断了：记下原因、哪条连接、各阶段耗时，重建完成后上报到新的参与者行；等到对方的媒体再补报一次', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    expect(ctl.telemetry).toEqual([])
+
+    lastSession().handlers.onConnectionLost('ice-disconnected', 'subscribe')
+    await settle(5)
+    expect(store.current).toMatchObject({ participantId: 'p-me-2', phase: 'active' })
+    expect(ctl.telemetry).toHaveLength(1)
+    const first = lastUpload()
+    expect(first.pid).toBe('p-me-2')
+    expect(first.keepalive).toBe(false)
+    expect(first.report).toMatchObject({ rebuilds: 1, reasons: { 'ice-disconnected': 1 }, leave: null })
+    expect(first.report.events).toHaveLength(1)
+    expect(first.report.events[0]).toMatchObject({ reason: 'ice-disconnected', connection: 'subscribe', outcome: 'ok', attempts: 1, firstRemoteMs: null, pullRetries: 0 })
+    expect(first.report.events[0]!.joinMs).toEqual(expect.any(Number))
+    expect(first.report.events[0]!.publishMs).toEqual(expect.any(Number))
+    expect(first.report.events[0]!.readyMs).toEqual(expect.any(Number))
+
+    // 新连接上先拉不到两次，再收到对方的声音
+    lastSession().handlers.onPullRetry?.(1)
+    lastSession().handlers.onPullRetry?.(2)
+    lastSession().handlers.onRemoteTrack({ participantId: 'p-dad', trackName: 'audio-dad', kind: 'Audio' }, 'AUDIO')
+    expect(ctl.telemetry).toHaveLength(2)
+    expect(lastUpload().report.pullRetries).toBe(2)
+    expect(lastUpload().report.events[0]).toMatchObject({ pullRetries: 2, firstRemoteMs: expect.any(Number) })
+    // 之后的轨道不再触发上报
+    lastSession().handlers.onRemoteTrack({ participantId: 'p-dad', trackName: 'video-dad', kind: 'Video' }, 'VIDEO')
+    expect(ctl.telemetry).toHaveLength(2)
+
+    // 挂断：带着离开方式再报一次，keepalive
+    await store.hangup()
+    expect(lastUpload()).toMatchObject({ pid: 'p-me-2', keepalive: true, report: { leave: 'hangup', rebuilds: 1 } })
+  })
+
+  it.each([
+    ['publish', 'publish', 'publish-error'],
+    ['subscribe', 'subscribe', 'subscribe-error'],
+    ['transport-closed', 'publish', 'transport-closed'],
+    ['something-new', undefined, 'session-other'],
+  ])('连接层的原因 %s 记成 %s / %s', async (raw, connection, code) => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    lastSession().handlers.onConnectionLost(raw, connection)
+    await settle(5)
+    expect(lastUpload().report.events[0]).toMatchObject({ reason: code, connection: connection ?? null })
+  })
+
+  it('服务器按心跳超时清掉了我：原因记成 server-timeout；对账发现已不在通话里记成 server-removed', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    store.onParticipantLeft({ callId: 'call-1', participantId: 'p-me-1', userId: ME, reason: 'timeout' })
+    await settle(5)
+    expect(lastUpload().report.events.map((e) => [e.reason, e.connection, e.outcome])).toEqual([['server-timeout', null, 'ok']])
+
+    // 服务器那边我已经不在了（快照里只剩爸爸）
+    const c = ctl.server['call-1'] as CallDto
+    c.participants = c.participants.filter((p) => p.userId !== ME)
+    await store.refresh()
+    await settle(5)
+    expect(lastUpload().report.reasons).toEqual({ 'server-timeout': 1, 'server-removed': 1 })
+    expect(lastUpload().report.events.map((e) => e.reason)).toEqual(['server-timeout', 'server-removed'])
+  })
+
+  it('重连时通话已经结束：这一次记成 ended，离开方式 ended', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    ctl.joinErrors = [410]
+    lastSession().handlers.onConnectionLost('ice-failed', 'publish')
+    await settle(5)
+    expect(store.current).toBeNull()
+    expect(lastUpload()).toMatchObject({ pid: 'p-me-1', keepalive: true })
+    expect(lastUpload().report.leave).toBe('ended')
+    expect(lastUpload().report.events).toMatchObject([{ reason: 'ice-failed', outcome: 'ended', attempts: 1, joinMs: null }])
+  })
+
+  it('对方挂断（通话结束）、被别的设备顶掉：离开方式分别是 ended、replaced', async () => {
+    const { store } = await boot()
+    const c = incomingFromDad()
+    store.onIncomingCall(c)
+    await store.accept()
+    store.onCallUpdated({ ...c, endedAt: new Date().toISOString(), endReason: 'Completed' })
+    expect(lastUpload().report.leave).toBe('ended')
+
+    incomingFromDad('call-2')
+    await store.join('call-2')
+    store.onParticipantLeft({ callId: 'call-2', participantId: store.current!.participantId, userId: ME, reason: 'replaced' })
+    expect(lastUpload().report.leave).toBe('replaced')
+    // 换了一通通话：从头记
+    expect(lastUpload().report.rebuilds).toBe(0)
+  })
+
+  it('关页面：带 unload 用 keepalive 报出去；往返缓存恢复后清掉', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    window.dispatchEvent(new Event('pagehide'))
+    expect(lastUpload()).toMatchObject({ keepalive: true, report: { leave: 'unload' } })
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    lastSession().handlers.onConnectionLost('ice-failed', 'publish')
+    await settle(5)
+    expect(lastUpload().report.leave).toBeNull()
+  })
+
+  it('最多留 32 条，总次数照记', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    for (let i = 0; i < 35; i++) {
+      // 每轮真的连通过一次，重连轮数清零，不会因为"连续重连太多轮"放弃
+      lastSession().handlers.onState?.('connected')
+      lastSession().handlers.onConnectionLost('ice-failed', 'publish')
+      await settle(2)
+    }
+    expect(store.current?.phase).toBe('outgoing')
+    expect(lastUpload().report.rebuilds).toBe(35)
+    expect(lastUpload().report.reasons).toEqual({ 'ice-failed': 35 })
+    expect(lastUpload().report.events).toHaveLength(32)
+  })
+
+  it.each(['throw', 'reject'] as const)('上报出错（%s）不影响重连和挂断', async (how) => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    ctl.telemetryError = how
+    lastSession().handlers.onConnectionLost('ice-failed', 'publish')
+    await settle(5)
+    expect(store.current).toMatchObject({ participantId: 'p-me-2', phase: 'active' })
+    expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio', 'Video'])
+    await store.hangup()
+    expect(store.current).toBeNull()
+    expect(ctl.leaves).toEqual(['call-1'])
   })
 })

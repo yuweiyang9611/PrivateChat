@@ -43,3 +43,33 @@ describe('callsApi.leave', () => {
     expect(post.mock.calls).toEqual([request])
   })
 })
+
+describe('callsApi.telemetry', () => {
+  const put = vi.fn<typeof fetch>()
+  const report = { seconds: 5, rebuilds: 0, reasons: {}, events: [], pullRetries: 0, leave: null }
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', put.mockReset())
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('整份 PUT 到这个参与者名下；关页面时带 keepalive', async () => {
+    put.mockResolvedValue(new Response(null, { status: 204 }))
+    await callsApi.telemetry('call-1', 'p+1', report)
+    await callsApi.telemetry('call-1', 'p+1', { ...report, leave: 'unload' }, true)
+    expect(put.mock.calls.map(([url, init]) => [url, init?.method, init?.keepalive, JSON.parse(init?.body as string)])).toEqual([
+      ['/api/calls/call-1/telemetry?participantId=p%2B1', 'PUT', false, report],
+      ['/api/calls/call-1/telemetry?participantId=p%2B1', 'PUT', true, { ...report, leave: 'unload' }],
+    ])
+    expect(put.mock.calls[0]![1]).toMatchObject({ credentials: 'include', headers: { 'Content-Type': 'application/json' } })
+  })
+
+  it('网络错误、服务器出错都不抛', async () => {
+    put.mockRejectedValueOnce(new TypeError('network')).mockResolvedValueOnce(new Response(null, { status: 500 }))
+    await expect(callsApi.telemetry('call-1', 'p1', report)).resolves.toBeUndefined()
+    await expect(callsApi.telemetry('call-1', 'p1', report)).resolves.toBeUndefined()
+  })
+})

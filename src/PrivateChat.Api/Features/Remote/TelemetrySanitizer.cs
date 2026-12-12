@@ -103,7 +103,10 @@ public static class TelemetrySanitizer
             Events(l.ToRealtime), Events(l.ToRelay), Events(l.OverlayToRelay),
             l.FastSegmentMs is { Samples: > 0 } ? Stat(l.FastSegmentMs) : null, Categories(l.RelayCloses, RelayClose)) : null,
         v.Network is { } n ? new ViewerNetworkTelemetry(n.EffectiveType is "slow-2g" or "2g" or "3g" or "4g" ? n.EffectiveType : null,
-            Clamp(n.DownlinkKbps, 10_000_000), Clamp(n.RttMs, 60_000), Events(n.Changes), Events(n.Offline)) : null);
+            Clamp(n.DownlinkKbps, 10_000_000), Clamp(n.RttMs, 60_000), Events(n.Changes), Events(n.Offline)) : null,
+        // 可见秒数不该比总秒数多（不信浏览器，夹一下）；页面加载次数、静默次数照计数收
+        v.VisibleSeconds is { } visible ? Math.Min(Range(visible, 604_800), Count(v.Seconds)) : null, Clamp(v.PageLoads, 100_000),
+        v.Quiet is { } q ? new ViewerQuietTelemetry(Events(q.Count), Clamp(q.LongestMs, 604_800_000)) : null);
 
     // ---- 连接记录（AgentConnectionLogReport，0.8.20 起）----
 

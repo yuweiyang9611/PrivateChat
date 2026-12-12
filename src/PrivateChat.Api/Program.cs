@@ -59,8 +59,10 @@ builder.Services.AddDataProtection()
 builder.Services.AddSingleton<KeyStore>();
 
 // ---- 认证：默认 Smart 方案按请求特征转发到 Access / DeviceToken / Local ----
-builder.Services.AddHttpClient<JwksAccessKeyProvider>();
+// 拉 JWKS 8 秒超时：线上出现过一次 19.7 秒，不能让登录跟着等默认的 100 秒
+builder.Services.AddHttpClient<JwksAccessKeyProvider>(c => c.Timeout = TimeSpan.FromSeconds(8));
 builder.Services.AddSingleton<IAccessKeyProvider>(sp => sp.GetRequiredService<JwksAccessKeyProvider>());
+builder.Services.AddHostedService<AccessKeyRefreshWorker>();
 builder.Services.AddSingleton<CloudflareAccessTokenValidator>();
 builder.Services.AddSingleton<DeviceTokenService>();
 builder.Services.AddScoped<UserProvisioningService>();

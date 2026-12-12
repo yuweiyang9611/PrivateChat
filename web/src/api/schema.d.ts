@@ -4001,6 +4001,7 @@ export interface components {
             targetDeviceId: string;
             mode: components["schemas"]["RemoteSessionMode"];
             pin: null | string;
+            startLine?: null | string;
         };
         CreateShareRequest: {
             /** Format: uuid */

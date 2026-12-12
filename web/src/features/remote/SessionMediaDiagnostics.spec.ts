@@ -265,4 +265,15 @@ describe('会话诊断详情', () => {
       i18n.global.locale.value = previous
     }
   })
+
+  it('前台时长、对方没响应、页面加载次数（2026-12-12 起）：有就显示，老网页没报就不显示', async () => {
+    const root = await display(null, { seconds: 1126, visibleSeconds: 200, pageLoads: 3, quiet: { count: 2, longestMs: 41_000 } })
+    expect(reading(root, '页面在前台 / 总时长')).toBe('200 s / 1126 s')
+    expect(reading(root, '对方没响应（5 秒以上）')).toBe('2 次，最长 41 s')
+    expect(reading(root, '页面加载次数（含刷新）')).toBe('3')
+    const old = await display(null, { seconds: 60, freezes: 0 })
+    expect(reading(old, '页面在前台 / 总时长')).toBeNull()
+    expect(reading(old, '对方没响应（5 秒以上）')).toBeNull()
+    expect(reading(old, '页面加载次数（含刷新）')).toBeNull()
+  })
 })
