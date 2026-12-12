@@ -130,6 +130,7 @@ public sealed record TelemetrySizeUse(int Width, int Height, int Seconds);
 /// 解码帧率、卡住只在前台看，拿它当分母才不偏乐观。老页面没有，是 null。</param>
 /// <param name="PageLoads">这次远程里这个浏览器标签页加载了几次（刷新后接着同一次远程 +1；2026-12-12 起，老页面是 null）。</param>
 /// <param name="Quiet">标准线路上对方电脑连续 5 秒以上什么都没发过来（中继连接还挂着）的次数和最长一次（2026-12-12 起）。</param>
+/// <param name="ReloadReasons">PageLoads 里每次重新加载的原因计数（2026-12-12 起，老页面是 null）。</param>
 public sealed record ViewerSessionTelemetry(
     bool Final, string Browser, string Platform,
     int ScreenWidth, int ScreenHeight, double DevicePixelRatio, int HardwareConcurrency,
@@ -142,7 +143,14 @@ public sealed record ViewerSessionTelemetry(
     IReadOnlyList<string> Errors, ViewerStartupTelemetry? Startup = null, ViewerPlaybackTelemetry? Playback = null,
     ViewerDesktopTelemetry? Desktop = null, int? RelayReconnects = null, int? AudioSeconds = null, string? Kex = null,
     ViewerLinesTelemetry? Lines = null, ViewerNetworkTelemetry? Network = null,
-    int? VisibleSeconds = null, int? PageLoads = null, ViewerQuietTelemetry? Quiet = null);
+    int? VisibleSeconds = null, int? PageLoads = null, ViewerQuietTelemetry? Quiet = null,
+    ViewerReloadReasons? ReloadReasons = null);
+
+/// <summary>
+/// 这个标签页为什么被重新加载（PageLoads 加一的那几次，按原因计数）：Update = 点了"立即更新"，StaleChunk = 旧分片打不开自动刷新，
+/// Reauth = 登录过期跳去重新验证，Other = 不是我们发起的（用户自己刷新、浏览器恢复页面等）。
+/// </summary>
+public sealed record ViewerReloadReasons(int? Update = null, int? StaleChunk = null, int? Reauth = null, int? Other = null);
 
 /// <summary>
 /// 标准线路上"对方暂时没响应"（2026-12-12 起）：页面在前台、画面不在快速线路上时，连续 5 秒没从中继收到对方电脑的任何帧算一次。

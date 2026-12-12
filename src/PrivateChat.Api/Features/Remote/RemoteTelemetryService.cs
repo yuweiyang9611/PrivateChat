@@ -158,7 +158,7 @@ public sealed class RemoteTelemetryService(AppDbContext db, ILogger<RemoteTeleme
             device.Id, device.Name, snapshot?.ReportedAt, Parse<AgentTelemetrySnapshot>(snapshot?.Data),
             [.. rows.Select(r => new SessionTelemetryDto(
                 r.s.Id, r.s.StartedAt, r.s.EndedAt, r.s.EndReason, r.s.Mode, r.Controller ?? "", r.t.UpdatedAt,
-                Parse<AgentSessionTelemetry>(r.t.Agent), Parse<ViewerSessionTelemetry>(r.t.Viewer)))], update);
+                Parse<AgentSessionTelemetry>(r.t.Agent), Parse<ViewerSessionTelemetry>(r.t.Viewer), r.s.EndMissing, r.s.EndAbsentMs))], update);
     }
 
     /// <summary>库里的 JSON 读不出来（以后改了格式、手工改过库）：这一块当作没有，别让整个诊断页打不开。</summary>
@@ -205,6 +205,8 @@ public sealed class RemoteTelemetryRetentionWorker(IServiceScopeFactory scopes, 
                 if (purged > 0) logger.LogInformation("远程协助遥测：删掉 {Count} 次远程的旧数据（超过 {Days} 天）", purged, RemoteTelemetryService.Retention.TotalDays);
                 var connections = await scope.ServiceProvider.GetRequiredService<DeviceConnectionLogService>().PurgeAsync(DateTimeOffset.UtcNow, ct);
                 if (connections > 0) logger.LogInformation("连接记录：删掉 {Count} 条旧的（超过 {Days} 天）", connections, DeviceConnectionLogService.Retention.TotalDays);
+                var clientEvents = await scope.ServiceProvider.GetRequiredService<Features.Telemetry.ClientEventService>().PurgeAsync(DateTimeOffset.UtcNow, ct);
+                if (clientEvents > 0) logger.LogInformation("页面事件：删掉 {Count} 行旧的（超过 {Days} 天）", clientEvents, Features.Telemetry.ClientEventService.Retention.TotalDays);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

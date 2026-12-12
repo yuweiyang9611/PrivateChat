@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { DesktopKind, DesktopReason } from './protocol'
+import { markNavigation, resetNavigationForTest } from '@/pwa/navigationReason'
 import { describeBrowser, MAX_KEPT_SAMPLES, MAX_NOTE_LENGTH, MAX_NOTES, Notes, Series, ViewerTelemetry, type ViewerEnvironment, type ViewerState } from './viewerTelemetry'
 
 const RELAY: ViewerState = { visible: true, connected: true, line: 'relay' }
@@ -417,8 +418,8 @@ describe('刷新页面接着记', () => {
     t.stop(8000)
     const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t)))
     expect(restored).not.toBeNull()
-    // 只有"页面加载了几次"不一样：读回来的是刷新后的这一次
-    expect(restored!.snapshot(9000, ENV, true)).toEqual({ ...t.snapshot(9000, ENV, true), pageLoads: 2 })
+    // 只有"页面加载了几次"和它的原因不一样：读回来的是刷新后的这一次（没有记号，算别的原因）
+    expect(restored!.snapshot(9000, ENV, true)).toEqual({ ...t.snapshot(9000, ENV, true), pageLoads: 2, reloadReasons: { update: 0, staleChunk: 0, reauth: 0, other: 1 } })
     // 读回来接着记
     restored!.update(9000, RELAY)
     play(restored!, 9000, 12_000)
@@ -436,6 +437,34 @@ describe('刷新页面接着记', () => {
     delete legacy.visibleMs
     delete legacy.quiet
     expect(ViewerTelemetry.restore(legacy)!.snapshot(0, ENV, false)).toMatchObject({ pageLoads: 2, visibleSeconds: 0, quiet: { count: 0, longestMs: 0 } })
+  })
+
+  it('重载原因：按上一个页面留下的记号计数，跨多次刷新累计；没有记号算别的；坏数据不读', () => {
+    sessionStorage.clear()
+    resetNavigationForTest()
+    const t = new ViewerTelemetry()
+    expect(t.snapshot(0, ENV, false).reloadReasons).toEqual({ update: 0, staleChunk: 0, reauth: 0, other: 0 })
+    // 第一次刷新：点了更新
+    markNavigation('update')
+    resetNavigationForTest() // 模拟新页面：模块状态没了，sessionStorage 还在
+    const first = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(0))))!
+    expect(first.snapshot(0, ENV, false).reloadReasons).toEqual({ update: 1, staleChunk: 0, reauth: 0, other: 0 })
+    // 第二次：登录过期；第三次：用户自己刷新（没有记号）
+    markNavigation('reauth')
+    resetNavigationForTest()
+    const second = ViewerTelemetry.restore(JSON.parse(JSON.stringify(first.save(0))))!
+    resetNavigationForTest()
+    const third = ViewerTelemetry.restore(JSON.parse(JSON.stringify(second.save(0))))!
+    expect(third.snapshot(0, ENV, false)).toMatchObject({ pageLoads: 4, reloadReasons: { update: 1, staleChunk: 0, reauth: 1, other: 1 } })
+    markNavigation('stale-chunk')
+    resetNavigationForTest()
+    expect(ViewerTelemetry.restore(JSON.parse(JSON.stringify(third.save(0))))!.snapshot(0, ENV, false).reloadReasons).toMatchObject({ staleChunk: 1, other: 1 })
+    // 老版本存的没有这一项、存的数坏了：当 0，这一次算别的
+    resetNavigationForTest()
+    const junk = ViewerTelemetry.restore({ ...t.save(0), reloads: { update: 'x', staleChunk: -2 } })!
+    expect(junk.snapshot(0, ENV, false).reloadReasons).toEqual({ update: 0, staleChunk: 0, reauth: 0, other: 1 })
+    sessionStorage.clear()
+    resetNavigationForTest()
   })
 
   it('对方没响应的次数、最长一次存下来接着记；坏的数不读', () => {

@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { i18n } from '@/i18n'
 import { isPageBusy, usePageBusy } from './busy'
 import { applyUpdate, needRefresh } from './updateFlow'
+import { reportClientEvent } from '@/telemetry/clientEvents'
 
 /** 上次因为分片打不开而自动刷新的时间（sessionStorage，只管本标签页） */
 export const STALE_RELOAD_KEY = 'pc.staleChunkReloadAt'
@@ -38,16 +39,18 @@ function reloadOnce(url?: string): void {
   if (recentlyReloaded()) {
     // 刷过一次还是不行：亮出更新提示，让用户自己决定（点了会先切换到等待中的新版本）
     needRefresh.value = true
+    reportClientEvent('pwa', 'stale-cooldown')
     return
   }
   reloading = true
+  reportClientEvent('pwa', 'stale-reload')
   try {
     sessionStorage.setItem(STALE_RELOAD_KEY, String(Date.now()))
   } catch {
     // 上面已经判过不可用的情况
   }
   // 走 applyUpdate：有等待中的新 SW 时先让它接管再刷，否则刷新拿到的还是旧的应用壳
-  void applyUpdate(url).then((started) => {
+  void applyUpdate(url, 'stale-chunk').then((started) => {
     if (!started) reloading = false
   })
 }
@@ -88,6 +91,7 @@ export function handleStaleChunk(url?: string): void {
     return
   }
   needRefresh.value = true
+  reportClientEvent('pwa', 'stale-busy')
   ElMessage({ message: i18n.global.t('session.updateAfterBusy'), type: 'info', duration: 6000, grouping: true, showClose: true })
   reloadWhenIdle()
 }

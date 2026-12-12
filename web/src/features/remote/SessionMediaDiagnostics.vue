@@ -114,6 +114,15 @@ function viewerMetrics(a: ViewerFastAttemptTelemetry): Metric[] {
   return metrics
 }
 
+/** 页面重新加载的原因："更新 1，登录过期 1"；没上报、全是 0 时不显示 */
+const reloadReasonsText = computed(() => {
+  const r = props.session.viewer?.reloadReasons
+  if (!r) return ''
+  const parts = ([['reloadUpdate', r.update], ['reloadStaleChunk', r.staleChunk], ['reloadReauth', r.reauth], ['reloadOther', r.other]] as const)
+    .filter(([, n]) => typeof n === 'number' && n > 0)
+    .map(([key, n]) => t(`remote.diagnostics.media.${key}`, { n }))
+  return parts.join(t('remote.diagnostics.media.reloadSeparator'))
+})
 const agentDesktop = computed(() => props.session.agent?.desktop)
 const viewerDesktop = computed(() => props.session.viewer?.desktop)
 const connection = computed(() => props.session.agent?.connection)
@@ -207,6 +216,7 @@ const relayPlayback = computed<Metric[]>(() => [
         <div v-if="session.viewer?.relayReconnects != null"><dt>{{ label('relayReconnects') }}</dt><dd>{{ value(session.viewer.relayReconnects) }}</dd></div>
         <div v-if="session.viewer?.audioSeconds != null"><dt>{{ label('playedAudio') }}</dt><dd>{{ seconds(session.viewer.audioSeconds) }}</dd></div>
         <div v-if="session.viewer?.pageLoads != null" data-testid="diagnostics-page-loads"><dt>{{ label('pageLoads') }}</dt><dd>{{ value(session.viewer.pageLoads) }}</dd></div>
+        <div v-if="reloadReasonsText" data-testid="diagnostics-reload-reasons"><dt>{{ label('reloadReasons') }}</dt><dd>{{ reloadReasonsText }}</dd></div>
       </dl>
       <p v-if="connection?.audioSeconds != null || session.viewer?.audioSeconds != null" class="muted metric-note">{{ label('audioMetricNote') }}</p>
     </section>

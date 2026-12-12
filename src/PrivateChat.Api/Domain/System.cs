@@ -17,6 +17,10 @@ public class RemoteSession
     public DateTimeOffset? EndedAt { get; set; }
     /// <summary>declined / timeout / controller / agent / stopped / revoked / disconnected / replaced。</summary>
     public string? EndReason { get; set; }
+    /// <summary>因一端缺席而结束（disconnected）时缺的是哪一端：controller / agent / both；其它结束方式为空。</summary>
+    public string? EndMissing { get; set; }
+    /// <summary>结束时触发超时的那一端已经缺席了多少毫秒（两端都超时取较长的）；其它结束方式为空。</summary>
+    public int? EndAbsentMs { get; set; }
     public long BytesRelayed { get; set; }
     /// <summary>服务器给这次远程的最高档，发起后只能调低。</summary>
     public int SecureDesktopLevel { get; set; }

@@ -46,6 +46,24 @@ export interface SessionHandlers {
   /** 订阅拉不到（对方的轨道还没就绪），排了一次重试；attempts 是这条轨道已经失败的次数 */
   onPullRetry?(attempts: number): void
   onState?(state: MediaState): void
+  /** 某条连接第一次连通（遥测：第一次接通的分段耗时） */
+  onFirstConnected?(connection: 'publish' | 'subscribe'): void
+  /**
+   * 一次 disconnected 结束了（遥测）：宽限期内自己好了是 recovered；转成 failed、宽限到期、连接被关掉都算没好。
+   * 只是记账，不影响重连的判断
+   */
+  onDisconnectEpisode?(episode: DisconnectEpisode): void
+}
+
+export interface DisconnectEpisode { connection: 'publish' | 'subscribe'; recovered: boolean; durationMs: number }
+
+/** 遥测用的统计快照：两条连接的 getStats 结果（拿不到是 null）和 mid → 种类的对照 */
+export interface SessionStats {
+  pub: RTCStatsReport | null
+  sub: RTCStatsReport | null
+  pubKinds: Map<string, TrackKind>
+  subKinds: Map<string, TrackKind>
+  disconnected: { publish: boolean; subscribe: boolean }
 }
 
 const keyOf = (r: { participantId: string; trackName: string }): string => `${r.participantId}/${r.trackName}`
@@ -116,6 +134,8 @@ export class RealtimeSession {
   private readonly disconnectTimers = new Map<RTCPeerConnection, ReturnType<typeof setTimeout>>()
   /** 连通过的连接：之后掉回 new / closed 说明对端把传输关了 */
   private readonly everConnected = new Set<RTCPeerConnection>()
+  /** 正处于 disconnected 的连接从什么时候开始的（遥测） */
+  private readonly disconnectedSince = new Map<RTCPeerConnection, number>()
   private retryTimer: ReturnType<typeof setTimeout> | undefined
   private syncQueued = false
   private closed = false
@@ -321,13 +341,63 @@ export class RealtimeSession {
     }
   }
 
+  // ---------------------------------------------------------------- 遥测（只读）
+
+  /** 两条连接的统计。只读，不碰连接；出错的那条给 null */
+  async stats(): Promise<SessionStats> {
+    const pubKinds = new Map<string, TrackKind>()
+    for (const [kind, entry] of this.published) if (entry.transceiver.mid) pubKinds.set(entry.transceiver.mid, kind)
+    const subKinds = new Map<string, TrackKind>()
+    for (const [mid, ref] of this.byMid) subKinds.set(mid, ref.kind)
+    const disconnected = this.disconnected()
+    const read = async (pc: RTCPeerConnection): Promise<RTCStatsReport | null> => {
+      if (this.closed) return null
+      try {
+        return await pc.getStats()
+      } catch {
+        return null
+      }
+    }
+    const [pub, sub] = await Promise.all([read(this.pub), read(this.sub)])
+    return { pub, sub, pubKinds, subKinds, disconnected }
+  }
+
+  /** 两条连接此刻各自是否处于 disconnected */
+  disconnected(): { publish: boolean; subscribe: boolean } {
+    return { publish: this.pub.connectionState === 'disconnected', subscribe: this.sub.connectionState === 'disconnected' }
+  }
+
+  /** 遥测回调出错不能打断连接的处理 */
+  private notify(call: () => void): void {
+    try {
+      call()
+    } catch {
+      // ignore
+    }
+  }
+
+  private endDisconnect(pc: RTCPeerConnection, recovered: boolean): void {
+    const since = this.disconnectedSince.get(pc)
+    if (since === undefined) return
+    this.disconnectedSince.delete(pc)
+    const episode: DisconnectEpisode = { connection: pc === this.pub ? 'publish' : 'subscribe', recovered, durationMs: Math.max(0, Date.now() - since) }
+    this.notify(() => this.handlers.onDisconnectEpisode?.(episode))
+  }
+
   // ---------------------------------------------------------------- 连接状态
 
   private onConnectionState(pc: RTCPeerConnection): void {
     if (this.closed) return
     const timer = this.disconnectTimers.get(pc)
-    if (pc.connectionState === 'connected') this.everConnected.add(pc)
     const which = pc === this.pub ? 'publish' : 'subscribe'
+    if (pc.connectionState === 'connected' && !this.everConnected.has(pc)) this.notify(() => this.handlers.onFirstConnected?.(which))
+    if (pc.connectionState === 'connected') this.everConnected.add(pc)
+    // 断开片段的记账：先于下面的处理（转 failed 会立刻触发重连、关掉这对连接）
+    if (pc.connectionState === 'disconnected') {
+      if (!this.disconnectedSince.has(pc)) this.disconnectedSince.set(pc, Date.now())
+    } else {
+      this.endDisconnect(pc, pc.connectionState === 'connected' || pc.connectionState === 'connecting')
+    }
     if (pc.connectionState === 'failed') {
       this.fail('ice-failed', which)
     } else if (this.everConnected.has(pc) && (pc.connectionState === 'closed' || pc.connectionState === 'new')) {
@@ -335,7 +405,12 @@ export class RealtimeSession {
       this.fail('transport-closed', which)
     } else if (pc.connectionState === 'disconnected') {
       // 换网络、信号抖动时会短暂断开，多半自己能恢复；过了宽限期再整体重连
-      if (timer === undefined) this.disconnectTimers.set(pc, setTimeout(() => this.fail('ice-disconnected', which), DISCONNECT_GRACE_MS))
+      if (timer === undefined) {
+        this.disconnectTimers.set(pc, setTimeout(() => {
+          this.endDisconnect(pc, false)
+          this.fail('ice-disconnected', which)
+        }, DISCONNECT_GRACE_MS))
+      }
     } else if (timer !== undefined) {
       clearTimeout(timer)
       this.disconnectTimers.delete(pc)
@@ -370,6 +445,7 @@ export class RealtimeSession {
     clearTimeout(this.retryTimer)
     for (const t of this.disconnectTimers.values()) clearTimeout(t)
     this.disconnectTimers.clear()
+    for (const pc of [...this.disconnectedSince.keys()]) this.endDisconnect(pc, false)
     this.pub.close()
     this.sub.close()
   }

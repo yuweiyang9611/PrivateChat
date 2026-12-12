@@ -1,3 +1,5 @@
+import { createCallStats, type CallAudioQuality, type CallPathTelemetry, type CallVideoQuality } from './callStats'
+
 /**
  * 通话的重连遥测：每次重新加入 / 重新发布是什么触发的、花了多久、结果如何，以及怎么离开的。
  * 线上弱网那一方十几分钟里重连好几次，事后只剩 call_participants.replaces_id 一串，看不出原因——这里补上。
@@ -27,8 +29,51 @@ export type RebuildConnection = 'publish' | 'subscribe'
 /** pending：还在重连；ok：重新发布成功；failed：多轮都不行，放弃；ended：重连途中发现通话结束 / 被别的设备顶掉；aborted：重连途中自己收场了 */
 export type RebuildOutcome = 'pending' | 'ok' | 'failed' | 'ended' | 'aborted'
 /** hangup：自己挂断；unload：关页面 / 刷新；ended：通话结束了（对方挂断、发起人结束、被服务器结束）；replaced：被自己别的设备顶掉；
- * lost：重连多次放弃；setup-failed：加入后本地建不起通话；dispose：页面上的通话模块被销毁 */
-export type LeaveMode = 'hangup' | 'unload' | 'ended' | 'replaced' | 'lost' | 'setup-failed' | 'dispose'
+ * lost：重连多次放弃；setup-failed：加入后本地建不起通话；dispose：页面上的通话模块被销毁；
+ * update / stale-chunk / reauth：关页面是我们自己发起的——点了更新、旧分片自动刷新、登录过期跳去重新验证（pwa/navigationReason） */
+export type LeaveMode = 'hangup' | 'unload' | 'ended' | 'replaced' | 'lost' | 'setup-failed' | 'dispose' | 'update' | 'stale-chunk' | 'reauth'
+
+/** 这台设备是怎么进这通通话的：自己打的 / 应用里的来电窗 / 点通知打开后在来电窗里接 / 点通知上的“接听” / 客厅 */
+export type CallEntry = 'caller' | 'dialog' | 'notification' | 'notification-answer' | 'room'
+
+export interface CallEnvironment { browser: string; platform: string; build: string; standalone: boolean }
+
+/** 第一次进入这通通话的分段耗时（毫秒）。micMs / joinMs / publishMs 是那一步本身的耗时，其余从进入（点下去）算起 */
+export interface CallStartupTelemetry {
+  entry: CallEntry | null
+  micMs: number | null
+  joinMs: number | null
+  publishMs: number | null
+  pubConnectedMs: number | null
+  subConnectedMs: number | null
+  firstRemoteTrackMs: number | null
+  firstAudioPacketMs: number | null
+  firstAudioPlayingMs: number | null
+  ringMs: number | null
+}
+export type StartupStage = 'micMs' | 'joinMs' | 'publishMs'
+export type StartupMark = 'pubConnectedMs' | 'subConnectedMs' | 'firstRemoteTrackMs' | 'firstAudioPacketMs' | 'firstAudioPlayingMs' | 'ringMs'
+
+export interface CallCaptureTelemetry {
+  micEverHadEnergy: boolean | null
+  micSilentLongestMs: number | null
+  micEnded: number
+  micRecovered: number
+  micRecoverFailed: number
+  camEnded: number
+  camFailed: number
+}
+export interface CallPlaybackTelemetry { blocked: number }
+export interface CallPageTelemetry {
+  hiddenSeconds: number
+  hiddenCount: number
+  frozenCount: number
+  mutedWhileHiddenCount: number
+  heartbeatFailed: number
+  maxHeartbeatGapMs: number
+}
+export type CallCounter = 'micEnded' | 'micRecovered' | 'micRecoverFailed' | 'camEnded' | 'camFailed' | 'blocked'
+  | 'frozenCount' | 'mutedWhileHiddenCount' | 'heartbeatFailed'
 
 export interface RebuildEvent {
   reason: RebuildReason
@@ -62,9 +107,20 @@ export interface CallTelemetryReport {
   /** 整通通话里订阅拉不到、重试的总次数 */
   pullRetries: number
   leave: LeaveMode | null
+  env?: CallEnvironment | null
+  startup?: CallStartupTelemetry | null
+  path?: CallPathTelemetry | null
+  audio?: CallAudioQuality | null
+  video?: CallVideoQuality | null
+  screen?: CallVideoQuality | null
+  capture?: CallCaptureTelemetry | null
+  playback?: CallPlaybackTelemetry | null
+  page?: CallPageTelemetry | null
 }
 
 export const MAX_REBUILD_EVENTS = 32
+/** 单份报告的上限：超了从最早的重建事件开始扔（服务器收 64 KiB，关页面时 keepalive 请求共用 64 KB 的配额） */
+export const MAX_REPORT_BYTES = 8 * 1024
 
 const SESSION_REASONS: Record<string, RebuildReason> = {
   'ice-failed': 'ice-failed',
@@ -107,6 +163,18 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
    */
   let awaitingRemote: { event: RebuildEvent; startedAt: number } | null = null
 
+  /** 第一次进入：从点下去开始计时；第一次重建一开始就封住，之后的事记在重建事件上，不往这里写 */
+  let enteredAt = 0
+  let startup: CallStartupTelemetry | null = null
+  let startupOpen = false
+  let env: CallEnvironment | null = null
+  let stats = createCallStats()
+  const counters: Record<CallCounter, number> = emptyCounters()
+  let maxHeartbeatGapMs = 0
+  let hiddenMs = 0
+  let hiddenCount = 0
+  let hiddenSince: number | null = null
+
   function end(outcome: Exclude<RebuildOutcome, 'pending'>): void {
     if (!current) return
     current.event.outcome = outcome
@@ -124,6 +192,70 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       for (const k of Object.keys(reasons)) delete reasons[k as RebuildReason]
       events.length = 0
       current = awaitingRemote = null
+      // startup 不清：它从 entering() 起算，比加入早
+      env = null
+      stats = createCallStats()
+      Object.assign(counters, emptyCounters())
+      maxHeartbeatGapMs = hiddenMs = hiddenCount = 0
+      hiddenSince = null
+    },
+
+    /** 开始进入一通通话（拿麦克风之前）：startup 从这里起算 */
+    entering(entry: CallEntry | null): void {
+      enteredAt = now()
+      startupOpen = true
+      startup = {
+        entry, micMs: null, joinMs: null, publishMs: null, pubConnectedMs: null, subConnectedMs: null,
+        firstRemoteTrackMs: null, firstAudioPacketMs: null, firstAudioPlayingMs: null, ringMs: null,
+      }
+    },
+
+    /** 第一次进入时某一步本身的耗时 */
+    stage(name: StartupStage, ms: number): void {
+      if (startupOpen && startup && startup[name] === null) startup[name] = Math.max(0, Math.round(ms))
+    },
+
+    /** 第一次进入后某件事第一次发生：记从进入到现在 */
+    mark(name: StartupMark): void {
+      if (startupOpen && startup && startup[name] === null) startup[name] = Math.max(0, Math.round(now() - enteredAt))
+    },
+
+    /** 第一次进入已经收到对方声音的包 */
+    hasFirstAudioPacket(): boolean {
+      return startup?.firstAudioPacketMs != null
+    },
+
+    /** 从进入到现在（没进入过是 0） */
+    sinceEntered(): number {
+      return enteredAt ? Math.max(0, now() - enteredAt) : 0
+    },
+
+    setEnv(value: CallEnvironment | null): void {
+      env = value
+    },
+
+    get stats() {
+      return stats
+    },
+
+    count(name: CallCounter): void {
+      counters[name]++
+    },
+
+    heartbeatGap(ms: number): void {
+      if (Number.isFinite(ms)) maxHeartbeatGapMs = Math.max(maxHeartbeatGapMs, Math.round(ms))
+    },
+
+    hidden(isHidden: boolean): void {
+      const t = now()
+      if (isHidden) {
+        if (hiddenSince !== null) return
+        hiddenSince = t
+        hiddenCount++
+      } else if (hiddenSince !== null) {
+        hiddenMs += Math.max(0, t - hiddenSince)
+        hiddenSince = null
+      }
     },
 
     begin(reason: RebuildReason, connection: RebuildConnection | null = null): void {
@@ -133,6 +265,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
         attempts: 0, joinMs: null, publishMs: null, readyMs: null, firstRemoteMs: null, pullRetries: 0,
       }
       rebuilds++
+      startupOpen = false
       reasons[reason] = (reasons[reason] ?? 0) + 1
       events.push(event)
       if (events.length > MAX_REBUILD_EVENTS) events.splice(0, events.length - MAX_REBUILD_EVENTS)
@@ -182,16 +315,61 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
     },
 
     report(): CallTelemetryReport {
-      return {
-        seconds: joinedAt ? Math.max(0, Math.round((now() - joinedAt) / 1000)) : 0,
+      const t = now()
+      let quality: ReturnType<typeof stats.report> | null = null
+      try {
+        quality = stats.report()
+      } catch {
+        // 汇总出错也不能让上报失败：质量那几块就空着
+      }
+      const report: CallTelemetryReport = {
+        seconds: joinedAt ? Math.max(0, Math.round((t - joinedAt) / 1000)) : 0,
         rebuilds,
         reasons: { ...reasons },
         events: events.map((e) => ({ ...e })),
         pullRetries,
         leave,
+        env: env ? { ...env } : null,
+        startup: startup ? { ...startup } : null,
+        path: quality?.path ?? null,
+        audio: quality?.audio ?? null,
+        video: quality?.video ?? null,
+        screen: quality?.screen ?? null,
+        capture: joinedAt
+          ? {
+              micEverHadEnergy: quality?.micEverHadEnergy ?? null,
+              micSilentLongestMs: quality?.micSilentLongestMs ?? null,
+              micEnded: counters.micEnded, micRecovered: counters.micRecovered, micRecoverFailed: counters.micRecoverFailed,
+              camEnded: counters.camEnded, camFailed: counters.camFailed,
+            }
+          : null,
+        playback: joinedAt ? { blocked: counters.blocked } : null,
+        page: joinedAt
+          ? {
+              hiddenSeconds: Math.round((hiddenMs + (hiddenSince !== null ? Math.max(0, t - hiddenSince) : 0)) / 1000),
+              hiddenCount,
+              frozenCount: counters.frozenCount,
+              mutedWhileHiddenCount: counters.mutedWhileHiddenCount,
+              heartbeatFailed: counters.heartbeatFailed,
+              maxHeartbeatGapMs,
+            }
+          : null,
       }
+      return fitReport(report)
     },
   }
 }
 
 export type CallTelemetry = ReturnType<typeof createCallTelemetry>
+
+function emptyCounters(): Record<CallCounter, number> {
+  return { micEnded: 0, micRecovered: 0, micRecoverFailed: 0, camEnded: 0, camFailed: 0, blocked: 0, frozenCount: 0, mutedWhileHiddenCount: 0, heartbeatFailed: 0 }
+}
+
+/** 报告控制在 MAX_REPORT_BYTES 以内：超了从最早的重建事件扔起（总数、各原因的次数照旧，只是少了明细） */
+export function fitReport(report: CallTelemetryReport): CallTelemetryReport {
+  // 按 UTF-8 字节算：系统名里可能有中文（“（手机）”）
+  const bytes = (): number => new TextEncoder().encode(JSON.stringify(report)).length
+  while (report.events.length > 0 && bytes() > MAX_REPORT_BYTES) report.events.shift()
+  return report
+}

@@ -1,4 +1,4 @@
-using System.Text.Json;
+using System.Diagnostics;
 using System.Threading.Channels;
 using ImageMagick;
 using Microsoft.AspNetCore.SignalR;
@@ -95,6 +95,7 @@ public sealed class MediaWorker(
         var rows = await db.DerivedBlobs.Where(d => d.BlobId == blobId && d.Status == DerivedStatus.Pending).ToListAsync(ct);
         var needProbe = blob.MediaProbedAt is null && DerivedPlan.NeedsProbe(blob.Mime);
         if (rows.Count == 0 && !needProbe) return;
+        var picked = DateTimeOffset.UtcNow; // 排队多久（waitMs）从这一刻往回算
 
         var play = rows.FirstOrDefault(r => r.Variant == Variants.Play720);
         var transcodeLater = false;
@@ -102,24 +103,26 @@ public sealed class MediaWorker(
         try
         {
             var isVideo = MimeRules.IsVideo(blob.Mime);
+            var probeStart = Stopwatch.GetTimestamp();
             VideoProbe? video = isVideo ? await ffmpeg.ProbeVideoAsync(sourcePath, ct) : null;
+            var probeMs = Since(probeStart);
 
             if (needProbe) Probe(blob, sourcePath, video);
 
             var thumbs = rows.Where(r => ThumbSizes.ContainsKey(r.Variant)).ToList();
             if (thumbs.Count > 0)
             {
-                if (isVideo) await VideoThumbnailsAsync(blob, sourcePath, video, thumbs, ct);
-                else Thumbnails(blob, sourcePath, thumbs);
+                if (isVideo) await VideoThumbnailsAsync(blob, sourcePath, video, thumbs, picked, ct);
+                else Thumbnails(blob, sourcePath, thumbs, MediaMeta.StageThumb, picked);
             }
 
-            if (play is not null) transcodeLater = PlanTranscode(db, blob, video, play);
+            if (play is not null) transcodeLater = PlanTranscode(db, blob, video, play, picked, probeMs);
 
             var audio = rows.FirstOrDefault(r => r.Variant == Variants.AudioM4a);
-            if (audio is not null) await TranscodeAudioAsync(blob, sourcePath, audio, ct);
+            if (audio is not null) await TranscodeAudioAsync(blob, sourcePath, audio, picked, ct);
 
             foreach (var r in rows.Where(r => r != play && r.Status == DerivedStatus.Pending && db.Entry(r).State != EntityState.Deleted))
-                Fail(r, "unsupported variant");
+                Fail(r, "unsupported variant", MediaMeta.StageThumb, MediaMeta.KindOther, picked, 0);
         }
         finally
         {
@@ -142,12 +145,14 @@ public sealed class MediaWorker(
         var blob = await db.Blobs.FirstOrDefaultAsync(b => b.Id == blobId, ct);
         var row = await db.DerivedBlobs.FirstOrDefaultAsync(d => d.BlobId == blobId && d.Variant == Variants.Play720 && d.Status == DerivedStatus.Pending, ct);
         if (blob is null || row is null) return; // 重复入队：已经转完或失败了
+        var picked = DateTimeOffset.UtcNow;
 
         var sourcePath = await SourcePathAsync(blob, ct);
         try
         {
+            var probeStart = Stopwatch.GetTimestamp();
             var video = await ffmpeg.ProbeVideoAsync(sourcePath, ct);
-            if (PlanTranscode(db, blob, video, row)) await TranscodeVideoAsync(blob, sourcePath, video!, row, ct);
+            if (PlanTranscode(db, blob, video, row, picked, Since(probeStart))) await TranscodeVideoAsync(blob, sourcePath, video!, row, picked, ct);
         }
         finally
         {
@@ -189,8 +194,9 @@ public sealed class MediaWorker(
         blob.MediaProbedAt = DateTimeOffset.UtcNow;
     }
 
-    private void Thumbnails(Blob blob, string sourcePath, List<DerivedBlob> rows)
+    private void Thumbnails(Blob blob, string sourcePath, List<DerivedBlob> rows, string stage, DateTimeOffset picked)
     {
+        var start = Stopwatch.GetTimestamp();
         try
         {
             using var image = new MagickImage(sourcePath);
@@ -208,35 +214,36 @@ public sealed class MediaWorker(
                 var key = derived.KeyFor(blob.Sha256, row.Variant, "webp");
                 // 临时文件没有扩展名，必须显式指定格式，否则 Magick 报 no encode delegate
                 derived.Write(key, path => clone.Write(path, MagickFormat.WebP));
-                Ready(row, key, new { width = clone.Width, height = clone.Height, origWidth = origW, origHeight = origH, mime = "image/webp" });
+                Ready(row, key, new { width = clone.Width, height = clone.Height, origWidth = origW, origHeight = origH, mime = "image/webp" }, picked, start);
             }
         }
         catch (Exception ex) when (ex is MagickException or IOException)
         {
             logger.LogWarning(ex, "无法解码图片 {BlobId} {Mime}", blob.Id, blob.Mime);
-            foreach (var row in rows) Fail(row, ex.GetType().Name);
+            foreach (var row in rows) Fail(row, ex.GetType().Name, stage, MediaMeta.KindOf(ex), picked, Since(start));
         }
     }
 
     /// <summary>视频封面：在 1 秒处（短视频取中间）抽一帧，再按图片的方式出两档缩略图。</summary>
-    private async Task VideoThumbnailsAsync(Blob blob, string sourcePath, VideoProbe? video, List<DerivedBlob> rows, CancellationToken ct)
+    private async Task VideoThumbnailsAsync(Blob blob, string sourcePath, VideoProbe? video, List<DerivedBlob> rows, DateTimeOffset picked, CancellationToken ct)
     {
         if (!ffmpeg.IsAvailable())
         {
-            foreach (var row in rows) Fail(row, "ffmpeg not installed");
+            foreach (var row in rows) Fail(row, "ffmpeg not installed", MediaMeta.StagePoster, MediaMeta.KindMissing, picked, 0);
             return;
         }
+        var start = Stopwatch.GetTimestamp();
         var frame = Path.Combine(Path.GetTempPath(), $"pc-frame-{blob.Id:N}.png");
         try
         {
             var at = video?.DurationSeconds is { } d && d < 2 ? d / 2 : 1;
             await ffmpeg.ExtractFrameAsync(sourcePath, frame, at, ct);
-            Thumbnails(blob, frame, rows);
+            Thumbnails(blob, frame, rows, MediaMeta.StagePoster, picked);
         }
         catch (FfmpegException ex)
         {
-            logger.LogWarning(ex, "视频抽帧失败 {BlobId}", blob.Id);
-            foreach (var row in rows) Fail(row, "FfmpegException");
+            logger.LogWarning(ex, "视频抽帧失败 {BlobId}（{Kind}，退出码 {ExitCode}，{Ms} 毫秒）", blob.Id, MediaMeta.KindOf(ex), ex.ExitCode, Since(start));
+            foreach (var row in rows) Fail(row, "FfmpegException", MediaMeta.StagePoster, MediaMeta.KindOf(ex), picked, Since(start), ex.ExitCode);
         }
         finally
         {
@@ -248,10 +255,11 @@ public sealed class MediaWorker(
     /// 决定 play-720p 怎么办：本来就能直接播的删掉这条登记（前端请求 play-720p 时服务端回退原件，并可长期缓存）；
     /// 没法处理的标记失败；真要转码的返回 true，留在 Pending。
     /// </summary>
-    private bool PlanTranscode(AppDbContext db, Blob blob, VideoProbe? video, DerivedBlob row)
+    private bool PlanTranscode(AppDbContext db, Blob blob, VideoProbe? video, DerivedBlob row, DateTimeOffset picked, long probeMs)
     {
-        if (!ffmpeg.IsAvailable()) { Fail(row, "ffmpeg not installed"); return false; }
-        if (video is null) { Fail(row, "probe failed"); return false; }
+        if (!ffmpeg.IsAvailable()) { Fail(row, "ffmpeg not installed", MediaMeta.StageTranscode, MediaMeta.KindMissing, picked, 0); return false; }
+        // ffprobe 读不出来（退出码非 0 或输出解析不了）：文件本身有问题，归到 decode
+        if (video is null) { Fail(row, "probe failed", MediaMeta.StageProbe, MediaMeta.KindDecode, picked, probeMs); return false; }
         if (!MediaProbe.NeedsTranscode(video, blob.Mime))
         {
             db.DerivedBlobs.Remove(row);
@@ -260,52 +268,60 @@ public sealed class MediaWorker(
         return true;
     }
 
-    private async Task TranscodeVideoAsync(Blob blob, string sourcePath, VideoProbe video, DerivedBlob row, CancellationToken ct)
+    private async Task TranscodeVideoAsync(Blob blob, string sourcePath, VideoProbe video, DerivedBlob row, DateTimeOffset picked, CancellationToken ct)
     {
+        var start = Stopwatch.GetTimestamp();
         try
         {
             var key = derived.KeyFor(blob.Sha256, Variants.Play720, "mp4");
             await derived.WriteAsync(key, path => ffmpeg.TranscodeVideo720Async(sourcePath, path, ct), ct);
             var probed = await ffmpeg.ProbeVideoAsync(derived.PathFor(key), ct);
-            Ready(row, key, new { mime = "video/mp4", width = probed?.Width, height = probed?.Height, duration = probed?.DurationSeconds });
-            logger.LogInformation("视频转码完成 {BlobId} {Codec} {W}x{H}", blob.Id, video.Codec, video.Width, video.Height);
+            Ready(row, key, new { mime = "video/mp4", width = probed?.Width, height = probed?.Height, duration = probed?.DurationSeconds }, picked, start);
+            logger.LogInformation("视频转码完成 {BlobId} {Codec} {W}x{H}，{Ms} 毫秒", blob.Id, video.Codec, video.Width, video.Height, Since(start));
         }
         catch (FfmpegException ex)
         {
-            logger.LogWarning(ex, "视频转码失败 {BlobId} {Mime}", blob.Id, blob.Mime);
-            Fail(row, "FfmpegException");
+            logger.LogWarning(ex, "视频转码失败 {BlobId} {Mime}（{Kind}，退出码 {ExitCode}，{Ms} 毫秒）", blob.Id, blob.Mime, MediaMeta.KindOf(ex), ex.ExitCode, Since(start));
+            Fail(row, "FfmpegException", MediaMeta.StageTranscode, MediaMeta.KindOf(ex), picked, Since(start), ex.ExitCode);
         }
     }
 
-    private async Task TranscodeAudioAsync(Blob blob, string sourcePath, DerivedBlob row, CancellationToken ct)
+    private async Task TranscodeAudioAsync(Blob blob, string sourcePath, DerivedBlob row, DateTimeOffset picked, CancellationToken ct)
     {
-        if (!ffmpeg.IsAvailable()) { Fail(row, "ffmpeg not installed"); return; }
+        if (!ffmpeg.IsAvailable()) { Fail(row, "ffmpeg not installed", MediaMeta.StageAudio, MediaMeta.KindMissing, picked, 0); return; }
+        var start = Stopwatch.GetTimestamp();
         try
         {
             var key = derived.KeyFor(blob.Sha256, Variants.AudioM4a, "m4a");
             await derived.WriteAsync(key, path => ffmpeg.TranscodeAudioToM4aAsync(sourcePath, path, ct), ct);
             var duration = await ffmpeg.ProbeDurationAsync(derived.PathFor(key), ct);
-            Ready(row, key, new { mime = "audio/mp4", duration });
+            Ready(row, key, new { mime = "audio/mp4", duration }, picked, start);
         }
         catch (FfmpegException ex)
         {
-            logger.LogWarning(ex, "音频转码失败 {BlobId} {Mime}", blob.Id, blob.Mime);
-            Fail(row, "FfmpegException");
+            logger.LogWarning(ex, "音频转码失败 {BlobId} {Mime}（{Kind}，退出码 {ExitCode}，{Ms} 毫秒）", blob.Id, blob.Mime, MediaMeta.KindOf(ex), ex.ExitCode, Since(start));
+            Fail(row, "FfmpegException", MediaMeta.StageAudio, MediaMeta.KindOf(ex), picked, Since(start), ex.ExitCode);
         }
     }
 
-    private static void Ready(DerivedBlob row, string key, object meta)
+    private static long Since(long start) => (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+
+    /// <summary>success 时 meta 里除了原有字段再记 waitMs（排队）和 ms（这一步的耗时）。</summary>
+    private static void Ready(DerivedBlob row, string key, object meta, DateTimeOffset picked, long start)
     {
         row.StorageKey = key;
-        row.Meta = JsonSerializer.Serialize(meta);
+        row.Meta = MediaMeta.Ready(meta, Since(start), WaitMs(row, picked));
         row.Status = DerivedStatus.Ready;
     }
 
-    private static void Fail(DerivedBlob row, string error)
+    /// <summary>失败：error 保持原来的值（旧数据、排查都认它），另记 stage / kind / exitCode / ms / waitMs。</summary>
+    private static void Fail(DerivedBlob row, string error, string stage, string kind, DateTimeOffset picked, long ms, int? exitCode = null)
     {
         row.Status = DerivedStatus.Failed;
-        row.Meta = JsonSerializer.Serialize(new { error });
+        row.Meta = MediaMeta.Failure(error, stage, kind, exitCode, ms, WaitMs(row, picked));
     }
+
+    private static long WaitMs(DerivedBlob row, DateTimeOffset picked) => (long)(picked - row.CreatedAt).TotalMilliseconds;
 
     private async Task<string> CopyToTempAsync(Blob blob, CancellationToken ct)
     {

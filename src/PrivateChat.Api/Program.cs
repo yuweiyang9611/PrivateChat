@@ -24,10 +24,17 @@ using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Host.UseSerilog((ctx, cfg) => cfg
-    .ReadFrom.Configuration(ctx.Configuration)
-    .Enrich.FromLogContext()
-    .WriteTo.Console());
+builder.Host.UseSerilog((ctx, cfg) =>
+{
+    cfg.ReadFrom.Configuration(ctx.Configuration)
+        .Enrich.FromLogContext()
+        .WriteTo.Console();
+    // 一天内可能滚动出多个文件，按时间保留 14 天。
+    if (ctx.Configuration["App:LogDir"] is { Length: > 0 } logDir)
+        cfg.WriteTo.File(Path.Combine(logDir, "api-.log"), rollingInterval: RollingInterval.Day,
+            retainedFileCountLimit: null, retainedFileTimeLimit: TimeSpan.FromDays(14),
+            fileSizeLimitBytes: 50L * 1024 * 1024, rollOnFileSizeLimit: true);
+});
 
 // ---- 配置 ----
 builder.Services.Configure<AppOptions>(builder.Configuration.GetSection(AppOptions.Section));
@@ -150,6 +157,7 @@ builder.Services.AddSingleton<RemoteRealtimeStore>();
 builder.Services.AddScoped<RemoteRealtimeService>();
 builder.Services.AddScoped<RemoteService>();
 builder.Services.AddScoped<RemoteTelemetryService>();
+builder.Services.AddScoped<PrivateChat.Api.Features.Telemetry.ClientEventService>();
 builder.Services.AddScoped<DeviceUpdateStatusService>();
 builder.Services.AddScoped<DeviceConnectionLogService>();
 builder.Services.AddScoped<SearchService>();

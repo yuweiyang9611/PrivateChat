@@ -44,7 +44,7 @@ public sealed class Ffmpeg(IOptions<AppOptions> options, ILogger<Ffmpeg> logger)
         var (code, _, stderr) = await RunAsync(_ffmpeg,
             ["-y", "-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1", "-movflags", "+faststart", "-f", "mp4", output],
             TimeSpan.FromMinutes(10), ct);
-        if (code != 0) throw new FfmpegException($"ffmpeg 退出码 {code}: {stderr.Trim()}");
+        if (code != 0) throw new FfmpegException($"ffmpeg 退出码 {code}: {stderr.Trim()}", exitCode: code);
     }
 
     /// <summary>视频元数据（宽高、旋转、编码、时长、拍摄时间）；ffprobe 不可用或解析失败返回 null。</summary>
@@ -66,7 +66,7 @@ public sealed class Ffmpeg(IOptions<AppOptions> options, ILogger<Ffmpeg> logger)
             ["-y", "-hide_banner", "-loglevel", "error", "-ss", atSeconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", input,
              "-frames:v", "1", "-f", "image2", "-c:v", "png", outputPng],
             TimeSpan.FromMinutes(2), ct);
-        if (code != 0 || !File.Exists(outputPng)) throw new FfmpegException($"抽帧失败 {code}: {stderr.Trim()}");
+        if (code != 0 || !File.Exists(outputPng)) throw new FfmpegException($"抽帧失败 {code}: {stderr.Trim()}", exitCode: code);
     }
 
     /// <summary>转成各端都能播的 H.264 / AAC MP4，长边不超过 1280（"play-720p"），faststart 便于边下边播。</summary>
@@ -81,7 +81,7 @@ public sealed class Ffmpeg(IOptions<AppOptions> options, ILogger<Ffmpeg> logger)
              "-c:a", "aac", "-b:a", "128k", "-ac", "2",
              "-movflags", "+faststart", "-f", "mp4", output],
             TimeSpan.FromMinutes(90), ct);
-        if (code != 0) throw new FfmpegException($"视频转码失败 {code}: {stderr.Trim()}");
+        if (code != 0) throw new FfmpegException($"视频转码失败 {code}: {stderr.Trim()}", exitCode: code);
     }
 
     public async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(string exe, string[] args, TimeSpan timeout, CancellationToken ct)
@@ -89,7 +89,12 @@ public sealed class Ffmpeg(IOptions<AppOptions> options, ILogger<Ffmpeg> logger)
         var psi = new ProcessStartInfo(exe) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = new Process { StartInfo = psi };
-        p.Start();
+        try { p.Start(); }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // 找不到可执行文件：和别的失败一样走 FfmpegException，派生任务才能记成 missing 而不是让整个处理崩掉
+            throw new FfmpegException($"{Path.GetFileName(exe)} 启动失败", missing: true);
+        }
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
         var stdoutTask = p.StandardOutput.ReadToEndAsync(cts.Token);
@@ -102,11 +107,17 @@ public sealed class Ffmpeg(IOptions<AppOptions> options, ILogger<Ffmpeg> logger)
         {
             try { p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
             // 超时按普通失败处理（调用方把这一档标记为 Failed 并保存，重启后不会反复重试）；只有真正停机才继续抛取消
-            if (!ct.IsCancellationRequested) throw new FfmpegException($"{Path.GetFileName(exe)} 超时（{timeout.TotalMinutes:0} 分钟）");
+            if (!ct.IsCancellationRequested) throw new FfmpegException($"{Path.GetFileName(exe)} 超时（{timeout.TotalMinutes:0} 分钟）", timedOut: true);
             throw;
         }
         return (p.ExitCode, await stdoutTask, await stderrTask);
     }
 }
 
-public sealed class FfmpegException(string message) : Exception(message);
+/// <summary>ExitCode：ffmpeg 的退出码（没跑到退出就没有）；TimedOut：被超时杀掉的；Missing：可执行文件找不到。消息里有 ffmpeg 的输出，只进日志，别写进数据库。</summary>
+public sealed class FfmpegException(string message, int? exitCode = null, bool timedOut = false, bool missing = false) : Exception(message)
+{
+    public int? ExitCode { get; } = exitCode;
+    public bool TimedOut { get; } = timedOut;
+    public bool Missing { get; } = missing;
+}

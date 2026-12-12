@@ -106,7 +106,10 @@ public static class TelemetrySanitizer
             Clamp(n.DownlinkKbps, 10_000_000), Clamp(n.RttMs, 60_000), Events(n.Changes), Events(n.Offline)) : null,
         // 可见秒数不该比总秒数多（不信浏览器，夹一下）；页面加载次数、静默次数照计数收
         v.VisibleSeconds is { } visible ? Math.Min(Range(visible, 604_800), Count(v.Seconds)) : null, Clamp(v.PageLoads, 100_000),
-        v.Quiet is { } q ? new ViewerQuietTelemetry(Events(q.Count), Clamp(q.LongestMs, 604_800_000)) : null);
+        v.Quiet is { } q ? new ViewerQuietTelemetry(Events(q.Count), Clamp(q.LongestMs, 604_800_000)) : null,
+        // 重载原因各是页面加载次数的一部分，同一个上限
+        v.ReloadReasons is { } r ? new ViewerReloadReasons(Clamp(r.Update, 100_000), Clamp(r.StaleChunk, 100_000),
+            Clamp(r.Reauth, 100_000), Clamp(r.Other, 100_000)) : null);
 
     // ---- 连接记录（AgentConnectionLogReport，0.8.20 起）----
 
@@ -271,7 +274,7 @@ public static class TelemetrySanitizer
 
     private static readonly TelemetryStat EmptyStat = new(0, 0, 0, 0, 0, 0, 0);
 
-    private static TelemetryStat Stat(TelemetryStat? s) => s is null || s.Samples <= 0
+    internal static TelemetryStat Stat(TelemetryStat? s) => s is null || s.Samples <= 0
         ? EmptyStat
         : new TelemetryStat(s.Samples, Number(s.Mean), Number(s.Min), Number(s.P10), Number(s.P50), Number(s.P90), Number(s.Max));
 

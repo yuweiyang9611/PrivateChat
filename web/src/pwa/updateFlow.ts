@@ -1,5 +1,7 @@
 import { ref } from 'vue'
 import { isPageBusy } from './busy'
+import { markNavigation, type NavigationReason } from './navigationReason'
+import { reportClientEvent } from '@/telemetry/clientEvents'
 
 // 和 Service Worker 注册（update.ts，依赖插件的虚拟模块）分开放：这里的判断要能单独测
 
@@ -25,7 +27,8 @@ export const pageNavigation = {
   assign: (url: string): void => window.location.assign(url),
 }
 
-function reloadPage(url?: string): void {
+function reloadPage(url: string | undefined, reason: NavigationReason): void {
+  markNavigation(reason)
   if (url) pageNavigation.assign(url)
   else pageNavigation.reload()
 }
@@ -35,18 +38,22 @@ function reloadPage(url?: string): void {
  * 首次访问后一直开着的页面、iOS 主屏 App 首次启动后的会话，点了更新都不会刷新，旧代码继续跑、懒加载分片却已被删。
  * 正在通话、远程协助、录音、上传时不刷新（提示条这时本该藏着，这里再挡一次：点下去和来电可能只差一瞬），
  * 保留"有新版本"，等忙完再说。返回是否真的开始刷新。
+ * reason：这次刷新记成什么原因（遥测里分辨是用户点的更新还是旧分片自动刷的）。
  */
-export async function applyUpdate(url?: string): Promise<boolean> {
+export async function applyUpdate(url?: string, reason: NavigationReason = 'update'): Promise<boolean> {
   if (isPageBusy()) {
     needRefresh.value = true
+    if (reason === 'update') reportClientEvent('pwa', 'deferred-busy')
     return false
   }
   needRefresh.value = false
   applying = true
+  // 旧分片自动刷新另有自己的事件（stale-reload），不重复记
+  if (reason === 'update') reportClientEvent('pwa', 'applied')
   const reg = await navigator.serviceWorker?.getRegistration()
   if (!reg?.waiting) {
     // 别的窗口已经切过去了（或者根本没有 SW）：本页还是旧代码，刷新即可
-    reloadPage(url)
+    reloadPage(url, reason)
     return true
   }
   let reloading = false
@@ -59,8 +66,10 @@ export async function applyUpdate(url?: string): Promise<boolean> {
       return
     }
     reloading = true
-    reloadPage(url)
+    reloadPage(url, reason)
   })
+  // 插件在新 SW 接管时会自己 reload（不经过上面的 reloadPage），所以这里先标；要是接管时正忙没刷，15 秒后这个标记自己过期
+  markNavigation(reason)
   await updateSW?.(true)
   return true
 }

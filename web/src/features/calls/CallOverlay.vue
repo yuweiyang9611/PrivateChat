@@ -297,6 +297,10 @@ const audios = computed(() =>
 // 自动播放被拦（页面从没被点过，比如从通知直接打开）：给一个按钮
 const blocked = ref(false)
 const audioEls = ref<InstanceType<typeof CallAudio>[]>([])
+function onBlocked(): void {
+  blocked.value = true
+  calls.notePlaybackBlocked()
+}
 function unblock(): void {
   blocked.value = false
   for (const el of audioEls.value) el.resume()
@@ -308,7 +312,7 @@ const self = computed(() => session.user?.displayName ?? '')
 <template>
   <div>
     <div class="hidden">
-      <CallAudio v-for="a in audios" :key="a.key" ref="audioEls" :track="a.track" :participant-id="a.id" :source="a.source" @blocked="blocked = true" />
+      <CallAudio v-for="a in audios" :key="a.key" ref="audioEls" :track="a.track" :participant-id="a.id" :source="a.source" @blocked="onBlocked" @playing="a.source === 'voice' && calls.noteAudioPlaying()" />
     </div>
     <!-- 画中画用的画面（见 openPip） -->
     <video v-if="pipSupported" ref="pipVideo" class="pc-pip-source" autoplay playsinline muted aria-hidden="true" data-testid="call-pip-video" />

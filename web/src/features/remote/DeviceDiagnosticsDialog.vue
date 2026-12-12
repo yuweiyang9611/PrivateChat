@@ -87,6 +87,7 @@ async function copy(value: unknown): Promise<void> {
 
 /** el-table 的插槽里 row 没有类型：按这张表放进去的数据认回来 */
 const asEncoder = (row: unknown): TelemetryEncoder => row as TelemetryEncoder
+const END_MISSING_KEYS = { controller: 1, agent: 1, both: 1 }
 const asSession = (row: unknown): SessionTelemetryDto => row as SessionTelemetryDto
 
 const VENDORS: Record<number, string> = { 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x1022: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft', 0x5143: 'Qualcomm' }
@@ -165,6 +166,13 @@ function sessionDuration(s: SessionTelemetryDto): string {
   return durationText((new Date(s.endedAt).getTime() - new Date(s.startedAt).getTime()) / 1000)
 }
 
+/** 因一端缺席结束的：写明缺的是哪一端、缺了多久；别的结束方式不显示 */
+function endMissingText(s: SessionTelemetryDto): string {
+  if (s.endReason !== 'disconnected' || !s.endMissing || !(s.endMissing in END_MISSING_KEYS)) return ''
+  const who = t(`remote.diagnostics.endMissing.${s.endMissing}`)
+  return s.endAbsentMs == null ? who : t('remote.diagnostics.endMissingFor', { who, t: durationText(s.endAbsentMs / 1000) })
+}
+
 function lineText(s: SessionTelemetryDto): string {
   const src = s.agent ?? s.viewer
   if (!src) return '—'
@@ -223,7 +231,7 @@ function valueText(v: unknown): string {
 }
 
 const mediaFields = new Set(['startup', 'publisherAttempts', 'playback', 'desktop', 'connection', 'relayReconnects', 'audioSeconds',
-  'visibleSeconds', 'pageLoads', 'quiet'])
+  'visibleSeconds', 'pageLoads', 'quiet', 'reloadReasons'])
 
 function sides(s: SessionTelemetryDto): { key: string; label: string; empty: string; fields: { key: string; value: string }[] }[] {
   const fields = (o: object | null) => Object.entries(o ?? {})
@@ -386,6 +394,7 @@ function sides(s: SessionTelemetryDto): { key: string; label: string; empty: str
                   :data-browser="row.viewer?.browser ?? ''" :data-freezes="row.viewer?.freezes ?? ''" :data-encoder="row.agent?.encoder ?? ''"
                 >{{ formatWhen(row.startedAt) }}</span>
                 <div class="text-xs" style="color: var(--pc-text-muted)">{{ sessionDuration(asSession(row)) }}</div>
+                <div v-if="endMissingText(asSession(row))" class="text-xs" style="color: var(--pc-text-muted)" data-testid="diagnostics-end-missing">{{ endMissingText(asSession(row)) }}</div>
               </template>
             </el-table-column>
             <el-table-column :label="t('remote.diagnostics.who')" min-width="110">

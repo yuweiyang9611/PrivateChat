@@ -11,6 +11,8 @@ import { defineConfig } from 'vite'
 const API = 'http://localhost:8080'
 
 export default defineConfig({
+  // 构建时刻（UTC，yyyyMMddHHmm）当作网页的版本号，遥测里用（src/telemetry/build.ts）；容器里构建时没有 git，所以不用提交号
+  define: { __APP_BUILD__: JSON.stringify(new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')) },
   plugins: [
     vue(),
     tailwindcss(),

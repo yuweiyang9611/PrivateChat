@@ -1,4 +1,5 @@
 import type { TelemetryStat, ViewerLinesTelemetry, ViewerNetworkTelemetry, ViewerPlaybackTelemetry, ViewerSessionTelemetry } from './telemetry'
+import { previousNavigation } from '@/pwa/navigationReason'
 import type { FastPlaybackDelta } from './playbackCounters'
 import type { ViewerStartupTelemetry } from './telemetry'
 import { ViewerStartup } from './viewerStartup'
@@ -181,6 +182,7 @@ interface SavedTelemetry {
   playback?: SavedPlayback
   visibleMs?: number
   pageLoads?: number
+  reloads?: { update: number; staleChunk: number; reauth: number; other: number }
   quiet?: { count: number; longestMs: number }
   v: 1
   decodedFps: SavedSeries
@@ -352,6 +354,8 @@ export class ViewerTelemetry {
   private visibleMs = 0
   /** 这个标签页为这次远程加载了几次：新开的是 1，刷新后从 sessionStorage 接着记时加一 */
   private pageLoads = 1
+  /** pageLoads 里每次重新加载（不含第一次）的原因：我们自己发起的按原因记，别的（用户刷新、浏览器恢复）记 other */
+  private reloads = { update: 0, staleChunk: 0, reauth: 0, other: 0 }
   /** 标准线路上对方连续 QUIET_MS 以上没发来任何帧：几次、最长一次 */
   private quietCount = 0
   private quietLongestMs = 0
@@ -584,6 +588,7 @@ export class ViewerTelemetry {
       realtimeSeconds: Math.round(realtimeMs / 1000),
       visibleSeconds: Math.round(visibleMs / 1000),
       pageLoads: this.pageLoads,
+      reloadReasons: { ...this.reloads },
       quiet: { count: this.quietCount, longestMs: Math.round(this.quietLongestMs) },
       decodedFps: this.decodedFps.stat(),
       freezes,
@@ -626,6 +631,7 @@ export class ViewerTelemetry {
       totalMs: this.totalMs,
       visibleMs: this.visibleMs,
       pageLoads: this.pageLoads,
+      reloads: { ...this.reloads },
       quiet: { count: this.quietCount, longestMs: this.quietLongestMs },
       relayMs: this.relayMs,
       realtimeMs: this.realtimeMs,
@@ -685,6 +691,13 @@ export class ViewerTelemetry {
     t.visibleMs = Math.min(t.totalMs, Math.max(0, num(o.visibleMs)))
     // 存的是上一次加载为止的次数（老版本存的没有这一项，那时至少加载过一次）；这一次是接着刷新回来的，再加一
     t.pageLoads = Math.min(100_000, Math.max(1, count(o.pageLoads))) + 1
+    t.reloads = { update: count(o.reloads?.update), staleChunk: count(o.reloads?.staleChunk), reauth: count(o.reloads?.reauth), other: count(o.reloads?.other) }
+    // 这次加载是怎么来的：我们自己发起的有记号，没有就是别的原因（用户自己刷新、浏览器恢复）
+    const why = previousNavigation()
+    if (why === 'update') t.reloads.update++
+    else if (why === 'stale-chunk') t.reloads.staleChunk++
+    else if (why === 'reauth') t.reloads.reauth++
+    else t.reloads.other++
     t.quietCount = count(o.quiet?.count)
     t.quietLongestMs = Math.max(0, num(o.quiet?.longestMs))
     t.relayMs = Math.max(0, num(o.relayMs))

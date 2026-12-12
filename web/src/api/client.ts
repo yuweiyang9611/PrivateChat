@@ -1,6 +1,7 @@
 import createClient, { type Middleware } from 'openapi-fetch'
 import type { components, paths } from './schema'
 import { isOnline } from '@/net/online'
+import { markNavigation } from '@/pwa/navigationReason'
 
 export type UserDto = components['schemas']['UserDto']
 export type ConversationDto = components['schemas']['ConversationDto']
@@ -24,6 +25,7 @@ export function reauthenticate(): boolean {
     // 隐私模式下 sessionStorage 不可用，照样跳
   }
   const back = window.location.pathname + window.location.search + window.location.hash
+  markNavigation('reauth')
   window.location.assign(`/api/auth/reauth?returnUrl=${encodeURIComponent(back)}`)
   return true
 }

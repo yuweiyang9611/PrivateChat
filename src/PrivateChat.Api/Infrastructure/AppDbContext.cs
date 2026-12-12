@@ -35,12 +35,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<CallSession> CallSessions => Set<CallSession>();
     public DbSet<CallParticipant> CallParticipants => Set<CallParticipant>();
     public DbSet<CallTrack> CallTracks => Set<CallTrack>();
+    public DbSet<CallParticipantArchive> CallParticipantArchive => Set<CallParticipantArchive>();
 
     public DbSet<RemoteSession> RemoteSessions => Set<RemoteSession>();
     public DbSet<DeviceTelemetry> DeviceTelemetry => Set<DeviceTelemetry>();
     public DbSet<DeviceUpdateStatus> DeviceUpdateStatuses => Set<DeviceUpdateStatus>();
     public DbSet<RemoteSessionTelemetry> RemoteSessionTelemetry => Set<RemoteSessionTelemetry>();
     public DbSet<DeviceConnectionEvent> DeviceConnectionEvents => Set<DeviceConnectionEvent>();
+    public DbSet<ClientEvent> ClientEvents => Set<ClientEvent>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<Job> Jobs => Set<Job>();
 
@@ -153,12 +155,22 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => x.RoomSlug).IsUnique();
             e.HasIndex(x => x.StartedAt);
             e.HasMany(x => x.Participants).WithOne().HasForeignKey(x => x.CallId);
+            e.Property(x => x.Diagnostics).HasColumnType("jsonb");
         });
         b.Entity<CallParticipant>(e =>
         {
             e.HasIndex(x => new { x.CallId, x.UserId });
             e.HasMany(x => x.Tracks).WithOne().HasForeignKey(x => x.ParticipantId);
             e.Property(x => x.Telemetry).HasColumnType("jsonb");
+        });
+        // 客厅里删掉的参与者行的遥测（CallService.PruneRoomHistoryAsync 用 SQL 写这张表，表名、列名别改）
+        b.Entity<CallParticipantArchive>(e =>
+        {
+            e.ToTable("call_participant_archive");
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.HasIndex(x => new { x.CallId, x.JoinedAt });
+            e.Property(x => x.Telemetry).HasColumnType("jsonb");
+            e.HasOne<CallSession>().WithMany().HasForeignKey(x => x.CallId).OnDelete(DeleteBehavior.Cascade);
         });
 
         b.Entity<RemoteSession>(e =>
@@ -189,6 +201,17 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             e.HasIndex(x => new { x.DeviceId, x.At });
             e.HasOne<Device>().WithMany().HasForeignKey(x => x.DeviceId).OnDelete(DeleteBehavior.Cascade);
+        });
+        // 页面事件：一天一个（用户、版本、浏览器、代码）一行，upsert 靠这个唯一索引；按 last_at 清理和倒序查
+        b.Entity<ClientEvent>(e =>
+        {
+            e.HasIndex(x => new { x.UserId, x.Day, x.Build, x.Browser, x.Code }).IsUnique();
+            e.HasIndex(x => x.LastAt);
+            e.Property(x => x.Build).HasMaxLength(16);
+            e.Property(x => x.Browser).HasMaxLength(64);
+            e.Property(x => x.Platform).HasMaxLength(64);
+            e.Property(x => x.Code).HasMaxLength(120);
+            e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<RemoteSessionTelemetry>(e =>
         {

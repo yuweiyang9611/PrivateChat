@@ -5,6 +5,7 @@ import { callsApi, type CallConfigDto, type CallDto, type CallType, type Partici
 import { callFailureKey, createCallController, logCall, type CallNotice, type CurrentCall, type RemoteMedia } from '@/features/calls/CallController'
 import { callsSupported } from '@/features/calls/rtc/media'
 import type { TrackKind } from '@/features/calls/rtc/RealtimeSession'
+import type { CallEntry } from '@/features/calls/telemetry'
 import { useConversationsStore } from './conversations'
 import { useDriveUploadsStore } from './driveUploads'
 import { useSessionStore } from './session'
@@ -45,6 +46,8 @@ export const useCallsStore = defineStore('calls', () => {
   let noticeSeq = 0
   /** 已经拒接 / 忽略过的来电，重连刷新时不再响 */
   const dismissed = new Set<string>()
+  /** 点通知正文打开、正在来电窗里响的那通（遥测：接听时记成 notification 而不是 dialog） */
+  let ringingFromNotification: string | null = null
   const me = (): string | undefined => useSessionStore().user?.id
   let identityRevision = 0
   /** refresh 的先后：每次发出 +1；appliedRefresh 是已经用上的那一次 */
@@ -106,6 +109,7 @@ export const useCallsStore = defineStore('calls', () => {
     calls.value = {}
     clearIncoming()
     dismissed.clear()
+    ringingFromNotification = null
     // 换账号 / 退出登录带来的收场：不是用户点的挂断，遥测里别记成 hangup
     controller.finish(undefined, 'dispose')
     entering.value = starting.value = false
@@ -344,7 +348,8 @@ export const useCallsStore = defineStore('calls', () => {
     if (identity !== identityRevision) return false
     const { call, created } = started
     applyChange(list => { list[call.id] = call })
-    const ok = await enter(call.id, call.type !== 'Audio')
+    // 会话里已经有一通进行中的、我只是加入：不算主叫（枚举里没有“加入”，记 null）
+    const ok = await enter(call.id, call.type !== 'Audio', created ? 'caller' : call.roomSlug ? 'room' : null)
     // 这次新建的通话自己却没能进去（没有麦克风、加入失败）：取消掉，别让对方空响、接起来是一通没人的电话
     if (!ok && identity === identityRevision && created && current.value?.callId !== call.id) {
       logCall('发起后自己没能进入，取消这通通话')
@@ -377,13 +382,14 @@ export const useCallsStore = defineStore('calls', () => {
   function accept(): Promise<boolean> {
     const c = incoming.value
     if (!c) return Promise.resolve(false)
-    return enter(c.id, c.type !== 'Audio')
+    return enter(c.id, c.type !== 'Audio', ringingFromNotification === c.id ? 'notification' : 'dialog')
   }
 
   /** 进客厅或加入进行中的通话 */
   function join(callId: string): Promise<boolean> {
     const c = calls.value[callId]
-    return enter(callId, c ? c.type !== 'Audio' : true)
+    // 聊天页 / 通话页上“加入通话”加入别人进行中的通话：枚举里没有对应的，记 null
+    return enter(callId, c ? c.type !== 'Audio' : true, c?.roomSlug ? 'room' : null)
   }
 
   function decline(callId?: string): void {
@@ -413,9 +419,10 @@ export const useCallsStore = defineStore('calls', () => {
     applyChange(list => { list[c.id] = c })
     if (action === 'answer') {
       dismissed.delete(c.id)
-      await enter(c.id, c.type !== 'Audio')
-    } else if (shouldRing(c) && !incomingId.value) {
-      ring(c)
+      await enter(c.id, c.type !== 'Audio', 'notification-answer')
+    } else {
+      if (shouldRing(c) && !incomingId.value) ring(c)
+      if (incomingId.value === c.id) ringingFromNotification = c.id
     }
   }
 
@@ -432,7 +439,7 @@ export const useCallsStore = defineStore('calls', () => {
     return true
   }
 
-  async function enter(callId: string, video: boolean): Promise<boolean> {
+  async function enter(callId: string, video: boolean, entry: CallEntry | null = null): Promise<boolean> {
     if (!ensureUsable() || entering.value) return false
     if (current.value?.callId === callId) {
       current.value.minimized = false
@@ -446,7 +453,7 @@ export const useCallsStore = defineStore('calls', () => {
       if (current.value) await hangup()
       if (identity !== identityRevision) return false
       if (incomingId.value === callId) controller.stopRingtone()
-      const entered = await controller.enter(callId, video)
+      const entered = await controller.enter(callId, video, entry)
       return identity === identityRevision && entered
     } finally {
       if (identity === identityRevision) entering.value = false
@@ -475,5 +482,6 @@ export const useCallsStore = defineStore('calls', () => {
     onIncomingCall, onCallUpdated, onParticipantJoined, onParticipantLeft, onParticipantUpdated, onTrackPublished, onTrackUnpublished, onCallDeclined,
     startCall, callMember, accept, join, decline, openFromLink, hangup,
     toggleMic: controller.toggleMic, toggleCam: controller.toggleCam, flipCamera: controller.flipCamera, toggleScreen: controller.toggleScreen, setMinimized,
+    noteAudioPlaying: controller.audioPlaying, notePlaybackBlocked: controller.playbackBlocked,
   }
 })

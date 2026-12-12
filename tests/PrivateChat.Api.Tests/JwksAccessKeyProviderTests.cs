@@ -28,12 +28,13 @@ public sealed class JwksAccessKeyProviderTests
         private int _calls;
         public int Calls => Volatile.Read(ref _calls);
         public Func<HttpResponseMessage> Respond { get; set; } = () => throw new HttpRequestException("未设置");
+        public Task ResponseReady { get; set; } = Task.CompletedTask;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Interlocked.Increment(ref _calls);
-            try { return Task.FromResult(Respond()); }
-            catch (Exception ex) { return Task.FromException<HttpResponseMessage>(ex); }
+            await ResponseReady.WaitAsync(ct);
+            return Respond();
         }
     }
 
@@ -120,20 +121,27 @@ public sealed class JwksAccessKeyProviderTests
     public async Task After_fresh_window_returns_old_keys_and_triggers_exactly_one_background_refresh()
     {
         var (p, h, t) = Make(Jwks(NewKey("k1")));
-        var first = await p.GetKeysAsync();
+        await p.GetKeysAsync();
         t.Advance(TimeSpan.FromMinutes(31));
-        var newKey = NewKey("k2");
-        h.Respond = () => Ok(Jwks(newKey));
+        var nextKeys = Jwks(NewKey("k2"));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.ResponseReady = release.Task;
+        h.Respond = () => Ok(nextKeys);
 
-        // 并发多个请求：都立刻拿到旧钥匙，只发一个刷新
-        var results = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => p.GetKeysAsync()));
-        Assert.All(results, r => Assert.Equal("k1", r.Single().KeyId));
-        await WaitUntilAsync(() => h.Calls >= 2);
-        await Task.Delay(100);
-        Assert.Equal(2, h.Calls);
+        // 明确让刷新保持在途，验证所有读取都能立刻拿到旧钥匙。
+        try
+        {
+            var results = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => p.GetKeysAsync())).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(results, r => Assert.Equal("k1", r.Single().KeyId));
+            await WaitUntilAsync(() => h.Calls >= 2);
+            Assert.Equal(2, h.Calls);
+        }
+        finally { release.TrySetResult(); }
 
-        var after = await p.GetKeysAsync();
-        Assert.Equal("k2", after.Single().KeyId);
+        // 请求发出和新钥匙写入缓存有时间差，只等到缓存真正更新。
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while ((await p.GetKeysAsync(timeout.Token)).Single().KeyId != "k2")
+            await Task.Delay(10, timeout.Token);
         Assert.Equal(2, h.Calls);
     }
 

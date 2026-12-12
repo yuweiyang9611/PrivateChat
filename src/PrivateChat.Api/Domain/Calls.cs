@@ -35,7 +35,29 @@ public class CallSession
     public long EgressBytesEstimate { get; set; }
     /// <summary>已拒绝响铃的成员。通话仍可主动加入，刷新页面或切换设备时沿用拒接结果。</summary>
     public List<Guid> DeclinedUserIds { get; set; } = [];
+    /// <summary>
+    /// 服务器这边的诊断（jsonb，CallDiagnostics）：目前只有响铃推送发得怎么样（ringPush）。
+    /// 后台推送发完后用单条 UPDATE 只写这一列，不经实体保存，所以不会和通话状态的保存互相盖掉。
+    /// </summary>
+    public string? Diagnostics { get; set; }
     public List<CallParticipant> Participants { get; set; } = [];
+}
+
+/// <summary>
+/// 客厅里离开超过一小时的参与者行会被删掉（见 CallService.PruneRoomHistoryAsync），删之前把带遥测的搬到这里，
+/// 和普通通话的遥测一样留 90 天。只给管理员的诊断读，通话逻辑一概不看这张表——客厅的进出规则因此一点不变。
+/// </summary>
+public class CallParticipantArchive
+{
+    /// <summary>原来那一行参与者的 Id（重连链靠 ReplacesId 指它）。</summary>
+    public Guid Id { get; set; }
+    public Guid CallId { get; set; }
+    public Guid UserId { get; set; }
+    public Guid? ReplacesId { get; set; }
+    public DateTimeOffset JoinedAt { get; set; }
+    public DateTimeOffset? LeftAt { get; set; }
+    /// <summary>同 CallParticipant.Telemetry。</summary>
+    public string? Telemetry { get; set; }
 }
 
 public class CallParticipant
@@ -59,7 +81,7 @@ public class CallParticipant
     public DateTimeOffset? LeftAt { get; set; }
     /// <summary>管理员清场前的旧席位，只能由用户主动加入客厅取得新席位。</summary>
     public bool RoomCleared { get; set; }
-    /// <summary>重连遥测（jsonb，CallTelemetryDocument）：网页报的累计 + 服务器记的离开。排障时直接查库看，接口不往外给。</summary>
+    /// <summary>通话遥测（jsonb，CallTelemetryDocument）：网页报的累计 + 服务器记的离开。只有管理员的诊断接口往外给；加入满 90 天置空。</summary>
     public string? Telemetry { get; set; }
     public List<CallTrack> Tracks { get; set; } = [];
 }

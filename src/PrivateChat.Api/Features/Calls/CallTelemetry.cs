@@ -1,5 +1,8 @@
 using System.Text.Json;
+using PrivateChat.Api.Features.Notifications;
+using PrivateChat.Api.Features.Remote;
 using PrivateChat.Contracts.Calls;
+using PrivateChat.Contracts.Remote;
 
 namespace PrivateChat.Api.Features.Calls;
 
@@ -49,8 +52,88 @@ public static class CallTelemetrySanitizer
             reasons,
             events,
             Math.Clamp(r.PullRetries, 0, MaxCount),
-            r.Leave is not null && CallTelemetryCodes.LeaveModes.Contains(r.Leave) ? r.Leave : null);
+            Code(r.Leave, CallTelemetryCodes.LeaveModes),
+            r.Env is { } env ? Env(env) : null,
+            r.Startup is { } s ? Startup(s) : null,
+            r.Path is { } p ? Path(p) : null,
+            r.Audio is { } a ? Audio(a) : null,
+            r.Video is { } v ? Video(v) : null,
+            r.Screen is { } sc ? Video(sc) : null,
+            r.Capture is { } c ? Capture(c) : null,
+            r.Playback is { } pb ? new CallPlaybackTelemetry(Count(pb.Blocked)) : null,
+            r.Page is { } pg ? Page(pg) : null);
     }
+
+    // ---- 第二批的几块：枚举只收白名单（不认得的当空），数字夹到范围内，统计复用远程协助的清理 ----
+
+    private const int MaxBrowser = 64;
+    private const int MaxBuild = 32;
+    private const double MaxPermille = 1000;
+    private const double MaxFps = 1000;
+    private const double MaxPixels = 16384;
+
+    private static CallTelemetryEnv Env(CallTelemetryEnv e) => new(
+        TextOrNull(e.Browser, MaxBrowser), TextOrNull(e.Platform, MaxBrowser), Build(e.Build), e.Standalone);
+
+    /// <summary>构建号只该是 yyyyMMddHHmm 或 dev 这种：别的字符一律当空，免得被拿来夹带别的东西。</summary>
+    private static string? Build(string? b)
+        => b is { Length: > 0 and <= MaxBuild } && b.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '.' or '_') ? b : null;
+
+    private static string? TextOrNull(string? s, int max)
+        => s is null ? null : TelemetrySanitizer.Text(s, max) is { Length: > 0 } t ? t : null;
+
+    private static CallStartupTelemetry Startup(CallStartupTelemetry s) => new(
+        Code(s.Entry, CallTelemetryCodes.Entries),
+        Ms(s.MicMs), Ms(s.JoinMs), Ms(s.PublishMs), Ms(s.PubConnectedMs), Ms(s.SubConnectedMs),
+        Ms(s.FirstRemoteTrackMs), Ms(s.FirstAudioPacketMs), Ms(s.FirstAudioPlayingMs), Ms(s.RingMs));
+
+    private static CallPathTelemetry Path(CallPathTelemetry p) => new(
+        p.Pub is { } pub ? Candidate(pub) : null,
+        p.Sub is { } sub ? Candidate(sub) : null,
+        Stat(p.RttMs, MaxMs),
+        p.Disconnects is { } d ? new CallDisconnectTelemetry(Count(d.Count), Count(d.Recovered), Count(d.WithMedia), Ms(d.LongestMs) ?? 0) : null);
+
+    private static CallCandidateTelemetry Candidate(CallCandidateTelemetry c) => new(
+        Code(c.LocalType, CallTelemetryCodes.CandidateTypes), Code(c.Protocol, CallTelemetryCodes.Protocols), Code(c.RelayProtocol, CallTelemetryCodes.RelayProtocols));
+
+    private static CallAudioTelemetry Audio(CallAudioTelemetry a) => new(
+        Math.Clamp(a.Seconds, 0, MaxSeconds),
+        Stat(a.LossPermille, MaxPermille), Stat(a.ConcealPermille, MaxPermille), Stat(a.JitterBufferMs, MaxMs),
+        a.ConcealmentEvents is { } ce ? Count(ce) : null,
+        Count(a.Outages), Ms(a.OutageMsTotal) ?? 0, Ms(a.LongestOutageMs) ?? 0);
+
+    private static CallVideoTelemetry Video(CallVideoTelemetry v) => new(
+        Math.Clamp(v.ReceiveSeconds, 0, MaxSeconds), Stat(v.Fps, MaxFps), Stat(v.Height, MaxPixels),
+        v.Freezes is { } f ? Count(f) : null, Ms(v.FreezeMs),
+        Math.Clamp(v.SendSeconds, 0, MaxSeconds), Stat(v.SentFps, MaxFps), Stat(v.SentHeight, MaxPixels),
+        Seconds(v.LimitedByBandwidthSeconds), Seconds(v.LimitedByCpuSeconds),
+        v.ResolutionChanges is { } rc ? Count(rc) : null);
+
+    private static CallCaptureTelemetry Capture(CallCaptureTelemetry c) => new(
+        c.MicEverHadEnergy, Ms(c.MicSilentLongestMs),
+        Count(c.MicEnded), Count(c.MicRecovered), Count(c.MicRecoverFailed), Count(c.CamEnded), Count(c.CamFailed));
+
+    private static CallPageTelemetry Page(CallPageTelemetry p) => new(
+        Math.Clamp(p.HiddenSeconds, 0, MaxSeconds), Count(p.HiddenCount), Count(p.FrozenCount), Count(p.MutedWhileHiddenCount),
+        Count(p.HeartbeatFailed), Ms(p.MaxHeartbeatGapMs) ?? 0);
+
+    /// <summary>
+    /// 统计：没有样本的当空（不留一份全是 0 的冒充"测到了 0"），其余交给远程协助那边的清理（非有限值当 0、不小于 0、留 3 位），
+    /// 再按这个量的合理上限夹一次（千分比不过 1000）。
+    /// </summary>
+    private static TelemetryStat? Stat(TelemetryStat? s, double max)
+    {
+        if (s is null || s.Samples <= 0) return null;
+        var c = TelemetrySanitizer.Stat(s);
+        return new TelemetryStat(Math.Min(c.Samples, MaxCount),
+            Math.Min(c.Mean, max), Math.Min(c.Min, max), Math.Min(c.P10, max), Math.Min(c.P50, max), Math.Min(c.P90, max), Math.Min(c.Max, max));
+    }
+
+    private static string? Code(string? code, IReadOnlySet<string> allowed) => code is not null && allowed.Contains(code) ? code : null;
+
+    private static int Count(int n) => Math.Clamp(n, 0, MaxCount);
+
+    private static int? Seconds(int? s) => s is >= 0 ? Math.Min(s.Value, MaxSeconds) : null;
 
     private static CallRebuildEvent Event(CallRebuildEvent e) => new(
         Reason(e.Reason),
@@ -68,6 +151,31 @@ public static class CallTelemetrySanitizer
 
     /// <summary>leave 接口的 via：只收认得的，别的当空（它只进遥测，不影响离开本身）。</summary>
     public static string? Via(string? via) => via is "unload" ? via : null;
+}
+
+/// <summary>call_sessions.diagnostics（jsonb）：服务器这边对整通通话的诊断。目前只有响铃推送的结果。</summary>
+public sealed record CallDiagnostics(PushDeliverySummary? RingPush);
+
+/// <summary>读写 call_sessions.diagnostics。读不出来当空的。</summary>
+public static class CallDiagnosticsStore
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    /// <summary>ringPush 那一块的 JSON（由 SQL 并进 diagnostics，别的键不动）。</summary>
+    public static string Serialize(PushDeliverySummary summary) => JsonSerializer.Serialize(summary, Json);
+
+    public static CallDiagnostics Read(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return new CallDiagnostics(null);
+        try
+        {
+            return JsonSerializer.Deserialize<CallDiagnostics>(json, Json) ?? new CallDiagnostics(null);
+        }
+        catch (JsonException)
+        {
+            return new CallDiagnostics(null);
+        }
+    }
 }
 
 /// <summary>读写 call_participants.telemetry。读不出来（旧数据、手改坏了）当空的，不让遥测影响通话。</summary>
@@ -90,7 +198,14 @@ public static class CallTelemetryStore
 
     /// <summary>换上网页报来的这份（已清理），服务器记的离开保留。</summary>
     public static string WithClient(string? existing, CallTelemetryReport clean, DateTimeOffset now)
-        => JsonSerializer.Serialize(Read(existing) with { Client = clean, ReportedAt = now }, Json);
+    {
+        var doc = Read(existing);
+        // 定时汇总可能比离开时的 keepalive 请求晚到。同一秒内优先保留带离开原因的报告。
+        if (doc.Client is { } previous && (previous.Seconds > clean.Seconds ||
+            (previous.Seconds == clean.Seconds && previous.Leave is not null && clean.Leave is null)))
+            return existing!;
+        return JsonSerializer.Serialize(doc with { Client = clean, ReportedAt = now }, Json);
+    }
 
     /// <summary>记下服务器这边的离开，网页报的保留。同一行只记第一次（离开只会发生一次）。</summary>
     public static string WithServerLeave(string? existing, string reason, string? via, DateTimeOffset now)
@@ -105,4 +220,19 @@ public static class CallTelemetryStore
         => r.Reasons is { Count: > 0 } reasons
             ? string.Join(", ", reasons.OrderByDescending(x => x.Value).ThenBy(x => x.Key, StringComparer.Ordinal).Select(x => $"{x.Key}×{x.Value}"))
             : "无";
+
+    /// <summary>
+    /// 日志里的质量摘要：收到的声音丢包 / 丢包补偿的 p90（千分比）、断流次数和最长一次、是否经 TURN 中转、第一次出声耗时。
+    /// 网页没报的块写"-"（旧网页、还没测到），不写 0。
+    /// </summary>
+    public static string QualitySummary(CallTelemetryReport r)
+    {
+        static string P90(TelemetryStat? s) => s is null ? "-" : $"{s.P90:0.#}‰";
+        var audio = r.Audio;
+        var outages = audio is null ? "-" : $"{audio.Outages} 次 / 最长 {audio.LongestOutageMs} ms";
+        var types = new[] { r.Path?.Pub?.LocalType, r.Path?.Sub?.LocalType };
+        var relay = types.All(t => t is null) ? "-" : types.Contains("relay") ? "是" : "否";
+        var firstSound = r.Startup?.FirstAudioPlayingMs is { } ms ? $"{ms} ms" : "-";
+        return $"收音丢包 p90 {P90(audio?.LossPermille)}，丢包补偿 p90 {P90(audio?.ConcealPermille)}，断流 {outages}，经中转 {relay}，第一次出声 {firstSound}";
+    }
 }

@@ -198,6 +198,8 @@ public partial class RemoteTelemetryTests
         Assert.All(offline, e => Assert.Null(e.Code));
         Assert.All(offline, e => Assert.Equal("0.8.6", e.AgentVersion));
         Assert.All(events, e => Assert.Equal(e.At, e.ReceivedAt));
+        // 传输方式：测试里的 hub 客户端只用长轮询
+        Assert.All(events, e => Assert.Equal("LongPolling", e.Transport));
     }
 
     [PgFact]

@@ -247,6 +247,45 @@ namespace PrivateChat.Api.Migrations
                     b.ToTable("call_participants", (string)null);
                 });
 
+            modelBuilder.Entity("PrivateChat.Api.Domain.CallParticipantArchive", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("CallId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("call_id");
+
+                    b.Property<DateTimeOffset>("JoinedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("joined_at");
+
+                    b.Property<DateTimeOffset?>("LeftAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("left_at");
+
+                    b.Property<Guid?>("ReplacesId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("replaces_id");
+
+                    b.Property<string>("Telemetry")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("telemetry");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_call_participant_archive");
+
+                    b.HasIndex("CallId", "JoinedAt")
+                        .HasDatabaseName("ix_call_participant_archive_call_id_joined_at");
+
+                    b.ToTable("call_participant_archive", (string)null);
+                });
+
             modelBuilder.Entity("PrivateChat.Api.Domain.CallSession", b =>
                 {
                     b.Property<Guid>("Id")
@@ -268,6 +307,10 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("uuid[]")
                         .HasColumnName("declined_user_ids")
                         .HasDefaultValueSql("'{}'");
+
+                    b.Property<string>("Diagnostics")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("diagnostics");
 
                     b.Property<long>("EgressBytesEstimate")
                         .HasColumnType("bigint")
@@ -364,6 +407,72 @@ namespace PrivateChat.Api.Migrations
                         .HasDatabaseName("ix_call_tracks_participant_id");
 
                     b.ToTable("call_tracks", (string)null);
+                });
+
+            modelBuilder.Entity("PrivateChat.Api.Domain.ClientEvent", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("Browser")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("browser");
+
+                    b.Property<string>("Build")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("build");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("code");
+
+                    b.Property<int>("Count")
+                        .HasColumnType("integer")
+                        .HasColumnName("count");
+
+                    b.Property<DateOnly>("Day")
+                        .HasColumnType("date")
+                        .HasColumnName("day");
+
+                    b.Property<DateTimeOffset>("FirstAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("first_at");
+
+                    b.Property<DateTimeOffset>("LastAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_at");
+
+                    b.Property<string>("Platform")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("platform");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_client_events");
+
+                    b.HasIndex("LastAt")
+                        .HasDatabaseName("ix_client_events_last_at");
+
+                    b.HasIndex("UserId", "Day", "Build", "Browser", "Code")
+                        .IsUnique()
+                        .HasDatabaseName("ix_client_events_user_id_day_build_browser_code");
+
+                    b.ToTable("client_events", (string)null);
                 });
 
             modelBuilder.Entity("PrivateChat.Api.Domain.Comment", b =>
@@ -1434,6 +1543,14 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("controller_user_id");
 
+                    b.Property<int?>("EndAbsentMs")
+                        .HasColumnType("integer")
+                        .HasColumnName("end_absent_ms");
+
+                    b.Property<string>("EndMissing")
+                        .HasColumnType("text")
+                        .HasColumnName("end_missing");
+
                     b.Property<string>("EndReason")
                         .HasColumnType("text")
                         .HasColumnName("end_reason");
@@ -1650,6 +1767,16 @@ namespace PrivateChat.Api.Migrations
                         .HasConstraintName("fk_call_participants_call_sessions_call_id");
                 });
 
+            modelBuilder.Entity("PrivateChat.Api.Domain.CallParticipantArchive", b =>
+                {
+                    b.HasOne("PrivateChat.Api.Domain.CallSession", null)
+                        .WithMany()
+                        .HasForeignKey("CallId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_call_participant_archive_call_sessions_call_id");
+                });
+
             modelBuilder.Entity("PrivateChat.Api.Domain.CallTrack", b =>
                 {
                     b.HasOne("PrivateChat.Api.Domain.CallParticipant", null)
@@ -1658,6 +1785,16 @@ namespace PrivateChat.Api.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_call_tracks_call_participants_participant_id");
+                });
+
+            modelBuilder.Entity("PrivateChat.Api.Domain.ClientEvent", b =>
+                {
+                    b.HasOne("PrivateChat.Api.Domain.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_client_events_users_user_id");
                 });
 
             modelBuilder.Entity("PrivateChat.Api.Domain.ConversationMember", b =>

@@ -256,7 +256,8 @@ public partial class RemoteTelemetryTests
             Desktop = new(2, 1500, ["Unknown（2 次）"], 8, 0), RelayReconnects = 1, AudioSeconds = 41, Kex = "X25519",
             Startup = new(3000, 2100, "realtime", [viewerAttempt]),
             Playback = new(120, 3, 2, 5, TelemetrySamples.Stat(4), null, null),
-            VisibleSeconds = 50, PageLoads = 2, Quiet = new(1, 7_200)
+            VisibleSeconds = 50, PageLoads = 2, Quiet = new(1, 7_200),
+            ReloadReasons = new(1, 0, 1, 0)
         };
         Assert.Equal(HttpStatusCode.NoContent, (await PutAgentAsync(agent.Http, session.Id, agentReport)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await PostViewerAsync(x.Admin, session.Id, viewerReport)).StatusCode);
@@ -287,6 +288,7 @@ public partial class RemoteTelemetryTests
         Assert.Equal(3000, seen.Viewer.Startup.RequestToFirstFrameMs);
         Assert.Equal(3, seen.Viewer.Playback!.FastFramesDropped);
         Assert.Equal((50, 2, new ViewerQuietTelemetry(1, 7_200)), (seen.Viewer.VisibleSeconds, seen.Viewer.PageLoads, seen.Viewer.Quiet));
+        Assert.Equal(new ViewerReloadReasons(1, 0, 1, 0), seen.Viewer.ReloadReasons);
         Assert.Equal((60, "Edge 131"), (seen.Agent!.VideoSeconds, seen.Viewer!.Browser));
         Assert.Empty((await DiagnosticsAsync(x.Admin, other.DeviceId)).Sessions);
 
@@ -670,6 +672,19 @@ public class TelemetrySanitizerTests
         Assert.Equal((60, 100_000, new ViewerQuietTelemetry(0, 604_800_000)), (bad.VisibleSeconds, bad.PageLoads, bad.Quiet));
         var negative = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { VisibleSeconds = -5, PageLoads = -1, Quiet = new() });
         Assert.Equal((0, 0, new ViewerQuietTelemetry()), (negative.VisibleSeconds, negative.PageLoads, negative.Quiet));
+    }
+
+    [Fact]
+    public void Viewer_reload_reasons_are_optional_and_clamped()
+    {
+        Assert.Null(TelemetrySanitizer.Viewer(JsonSerializer.Deserialize<ViewerSessionTelemetry>("{}")!).ReloadReasons);
+
+        var ok = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { ReloadReasons = new(2, 1, 0, 3) });
+        Assert.Equal(new ViewerReloadReasons(2, 1, 0, 3), ok.ReloadReasons);
+
+        // 负数当 0、太大的夹住、缺的照样是 null
+        var bad = TelemetrySanitizer.Viewer(TelemetrySamples.Viewer() with { ReloadReasons = new(-4, int.MaxValue, null, 7) });
+        Assert.Equal(new ViewerReloadReasons(0, 100_000, null, 7), bad.ReloadReasons);
     }
 
     [Fact]

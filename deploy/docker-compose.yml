@@ -40,6 +40,7 @@ services:
       App__AdminEmail: ${ADMIN_EMAIL}            # 该邮箱登录后自动成为管理员
       App__AdminPassword: ${ADMIN_PASSWORD:-}    # 可选：局域网 8080 直连时的管理员密码
       App__DataRoot: /data                       # keys（首次自动生成）、blobs、derived、tus
+      App__LogDir: /data/logs                    # 服务器日志另写一份到数据卷（按天滚动、留 14 天），重建容器不丢
       CloudflareAccess__TeamDomain: https://${CF_ACCESS_TEAM}.cloudflareaccess.com
       CloudflareAccess__Audience: ${CF_ACCESS_AUD}
       CloudflareRealtime__AppId: ${CF_REALTIME_APP_ID}           # Realtime → SFU 应用

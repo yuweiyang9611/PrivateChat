@@ -253,6 +253,8 @@ export interface ViewerSessionTelemetry {
   pageLoads?: number | null
   /** 标准线路上对方电脑连续 5 秒以上什么都没发过来的次数、最长一次。2026-12-12 起 */
   quiet?: ViewerQuietTelemetry | null
+  /** pageLoads 里每次重新加载的原因计数。2026-12-12 起 */
+  reloadReasons?: ViewerReloadReasons | null
   jitterBufferMs: TelemetryStat | null
   lossPermille: TelemetryStat | null
   errors: string[]
@@ -290,6 +292,9 @@ export interface SessionTelemetryDto {
   endReason: string | null
   mode: RemoteSessionMode
   controllerName: string
+  /** 因一端缺席而结束（endReason 是 disconnected）时缺的是哪一端，以及缺席了多少毫秒；别的结束方式、旧数据是 null */
+  endMissing?: 'controller' | 'agent' | 'both' | null
+  endAbsentMs?: number | null
   updatedAt: string
   agent: AgentSessionTelemetry | null
   viewer: ViewerSessionTelemetry | null
@@ -312,6 +317,14 @@ export interface ViewerLinesTelemetry {
 export interface ViewerQuietTelemetry {
   count?: number | null
   longestMs?: number | null
+}
+
+/** 这个标签页为什么被重新加载：点了更新 / 旧分片自动刷新 / 登录过期重新验证 / 不是我们发起的（用户自己刷新、浏览器恢复等） */
+export interface ViewerReloadReasons {
+  update?: number | null
+  staleChunk?: number | null
+  reauth?: number | null
+  other?: number | null
 }
 
 /** 控制端浏览器的网络（0.8.18 起）：开始时 navigator.connection 报的类型、估计带宽和往返，之后变了几次、断网几次 */

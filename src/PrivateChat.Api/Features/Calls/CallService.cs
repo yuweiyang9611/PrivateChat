@@ -48,6 +48,7 @@ public sealed class CallService(
     PushService push,
     CallLocks locks,
     CallCleanupQueue cleanupQueue,
+    IServiceScopeFactory scopes,
     ILogger<CallService> logger)
 {
     public const string LivingRoom = "living-room";
@@ -170,7 +171,9 @@ public sealed class CallService(
             try
             {
                 var callerName = await db.Users.Where(u => u.Id == me).Select(u => u.DisplayName).FirstAsync(CancellationToken.None);
-                push.SendToUsersInBackground(ring, CallPush.Ringing(call, conv, callerName), CallPush.RingTtlSeconds);
+                var callId = call.Id;
+                push.SendToUsersInBackground(ring, CallPush.Ringing(call, conv, callerName), CallPush.RingTtlSeconds,
+                    summary => RecordRingPushAsync(callId, summary));
             }
             catch (Exception ex)
             {
@@ -178,6 +181,32 @@ public sealed class CallService(
             }
         }
         return (dto, true);
+    }
+
+    /// <summary>
+    /// 响铃推送发完之后（后台、响铃早就开始了）记下结果：一行日志，再用单条 UPDATE 只并进 diagnostics 的 ringPush——
+    /// 这个请求的 DbContext 早已释放，另开一个；也不经实体保存，和通话状态的保存互不覆盖。
+    /// 通话已经结束（秒拒、响了没人接）也照记：只并进这一个键，不动别的列——“打了没响”查的正是这种通话。
+    /// </summary>
+    private async Task RecordRingPushAsync(Guid callId, PushDeliverySummary s)
+    {
+        logger.LogInformation(
+            "通话 {CallId} 来电推送：{Users} 人、{Devices} 台设备，送出 {Sent}，失效 {Gone}，失败 {Failed}（fcm {Fcm} / apple {Apple} / mozilla {Mozilla} / wns {Wns} / 其他 {Other}），用时 {Ms} ms",
+            callId, s.Users, s.Devices, s.Sent, s.Gone, s.Failed, s.Services.Fcm, s.Services.Apple, s.Services.Mozilla, s.Services.Wns, s.Services.Other, s.Ms);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var fresh = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var json = CallDiagnosticsStore.Serialize(s);
+            var rows = await fresh.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE call_sessions SET diagnostics = COALESCE(diagnostics, '{{}}'::jsonb) || jsonb_build_object('ringPush', {json}::jsonb) WHERE id = {callId}",
+                CancellationToken.None);
+            if (rows == 0) logger.LogInformation("通话 {CallId} 已经不在了，来电推送的结果只记在日志里", callId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "通话 {CallId} 的来电推送结果没能记下来", callId);
+        }
     }
 
     /// <summary>
@@ -309,8 +338,9 @@ public sealed class CallService(
                 ?? throw ApiException.NotFound("通话参与者");
         p.Telemetry = CallTelemetryStore.WithClient(p.Telemetry, clean, DateTimeOffset.UtcNow);
         await db.SaveChangesAsync(ct);
-        logger.LogInformation("通话 {CallId} 参与者 {ParticipantId} 遥测：{Seconds} 秒，重建 {Rebuilds} 次（{Reasons}），拉流重试 {PullRetries} 次，离开 {Leave}",
-            callId, participantId, clean.Seconds, clean.Rebuilds, CallTelemetryStore.ReasonSummary(clean), clean.PullRetries, clean.Leave ?? "-");
+        logger.LogInformation("通话 {CallId} 参与者 {ParticipantId} 遥测：{Seconds} 秒，重建 {Rebuilds} 次（{Reasons}），拉流重试 {PullRetries} 次，离开 {Leave}；{Quality}",
+            callId, participantId, clean.Seconds, clean.Rebuilds, CallTelemetryStore.ReasonSummary(clean), clean.PullRetries, clean.Leave ?? "-",
+            CallTelemetryStore.QualitySummary(clean));
     }
 
     /// <summary>结束整通通话：发起人或管理员。会议室不会结束，管理员可以清场。</summary>
@@ -588,12 +618,42 @@ public sealed class CallService(
     /// 会议室永不结束，每次进出都留一行参与者：离开超过一小时的删掉（轨道随之级联删除），
     /// 免得每次进出客厅都要把几个月的历史加载进来。
     /// </summary>
+    /// <remarks>
+    /// 带遥测的行在同一条语句里先搬进 call_participant_archive 再删（删和搬要么都成要么都不成），给管理员的诊断看。
+    /// 通话逻辑不读那张表：加入时"旧身份已经不在"的判断、参与者列表、每次加载的行数都和以前完全一样。
+    /// 搬过一次又因故没删掉的行，下一轮再搬时按 Id 跳过。
+    /// </remarks>
     private Task PruneRoomHistoryAsync(DateTimeOffset now, CancellationToken ct)
     {
         var cutoff = now - TimeSpan.FromHours(1);
-        return db.CallParticipants
-            .Where(p => p.LeftAt != null && p.LeftAt < cutoff && db.CallSessions.Any(c => c.Id == p.CallId && c.RoomSlug != null))
-            .ExecuteDeleteAsync(ct);
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH moved AS (
+                DELETE FROM call_participants p
+                USING call_sessions c
+                WHERE c.id = p.call_id AND c.room_slug IS NOT NULL AND p.left_at IS NOT NULL AND p.left_at < {cutoff}
+                RETURNING p.id, p.call_id, p.user_id, p.replaces_id, p.joined_at, p.left_at, p.telemetry)
+            INSERT INTO call_participant_archive (id, call_id, user_id, replaces_id, joined_at, left_at, telemetry)
+            SELECT id, call_id, user_id, replaces_id, joined_at, left_at, telemetry FROM moved WHERE telemetry IS NOT NULL
+            ON CONFLICT (id) DO NOTHING
+            """, ct);
+    }
+
+    /// <summary>通话遥测留多久：按加入时刻算，和远程协助的遥测一样 90 天。通话记录本身不动。</summary>
+    public static readonly TimeSpan TelemetryRetention = TimeSpan.FromDays(90);
+
+    /// <summary>
+    /// 把加入满 90 天的参与者行的遥测置空，客厅归档里的同样过期的整行删掉。由 CallMaintenanceWorker 每小时调一次。
+    /// 返回（置空的行数，删掉的归档行数）。
+    /// </summary>
+    public async Task<(int Cleared, int Archived)> PurgeTelemetryAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        var cutoff = now - TelemetryRetention;
+        var cleared = await db.CallParticipants.Where(p => p.JoinedAt < cutoff && p.Telemetry != null)
+            .ExecuteUpdateAsync(s => s.SetProperty(p => p.Telemetry, (string?)null), ct);
+        var archived = await db.CallParticipantArchive.Where(a => a.JoinedAt < cutoff).ExecuteDeleteAsync(ct);
+        await db.CallSessions.Where(c => c.StartedAt < cutoff && c.Diagnostics != null)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.Diagnostics, (string?)null), ct);
+        return (cleared, archived);
     }
 
     // ---------------------------------------------------------------- 内部

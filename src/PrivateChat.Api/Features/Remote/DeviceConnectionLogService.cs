@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Microsoft.AspNetCore.Http.Connections.Features;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Infrastructure;
@@ -69,15 +71,15 @@ public sealed class DeviceConnectionLogService(AppDbContext db, ILogger<DeviceCo
     /// 记一条 Source "server" 的（online / offline）。用服务器的时间，AgentVersion 取这时 devices 里的。
     /// 出了任何错都只写警告、不往外抛：连接记录不能让 hub 出错。不跟着连接的取消令牌走（断开时它早就取消了）。
     /// </summary>
-    public async Task RecordServerAsync(Guid deviceId, string kind, string outcome, string? code = null, int? durationMs = null)
+    public async Task RecordServerAsync(Guid deviceId, string kind, string outcome, string? code = null, int? durationMs = null, string? transport = null)
     {
         try
         {
             var now = DateTimeOffset.UtcNow;
             // 可空的参数显式转类型：值是 null 时参数没有类型，PostgreSQL 推不出来
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO device_connection_events (device_id, source, kind, at, received_at, outcome, code, duration_ms, agent_version)
-                SELECT id, 'server', {kind}, {now}, {now}, {outcome}, {code}::text, {durationMs}::integer, agent_version FROM devices WHERE id = {deviceId}
+                INSERT INTO device_connection_events (device_id, source, kind, at, received_at, outcome, code, duration_ms, transport, agent_version)
+                SELECT id, 'server', {kind}, {now}, {now}, {outcome}, {code}::text, {durationMs}::integer, {transport}::text, agent_version FROM devices WHERE id = {deviceId}
                 """, CancellationToken.None);
             var tick = Environment.TickCount64;
             if (!LastTrim.TryGetValue(deviceId, out var last) || tick - last >= TrimEvery.TotalMilliseconds)
@@ -91,6 +93,13 @@ public sealed class DeviceConnectionLogService(AppDbContext db, ILogger<DeviceCo
             logger.LogWarning(ex, "连接记录：设备 {Device} 的 {Kind}（{Outcome}）没记下来", deviceId, kind, outcome);
         }
     }
+
+    /// <summary>
+    /// 这个 hub 连接用的传输方式（WebSockets / ServerSentEvents / LongPolling）：弱网上被控端会退到后两种，复盘要看得出来。
+    /// 服务器自己记的行用这个值（和被控端补报的 bundled / system 不是一回事，同一列、靠 Source 区分）。拿不到返回 null。
+    /// </summary>
+    public static string? TransportOf(HubCallerContext context)
+        => context.Features.Get<IHttpTransportFeature>()?.TransportType.ToString();
 
     /// <summary>
     /// 下线的原因（OnDisconnectedAsync 拿到的异常）：

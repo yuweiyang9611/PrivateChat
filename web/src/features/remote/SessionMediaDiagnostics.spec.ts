@@ -276,4 +276,13 @@ describe('会话诊断详情', () => {
     expect(reading(old, '对方没响应（5 秒以上）')).toBeNull()
     expect(reading(old, '页面加载次数（含刷新）')).toBeNull()
   })
+
+  it('重新加载的原因：只列非 0 的；没上报、全是 0 不显示', async () => {
+    const shown = await display(null, { pageLoads: 3, reloadReasons: { update: 1, staleChunk: 0, reauth: 1, other: 0 } })
+    expect(reading(shown, '重新加载的原因')).toBe('更新 1，登录过期 1')
+    const zero = await display(null, { pageLoads: 1, reloadReasons: { update: 0, staleChunk: 0, reauth: 0, other: 0 } })
+    expect(reading(zero, '重新加载的原因')).toBeNull()
+    const none = await display(null, { pageLoads: 2 })
+    expect(reading(none, '重新加载的原因')).toBeNull()
+  })
 })

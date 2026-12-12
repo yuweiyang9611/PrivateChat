@@ -155,10 +155,11 @@ public sealed class CallsController(CallService calls) : ControllerBase
     }
 }
 
-/// <summary>每 5 秒扫一遍：响铃超时记未接，心跳断了的参与者按离开处理。</summary>
+/// <summary>每 5 秒扫一遍：响铃超时记未接，心跳断了的参与者按离开处理。另外每小时清一次过期的通话遥测。</summary>
 public sealed class CallMaintenanceWorker(IServiceScopeFactory scopes, ILogger<CallMaintenanceWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan Period = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TelemetryPurgePeriod = TimeSpan.FromHours(1);
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -166,6 +167,8 @@ public sealed class CallMaintenanceWorker(IServiceScopeFactory scopes, ILogger<C
         // 从那一刻起重新计时，满一个掉线判定时长之后才按心跳判掉线
         var healthySince = DateTimeOffset.UtcNow;
         var lastOk = healthySince;
+        // 启动后第一轮就清一次，之后每小时一次
+        var nextPurge = DateTimeOffset.MinValue;
         using var timer = new PeriodicTimer(Period);
         while (await timer.WaitForNextTickAsync(ct))
         {
@@ -182,6 +185,27 @@ public sealed class CallMaintenanceWorker(IServiceScopeFactory scopes, ILogger<C
                 healthySince = DateTimeOffset.UtcNow;
                 logger.LogWarning(ex, "通话清理任务出错");
             }
+            if (now >= nextPurge)
+            {
+                // 失败了也等下一个小时再试：遥测晚删一会儿无所谓，别每 5 秒打一遍出错的大更新
+                nextPurge = now + TelemetryPurgePeriod;
+                await PurgeTelemetryAsync(now, ct);
+            }
+        }
+    }
+
+    private async Task PurgeTelemetryAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var (cleared, archived) = await scope.ServiceProvider.GetRequiredService<CallService>().PurgeTelemetryAsync(now, ct);
+            if (cleared > 0 || archived > 0)
+                logger.LogInformation("通话遥测：置空 {Cleared} 行、删掉客厅归档 {Archived} 行（加入超过 {Days} 天）", cleared, archived, CallService.TelemetryRetention.TotalDays);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "清理过期的通话遥测失败");
         }
     }
 }

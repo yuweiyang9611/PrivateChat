@@ -64,6 +64,10 @@ const ctl = vi.hoisted(() => ({
   telemetry: [] as TelemetryUpload[],
   /** 遥测上报出错：同步抛 / 异步失败 */
   telemetryError: null as 'throw' | 'reject' | null,
+  /** 订阅连接上已经收到的对方声音的包数（假 getStats 里那条 inbound-rtp） */
+  voicePackets: 0,
+  /** 报到页面事件里的 [kind, detail] */
+  clientEvents: [] as [string, string | undefined][],
   /** 每个用例建的 store：用例结束时挂断，免得它们还挂在 document / 定时器上影响后面的用例 */
   stores: [] as { current: unknown; hangup(): Promise<void>; $dispose(): void }[],
 }))
@@ -135,6 +139,12 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
       this.published = this.published.filter((p) => !kinds.includes(p.kind))
     }
     setSubscriptions(refs: Ref[]): void { this.subscriptions = refs }
+    async stats() {
+      const sub = new Map<string, unknown>()
+      if (ctl.voicePackets) sub.set('IT-a', { id: 'IT-a', type: 'inbound-rtp', kind: 'audio', mid: 'm-a', packetsReceived: ctl.voicePackets, packetsLost: 0 })
+      return { pub: new Map(), sub, pubKinds: new Map(), subKinds: new Map([['m-a', 'Audio']]), disconnected: { publish: false, subscribe: false } }
+    }
+    disconnected() { return { publish: false, subscribe: false } }
     close(): void { this.closed = true }
   }
   return { RealtimeSession, SignalingError }
@@ -227,6 +237,11 @@ vi.mock('@/features/calls/api', async () => {
   }
 })
 
+vi.mock('@/telemetry/clientEvents', () => ({
+  reportClientEvent: (kind: string, detail?: string) => { ctl.clientEvents.push([kind, detail]) },
+  startClientEvents: () => undefined,
+}))
+
 vi.mock('@/stores/driveUploads', () => ({ useDriveUploadsStore: () => ({ unfinished: ctl.uploadsUnfinished }) }))
 
 function participant(id: string, userId: string, tracks: ParticipantDto['tracks'] = [], extra: Partial<ParticipantDto> = {}): ParticipantDto {
@@ -283,7 +298,7 @@ beforeEach(() => {
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
     starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, tracks: [], ringtone: [], participantSeq: 0, supported: true,
-    createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null,
+    createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null, voicePackets: 0, clientEvents: [],
   })
   localStorage.clear()
 })
@@ -1421,5 +1436,144 @@ describe('重连遥测', () => {
     await store.hangup()
     expect(store.current).toBeNull()
     expect(ctl.leaves).toEqual(['call-1'])
+  })
+})
+
+describe('通话报告', () => {
+  const lastUpload = () => ctl.telemetry.at(-1)!
+
+  it.each([
+    ['应用里的来电窗接听', 'dialog'],
+    ['点通知正文打开、在来电窗里接', 'notification'],
+    ['点通知上的“接听”', 'notification-answer'],
+    ['自己打出去', 'caller'],
+    ['进客厅', 'room'],
+    ['加入别人进行中的通话', null],
+  ] as const)('从哪儿进来的：%s → %s', async (_name, entry) => {
+    const { store } = await boot()
+    if (entry === 'dialog') {
+      store.onIncomingCall(incomingFromDad())
+      await store.accept()
+    } else if (entry === 'notification') {
+      incomingFromDad()
+      await store.openFromLink('call-1')
+      await store.accept()
+    } else if (entry === 'notification-answer') {
+      incomingFromDad()
+      await store.openFromLink('call-1', 'answer')
+    } else if (entry === 'caller') {
+      await store.startCall(CONV, 'Audio')
+    } else if (entry === 'room') {
+      ctl.server.room = call('room', { roomSlug: 'living-room', conversationId: null })
+      ctl.rooms = [ctl.server.room]
+      await store.refresh()
+      await store.join('room')
+    } else {
+      const c = incomingFromDad()
+      c.answeredAt = new Date().toISOString()
+      ctl.active = [c]
+      await store.refresh()
+      await store.join('call-1')
+    }
+    expect(store.current).not.toBeNull()
+    await store.hangup()
+    expect(lastUpload().report.startup?.entry).toBe(entry)
+  })
+
+  it('第一次接通的分段：拿麦克风、加入、发布各自的耗时，接听、播放、自动播放被拦；环境', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    store.onCallUpdated({ ...(ctl.server['call-new'] as CallDto), answeredAt: new Date().toISOString() })
+    lastSession().handlers.onRemoteTrack({ participantId: 'p-dad', trackName: 'audio-dad', kind: 'Audio' }, 'AUDIO')
+    store.noteAudioPlaying()
+    store.notePlaybackBlocked()
+    store.notePlaybackBlocked()
+    await store.hangup()
+    const r = lastUpload().report
+    expect(r.startup).toMatchObject({
+      entry: 'caller', micMs: expect.any(Number), joinMs: expect.any(Number), publishMs: expect.any(Number),
+      ringMs: expect.any(Number), firstRemoteTrackMs: expect.any(Number), firstAudioPlayingMs: expect.any(Number),
+      // 假连接不报连接状态，也没有声音包
+      pubConnectedMs: null, subConnectedMs: null, firstAudioPacketMs: null,
+    })
+    expect(r.playback).toEqual({ blocked: 2 })
+    expect(r.env).toMatchObject({ build: 'dev', standalone: false, browser: expect.any(String), platform: expect.any(String) })
+    expect(r.page).toMatchObject({ hiddenCount: 0, heartbeatFailed: 0 })
+  })
+
+  it('第一次接通完成（发布成功、收到对方第一个声音包）立刻报一次，之后每 60 秒一次', async () => {
+    vi.useFakeTimers()
+    ctl.voicePackets = 50
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    expect(ctl.telemetry).toEqual([])
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(ctl.telemetry).toHaveLength(1)
+    expect(lastUpload()).toMatchObject({ pid: 'p-me-1', keepalive: false, report: { leave: null, startup: { entry: 'dialog', firstAudioPacketMs: expect.any(Number) } } })
+    await vi.advanceTimersByTimeAsync(57_000)
+    expect(ctl.telemetry).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(ctl.telemetry).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(ctl.telemetry).toHaveLength(3)
+    expect(ctl.telemetry.every((u) => u.pid === 'p-me-1' && !u.keepalive)).toBe(true)
+    // 心跳的最大间隔有数
+    expect(lastUpload().report.page?.maxHeartbeatGapMs).toBeGreaterThanOrEqual(10_000)
+    // 收场后不再报
+    await store.hangup()
+    const n = ctl.telemetry.length
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(ctl.telemetry).toHaveLength(n)
+  })
+
+  it('一直没收到对方的声音：进入满 15 秒也先报一次', async () => {
+    vi.useFakeTimers()
+    const { store } = await boot()
+    await store.startCall(CONV, 'Audio')
+    await vi.advanceTimersByTimeAsync(13_000)
+    expect(ctl.telemetry).toEqual([])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ctl.telemetry).toHaveLength(1)
+    expect(lastUpload().report.startup).toMatchObject({ entry: 'caller', firstAudioPacketMs: null })
+  })
+
+  it.each(['update', 'stale-chunk', 'reauth'] as const)('关页面是我们自己发起的（%s）：离开方式记成它', async (reason) => {
+    const { store } = await boot()
+    const { markNavigation } = await import('@/pwa/navigationReason')
+    await store.startCall(CONV, 'Audio')
+    markNavigation(reason)
+    window.dispatchEvent(new Event('pagehide'))
+    expect(lastUpload()).toMatchObject({ keepalive: true, report: { leave: reason } })
+  })
+
+  it('心跳失败、麦克风被拔又找回来、摄像头被拔：计数', async () => {
+    vi.useFakeTimers()
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    ctl.heartbeatError = 503
+    await vi.advanceTimersByTimeAsync(20_000)
+    ctl.heartbeatError = 0
+    tracks().find((t) => t.label === 'mic')!.end()
+    await vi.advanceTimersByTimeAsync(10)
+    tracks().find((t) => t.label === 'camera-user')!.end()
+    await vi.advanceTimersByTimeAsync(10)
+    await store.hangup()
+    const r = lastUpload().report
+    expect(r.page?.heartbeatFailed).toBe(2)
+    expect(r.capture).toMatchObject({ micEnded: 1, micRecovered: 1, micRecoverFailed: 0, camEnded: 1, camFailed: 0 })
+  })
+
+  it('进通话之前就失败：报页面事件（麦克风的原因 / http + 状态码），不报通话报告', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    ctl.micError = 'NotAllowedError'
+    expect(await store.accept()).toBe(false)
+    ctl.micError = null
+    ctl.joinErrors = [503]
+    expect(await store.accept()).toBe(false)
+    expect(ctl.clientEvents).toEqual([['call-prejoin', 'denied'], ['call-prejoin', 'http503']])
+    expect(ctl.telemetry).toEqual([])
   })
 })

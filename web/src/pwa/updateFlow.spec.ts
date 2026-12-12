@@ -11,6 +11,7 @@ const ctl = vi.hoisted(() => ({
 vi.mock('./busy', () => ({ isPageBusy: () => ctl.busy }))
 
 import { applyUpdate, needRefresh, onActivatedElsewhere, pageNavigation, setUpdateSW } from './updateFlow'
+import { pendingNavigation, resetNavigationForTest } from './navigationReason'
 
 let reload: ReturnType<typeof vi.fn<() => void>>
 let assign: ReturnType<typeof vi.fn<(url: string) => void>>
@@ -19,6 +20,8 @@ beforeEach(() => {
   ctl.busy = false
   ctl.waiting = null
   ctl.listeners = []
+  resetNavigationForTest()
+  sessionStorage.clear()
   ctl.updateSW.mockClear()
   needRefresh.value = true
   reload = vi.fn<() => void>()
@@ -72,6 +75,35 @@ describe('applyUpdate', () => {
     ctl.listeners.forEach((cb) => cb())
     ctl.listeners.forEach((cb) => cb())
     expect(reload).toHaveBeenCalledOnce()
+  })
+
+  it('刷新前标了原因：默认是 update，旧分片传 stale-chunk；被拦住的不标', async () => {
+    ctl.busy = true
+    await applyUpdate()
+    expect(pendingNavigation()).toBeNull()
+    ctl.busy = false
+    await applyUpdate()
+    expect(pendingNavigation()).toBe('update')
+    resetNavigationForTest()
+    await applyUpdate('/calls', 'stale-chunk')
+    expect(pendingNavigation()).toBe('stale-chunk')
+    expect(assign).toHaveBeenCalledWith('/calls')
+  })
+
+  it('等新版本接管的路径也标原因；接管时正忙没刷新，这个标记 15 秒后自己过期', async () => {
+    vi.useFakeTimers()
+    try {
+      ctl.waiting = {}
+      await applyUpdate(undefined, 'stale-chunk')
+      expect(pendingNavigation()).toBe('stale-chunk')
+      ctl.busy = true
+      ctl.listeners.forEach((cb) => cb())
+      expect(reload).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(15_001)
+      expect(pendingNavigation()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('等接管的这一会儿忙起来了：不刷新，提示留着', async () => {

@@ -3,7 +3,11 @@ import { callsApi, isReplaced, type CallDto, type ParticipantDto } from './api'
 import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
 import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
 import { startRingtone, stopRingtone } from './ringtone'
-import { createCallTelemetry, leaveModeFor, serverLeftReason, sessionLossReason, type LeaveMode, type RebuildConnection, type RebuildReason } from './telemetry'
+import { createCallTelemetry, leaveModeFor, serverLeftReason, sessionLossReason, type CallEntry, type CallEnvironment, type LeaveMode, type RebuildConnection, type RebuildReason } from './telemetry'
+import { describeBrowser, type NavigatorLike } from '@/features/remote/viewerTelemetry'
+import { pendingNavigation } from '@/pwa/navigationReason'
+import { APP_BUILD } from '@/telemetry/build'
+import { reportClientEvent } from '@/telemetry/clientEvents'
 
 /** outgoing：已进入、等对方接听；active：通话中；reconnecting：媒体断了，正在换新连接 */
 export type CallPhase = 'outgoing' | 'active' | 'reconnecting'
@@ -51,11 +55,39 @@ const MAX_RESTART_ROUNDS = 4
 /** 切到后台超过这么久回来：系统多半暂停过采集，Cloudflare 30 秒收不到媒体会回收发布的轨道，要重新发布 */
 const BACKGROUND_REPUBLISH_MS = 25_000
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+/** 质量统计多久采一次：前台 / 有连接处于 disconnected / 页面在后台（手机省电） */
+const STATS_EVERY_MS = 2000
+const STATS_DISCONNECTED_MS = 1000
+const STATS_HIDDEN_MS = 5000
+/** 通话中每隔这么久报一次：页面被系统杀掉、浏览器崩了，也能看到此前的情况 */
+export const REPORT_EVERY_MS = 60_000
+/** 第一次接通迟迟没完成（没发布成功、没收到对方声音）：进入满这么久也先报一次 */
+export const FIRST_REPORT_MS = 15_000
+/** 心跳定时器迟到超过这么久：页面被冻结过 */
+const FROZEN_LATE_MS = 15_000
 
 /** 排障用：通话问题多半只在特定网络 / 浏览器上出现，留一行日志比事后猜强 */
 export function logCall(message: string, error?: unknown): void {
   if (error !== undefined) console.warn(`[calls] ${message}`, error)
   else console.warn(`[calls] ${message}`)
+}
+
+/** 进通话之前就失败（加入请求出错）报到页面事件里的代码：http + 状态码，断网是 offline */
+export function prejoinFailure(e: unknown): string {
+  if (!(e instanceof SignalingError)) return 'unknown'
+  return e.status === 0 ? 'offline' : e.status > 0 ? `http${e.status}` : 'unknown'
+}
+
+/** 浏览器、系统、网页版本、是不是从主屏幕打开的：只取这几样 */
+function callEnvironment(): CallEnvironment | null {
+  try {
+    const { browser, platform } = describeBrowser(navigator as unknown as NavigatorLike)
+    const standalone = (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches)
+      || (navigator as Navigator & { standalone?: boolean }).standalone === true
+    return { browser, platform, build: APP_BUILD, standalone }
+  } catch {
+    return null
+  }
 }
 
 export function callFailureKey(e: unknown): string {
@@ -95,9 +127,16 @@ export function createCallController(host: CallControllerHost) {
   const selfReplaced = new Set<string>()
   /** 这通通话的重连遥测：重连后写到新的参与者行上，所以每次都带整通的累计 */
   const telemetry = createCallTelemetry()
+  let statsTimer: ReturnType<typeof setTimeout> | undefined
+  let statsBusy = false
+  /** 第一次接通完成后报过一次了；第一次发布成功了 */
+  let firstReported = false
+  let firstPublished = false
+  let lastUploadAt = 0
 
   /** 遥测上报：连同步抛错也吞掉，不能让它影响通话 */
   function uploadTelemetry(callId: string, participantId: string, keepalive = false): void {
+    lastUploadAt = Date.now()
     try {
       void callsApi.telemetry(callId, participantId, telemetry.report(), keepalive).catch(() => undefined)
     } catch {
@@ -117,6 +156,7 @@ export function createCallController(host: CallControllerHost) {
   function markAnswered(): void {
     if (current.value?.phase !== 'outgoing') return
     current.value.phase = 'active'
+    telemetry.mark('ringMs')
     stopRingtone()
   }
 
@@ -124,20 +164,25 @@ export function createCallController(host: CallControllerHost) {
    * 进入一通通话：先拿到麦克风（拿不到就不进，免得对方接起一个哑巴电话），摄像头拿不到则退成只有语音；
    * 然后加入、建连接、发布自己的轨道、订阅已经在里面的人。
    */
-  async function enter(callId: string, video: boolean): Promise<boolean> {
+  async function enter(callId: string, video: boolean, entry: CallEntry | null = null): Promise<boolean> {
     const gen = ++generation
+    telemetry.entering(entry)
+    let camFailedAtEntry = false
 
     try {
+      const micStart = Date.now()
       const acquired = await getMicrophone()
       if (gen !== generation || host.isDismissed(callId)) {
         stopTrack(acquired)
         return false
       }
+      telemetry.stage('micMs', Date.now() - micStart)
       mic = acquired
       watchCapture(mic, 'Audio')
     } catch (e) {
       if (gen !== generation) return false
       const why = mediaFailure(e)
+      reportClientEvent('call-prejoin', why)
       notify(why === 'denied' ? 'calls.micDenied' : why === 'not-found' ? 'calls.micMissing' : 'calls.micFailed', 'error')
       return false
     }
@@ -151,7 +196,10 @@ export function createCallController(host: CallControllerHost) {
         cam = acquired
         watchCapture(cam, 'Video')
       } catch {
-        if (gen === generation) notify('calls.camFailed', 'warning')
+        if (gen === generation) {
+          camFailedAtEntry = true
+          notify('calls.camFailed', 'warning')
+        }
       }
     }
     if (gen !== generation) return false
@@ -162,9 +210,12 @@ export function createCallController(host: CallControllerHost) {
 
     let joined
     try {
+      const joinStart = Date.now()
       joined = await callsApi.join(callId)
+      if (gen === generation) telemetry.stage('joinMs', Date.now() - joinStart)
     } catch (e) {
       if (gen !== generation) return false
+      reportClientEvent('call-prejoin', prejoinFailure(e))
       releaseMedia()
       if (!host.isDismissed(callId)) notify(callFailureKey(e), 'error')
       if (e instanceof SignalingError && (e.status === 410 || e.status === 404)) {
@@ -184,6 +235,11 @@ export function createCallController(host: CallControllerHost) {
       host.saveSnapshot(joined.call)
       const ringing = !joined.call.roomSlug && !joined.call.answeredAt
       telemetry.reset()
+      telemetry.setEnv(callEnvironment())
+      if (camFailedAtEntry) telemetry.count('camFailed')
+      if (document.visibilityState === 'hidden') telemetry.hidden(true)
+      firstReported = firstPublished = false
+      lastUploadAt = Date.now()
       logCall(`已加入通话 ${callId.slice(0, 8)}，参与者 ${joined.participantId.slice(0, 8)}${ringing ? '，等待接听' : ''}`)
       current.value = {
         callId, participantId: joined.participantId, phase: ringing ? 'outgoing' : 'active',
@@ -196,7 +252,14 @@ export function createCallController(host: CallControllerHost) {
       startHeartbeat(callId)
       void acquireWakeLock()
       startSession(callId, joined.participantId, joined.iceServers)
+      scheduleStats()
+      const publishStart = Date.now()
       const ok = await publishLocal(callId)
+      if (ok && gen === generation) {
+        telemetry.stage('publishMs', Date.now() - publishStart)
+        firstPublished = true
+        maybeFirstReport()
+      }
       // 第一次发布就失败（连接问题）：onConnectionLost 没接住的话在这里补一次重连
       if (!ok && gen === generation && !restarting) void restart('first-publish')
       // 加入的快照可能比这期间经 SignalR 收到的事件旧（别人几乎同时进来）：再对一次账，补上漏掉的人和轨道
@@ -234,6 +297,9 @@ export function createCallController(host: CallControllerHost) {
     stopRingtone()
     clearInterval(heartbeatTimer)
     heartbeatTimer = undefined
+    // 不为补采最后一拍去等 getStats：收场要快，最后不到几秒的数据丢了无妨
+    clearTimeout(statsTimer)
+    statsTimer = undefined
     closeSession()
     releaseMedia()
     remote.value = {}
@@ -265,6 +331,7 @@ export function createCallController(host: CallControllerHost) {
     session = new RealtimeSession(iceServers, callsApi.signaling(callId, participantId), {
       onRemoteTrack: (r, track) => {
         setRemote(r, track)
+        telemetry.mark('firstRemoteTrackMs')
         // 重建完成之后才等到对方的媒体：补报一次（拉流慢的那段时间要看得见）
         const cur = current.value
         if (telemetry.remoteTrack() && cur && !restarting) uploadTelemetry(cur.callId, cur.participantId)
@@ -278,6 +345,16 @@ export function createCallController(host: CallControllerHost) {
       onState: (s) => {
         if (current.value) current.value.mediaState = s
         if (s === 'connected') restartRounds = 0
+        // 断开期间改成每秒采一次：看断开时媒体还在不在流
+        if (s === 'unstable' && current.value) scheduleStats(STATS_DISCONNECTED_MS)
+      },
+      onFirstConnected: (c) => telemetry.mark(c === 'publish' ? 'pubConnectedMs' : 'subConnectedMs'),
+      onDisconnectEpisode: (e) => {
+        try {
+          telemetry.stats.disconnectEnded(e)
+        } catch {
+          // 遥测出错不影响通话
+        }
       },
     })
     syncSubscriptions()
@@ -458,12 +535,17 @@ export function createCallController(host: CallControllerHost) {
       // 定时器迟到了很久、而页面在后台：页面被冻结过（采集多半也停了）
       const now = Date.now()
       if (now - lastBeat > every + 15_000 && (hiddenAt || document.visibilityState === 'hidden')) stalledWhileHidden = true
+      if (current.value) {
+        if (now - lastBeat > every + FROZEN_LATE_MS) telemetry.count('frozenCount')
+        telemetry.heartbeatGap(now - lastBeat)
+      }
       lastBeat = now
       const cur = current.value
       // 重连期间身份在换：旧身份的心跳必然 410，别据此收场
       if (!cur || cur.callId !== callId || restarting) return
       const pid = cur.participantId
       callsApi.heartbeat(callId, pid).catch((e: unknown) => {
+        if (current.value === cur) telemetry.count('heartbeatFailed')
         if (current.value !== cur || cur.participantId !== pid || restarting) return
         // 410 replaced：我在别的设备上了，这边收场；其它 410：断网太久被清理，对账后重新加入。别的错误（断网）先不管
         if (isReplaced(e)) finish('calls.replaced')
@@ -478,10 +560,14 @@ export function createCallController(host: CallControllerHost) {
    */
   function watchCapture(track: MediaStreamTrack, kind: 'Audio' | 'Video'): void {
     track.addEventListener('ended', () => {
-      if (kind === 'Audio' ? mic === track : cam === track) void (kind === 'Audio' ? recoverMic(track) : recoverCam(track))
+      if (kind === 'Audio' ? mic !== track : cam !== track) return
+      if (current.value) telemetry.count(kind === 'Audio' ? 'micEnded' : 'camEnded')
+      void (kind === 'Audio' ? recoverMic(track) : recoverCam(track))
     })
     track.addEventListener('mute', () => {
-      if (document.visibilityState === 'hidden') mutedWhileHidden = true
+      if (document.visibilityState !== 'hidden') return
+      mutedWhileHidden = true
+      if (current.value) telemetry.count('mutedWhileHiddenCount')
     })
   }
 
@@ -495,6 +581,7 @@ export function createCallController(host: CallControllerHost) {
       next = await getMicrophone()
     } catch {
       if (current.value === cur && mic === dead) {
+        telemetry.count('micRecoverFailed')
         cur.micOn = false
         void pushState(cur.callId)
         notify('calls.micFailed', 'error')
@@ -507,6 +594,7 @@ export function createCallController(host: CallControllerHost) {
     }
     next.enabled = cur.micOn
     mic = next
+    telemetry.count('micRecovered')
     watchCapture(next, 'Audio')
     await session?.replaceTrack('Audio', next).catch(() => undefined)
   }
@@ -588,7 +676,10 @@ export function createCallController(host: CallControllerHost) {
     try {
       track = await getCamera(facing)
     } catch (e) {
-      if (current.value === cur) notify(mediaFailure(e) === 'denied' ? 'calls.camDenied' : 'calls.camFailed', 'warning')
+      if (current.value === cur) {
+        telemetry.count('camFailed')
+        notify(mediaFailure(e) === 'denied' ? 'calls.camDenied' : 'calls.camFailed', 'warning')
+      }
       return
     }
     if (current.value !== cur || session !== s) {
@@ -616,6 +707,7 @@ export function createCallController(host: CallControllerHost) {
           localVideo.value = null
         }
         cur.camOn = false
+        telemetry.count('camFailed')
         notify('calls.camFailed', 'warning')
         return
       }
@@ -659,6 +751,7 @@ export function createCallController(host: CallControllerHost) {
       }
       else {
         // 两个摄像头都打不开：换成黑画面占位，标记为关闭
+        telemetry.count('camFailed')
         cur.camOn = false
         placeholder ??= placeholderVideo()
         await session?.replaceTrack('Video', placeholder.track).catch(() => undefined)
@@ -771,7 +864,8 @@ export function createCallController(host: CallControllerHost) {
       leftByUnload = cur.participantId
       logCall(`页面关闭（${event.type}），离开通话`)
       telemetry.abortPending()
-      telemetry.left('unload')
+      // 我们自己发起的刷新 / 跳转（更新、旧分片、重新验证）记成对应的原因，别的才是 unload
+      telemetry.left(pendingNavigation() ?? 'unload')
       uploadTelemetry(cur.callId, cur.participantId, true)
       callsApi.leaveBeacon(cur.callId, cur.participantId)
     }
@@ -784,6 +878,7 @@ export function createCallController(host: CallControllerHost) {
       telemetry.left(null)
     }, options)
     document.addEventListener('visibilitychange', () => {
+      if (current.value) telemetry.hidden(document.visibilityState === 'hidden')
       if (document.visibilityState === 'hidden') {
         hiddenAt = Date.now()
         mutedWhileHidden = false
@@ -810,6 +905,76 @@ export function createCallController(host: CallControllerHost) {
     }, options)
   }
 
+  // ---------------------------------------------------------------- 质量统计
+
+  /** 排下一次采样。遥测：出什么错都吞掉 */
+  function scheduleStats(every?: number): void {
+    clearTimeout(statsTimer)
+    statsTimer = undefined
+    if (!current.value) return
+    let wait = every ?? STATS_EVERY_MS
+    if (every === undefined) {
+      try {
+        const d = session && typeof session.disconnected === 'function' ? session.disconnected() : null
+        if (d && (d.publish || d.subscribe)) wait = STATS_DISCONNECTED_MS
+        else if (document.visibilityState === 'hidden') wait = STATS_HIDDEN_MS
+      } catch {
+        // 按前台的间隔
+      }
+    }
+    statsTimer = setTimeout(() => void statsTick(), wait)
+  }
+
+  async function statsTick(): Promise<void> {
+    statsTimer = undefined
+    const cur = current.value
+    if (!cur) return
+    const s = session
+    if (s && !statsBusy && !restarting && typeof s.stats === 'function') {
+      statsBusy = true
+      try {
+        const st = await s.stats()
+        // 等统计期间收场了 / 换了连接：这份不要了
+        if (session === s && current.value === cur) {
+          const res = telemetry.stats.sample({
+            at: Date.now(), session: s, ...st,
+            micActive: !!mic && cur.micOn && mic.enabled && mic.readyState !== 'ended',
+            localCamOn: !!cam && cur.camOn,
+            remoteCamOn: others.value.some((p) => p.camOn),
+          })
+          if (res.voicePackets) telemetry.mark('firstAudioPacketMs')
+        }
+      } catch {
+        // 遥测出错不影响通话
+      } finally {
+        statsBusy = false
+      }
+    }
+    if (current.value !== cur) return
+    maybeFirstReport()
+    if (!restarting && Date.now() - lastUploadAt >= REPORT_EVERY_MS) uploadTelemetry(cur.callId, cur.participantId)
+    if (!statsTimer) scheduleStats()
+  }
+
+  /** 第一次接通完成（发布成功、收到对方第一个声音包）立刻报一次；迟迟没完成的，进入满 15 秒也报 */
+  function maybeFirstReport(): void {
+    const cur = current.value
+    if (!cur || firstReported || restarting) return
+    if (!(firstPublished && telemetry.hasFirstAudioPacket()) && telemetry.sinceEntered() < FIRST_REPORT_MS) return
+    firstReported = true
+    uploadTelemetry(cur.callId, cur.participantId)
+  }
+
+  /** 对方的声音开始播放了（CallAudio 的 playing） */
+  function audioPlaying(): void {
+    if (current.value) telemetry.mark('firstAudioPlayingMs')
+  }
+
+  /** 浏览器拦了自动播放 */
+  function playbackBlocked(): void {
+    if (current.value) telemetry.count('blocked')
+  }
+
   function dispose(): void {
     listeners?.abort()
     finish(undefined, 'dispose')
@@ -817,7 +982,7 @@ export function createCallController(host: CallControllerHost) {
 
   return {
     enter, finish, dispose, reconcileCurrent, syncSubscriptions, participantLeft,
-    ringIncoming, stopRingtone, markAnswered, toggleMic, toggleCam, flipCamera, toggleScreen,
+    ringIncoming, stopRingtone, markAnswered, toggleMic, toggleCam, flipCamera, toggleScreen, audioPlaying, playbackBlocked,
   }
 }
 

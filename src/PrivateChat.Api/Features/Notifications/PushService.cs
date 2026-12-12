@@ -134,27 +134,39 @@ public sealed class PushService(IHttpClientFactory httpFactory, IServiceScopeFac
     /// 来电一类不能等的通知：立刻发给这些人的所有设备，不看在线状态（在线只说明某一台设备开着页面，手机照样要响），不阻塞调用方。
     /// 页面正开着的那台设备由 Service Worker 判断，不重复弹通知。
     /// </summary>
-    public void SendToUsersInBackground(IReadOnlyCollection<Guid> userIds, PushPayload payload, int ttlSeconds)
+    /// <param name="done">全部发完之后拿到这一批的汇总（来电用它记进通话的诊断）；它出错只记日志。</param>
+    public void SendToUsersInBackground(IReadOnlyCollection<Guid> userIds, PushPayload payload, int ttlSeconds, Func<PushDeliverySummary, Task>? done = null)
     {
         if (userIds.Count == 0) return;
         _ = Task.Run(async () =>
         {
+            var tally = new PushTally();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             foreach (var userId in userIds)
             {
                 try
                 {
-                    await SendToUserAsync(userId, payload, CancellationToken.None, ttlSeconds);
+                    await SendToUserAsync(userId, payload, CancellationToken.None, ttlSeconds, tally);
                 }
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex, "推送失败 {UserId}", userId);
                 }
             }
+            if (done is null) return;
+            try
+            {
+                await done(tally.Summary(userIds.Count, (int)Math.Min(int.MaxValue, clock.ElapsedMilliseconds)));
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "推送结果没能记下来");
+            }
         });
     }
 
-    /// <summary>向该用户所有浏览器订阅发送；返回成功数。</summary>
-    public async Task<int> SendToUserAsync(Guid userId, PushPayload payload, CancellationToken ct, int ttlSeconds = PushSender.DefaultTtlSeconds)
+    /// <summary>向该用户所有浏览器订阅发送；返回成功数。tally 给了就把每台设备的结果累计进去。</summary>
+    public async Task<int> SendToUserAsync(Guid userId, PushPayload payload, CancellationToken ct, int ttlSeconds = PushSender.DefaultTtlSeconds, PushTally? tally = null)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -168,9 +180,16 @@ public sealed class PushService(IHttpClientFactory httpFactory, IServiceScopeFac
             StoredPushSubscription? sub;
             try { sub = JsonSerializer.Deserialize<StoredPushSubscription>(d.PushSubscription!); }
             catch (JsonException) { sub = null; }
-            if (sub is null) { d.PushSubscription = null; continue; }
+            if (sub is null)
+            {
+                d.PushSubscription = null;
+                tally?.Add(null, PushSendResult.Gone);
+                continue;
+            }
 
-            switch (await sender.SendAsync(sub, payload, ct, ttlSeconds))
+            var result = await sender.SendAsync(sub, payload, ct, ttlSeconds);
+            tally?.Add(sub.Endpoint, result);
+            switch (result)
             {
                 case PushSendResult.Sent:
                     sent++;
@@ -185,6 +204,57 @@ public sealed class PushService(IHttpClientFactory httpFactory, IServiceScopeFac
         return sent;
     }
 
+}
+
+/// <summary>
+/// 一批推送发得怎么样（JSON 是 camelCase，存进 call_sessions.diagnostics 的 ringPush）：
+/// 发给几个人、几台设备（订阅），送到推送服务的、订阅已失效的、失败的各几台，按推送服务分的台数，总耗时。
+/// "送出"只说明推送服务收下了，不说明手机真的弹出来了。
+/// </summary>
+public sealed record PushDeliverySummary(int Users, int Devices, int Sent, int Gone, int Failed, PushServiceCounts Services, int Ms);
+
+/// <summary>按 endpoint 的主机名归类的台数。endpoint 本身是能直接给这台设备发推送的凭据，绝不存。</summary>
+public sealed record PushServiceCounts(int Fcm, int Apple, int Mozilla, int Wns, int Other);
+
+/// <summary>累计一批推送的结果。同一批是顺序发的，不用加锁。</summary>
+public sealed class PushTally
+{
+    private int _devices, _sent, _gone, _failed, _fcm, _apple, _mozilla, _wns, _other;
+
+    public void Add(string? endpoint, PushSendResult result)
+    {
+        _devices++;
+        switch (result)
+        {
+            case PushSendResult.Sent: _sent++; break;
+            case PushSendResult.Gone: _gone++; break;
+            default: _failed++; break;
+        }
+        switch (ServiceOf(endpoint))
+        {
+            case "fcm": _fcm++; break;
+            case "apple": _apple++; break;
+            case "mozilla": _mozilla++; break;
+            case "wns": _wns++; break;
+            default: _other++; break;
+        }
+    }
+
+    public PushDeliverySummary Summary(int users, int ms)
+        => new(users, _devices, _sent, _gone, _failed, new PushServiceCounts(_fcm, _apple, _mozilla, _wns, _other), ms);
+
+    /// <summary>fcm（Chrome、Edge 安卓、大多数 Chromium）/ apple（Safari、iOS）/ mozilla（Firefox）/ wns（Windows 上的 Edge）/ other。</summary>
+    public static string ServiceOf(string? endpoint)
+    {
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)) return "other";
+        var host = uri.Host.ToLowerInvariant();
+        static bool Under(string host, string domain) => host == domain || host.EndsWith("." + domain, StringComparison.Ordinal);
+        if (Under(host, "googleapis.com")) return "fcm";
+        if (Under(host, "push.apple.com")) return "apple";
+        if (Under(host, "push.services.mozilla.com")) return "mozilla";
+        if (Under(host, "notify.windows.com")) return "wns";
+        return "other";
+    }
 }
 
 /// <summary>每秒刷一次去抖批次。</summary>

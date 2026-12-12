@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const ctl = vi.hoisted(() => ({
   busy: null as unknown as { value: boolean },
   needRefresh: null as unknown as { value: boolean },
-  applyUpdate: vi.fn(async (_url?: string) => true),
+  applyUpdate: vi.fn(async (_url?: string, _reason?: string) => true),
   message: vi.fn(),
 }))
 
@@ -23,6 +23,7 @@ import {
   AFTER_BUSY_DELAY_MS, STALE_RELOAD_COOLDOWN_MS, STALE_RELOAD_KEY,
   handleStaleChunk, installStaleChunkHandlers, isChunkLoadError, resetStaleChunkForTest,
 } from './staleChunk'
+import { pendingNavigation, resetNavigationForTest } from './navigationReason'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -33,6 +34,7 @@ beforeEach(() => {
   ctl.message.mockReset()
   sessionStorage.clear()
   resetStaleChunkForTest()
+  resetNavigationForTest()
 })
 
 afterEach(() => {
@@ -58,7 +60,8 @@ describe('isChunkLoadError', () => {
 describe('handleStaleChunk', () => {
   it('不忙：刷新到要去的地址，并记下时间', () => {
     handleStaleChunk('/drive/my')
-    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith('/drive/my')
+    // 原因要带过去，否则 applyUpdate 会把这次刷新记成"用户点了更新"
+    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith('/drive/my', 'stale-chunk')
     expect(Number(sessionStorage.getItem(STALE_RELOAD_KEY))).toBe(Date.now())
     expect(ctl.message).not.toHaveBeenCalled()
   })
@@ -74,6 +77,8 @@ describe('handleStaleChunk', () => {
     handleStaleChunk('/drive/my')
     expect(ctl.applyUpdate).not.toHaveBeenCalled()
     expect(ctl.needRefresh.value).toBe(true)
+    // 没刷新就不能留下"刷新原因"，否则之后别的原因的页面加载会被误认
+    expect(pendingNavigation()).toBeNull()
   })
 
   it('上次自动刷新已经过了冷却时间：照常刷', () => {
@@ -163,7 +168,7 @@ describe('installStaleChunkHandlers', () => {
     r.fail(new Error('boom'), '/calls')
     expect(ctl.applyUpdate).not.toHaveBeenCalled()
     r.fail(new TypeError('Failed to fetch dynamically imported module: /assets/CallsPage.js'), '/calls')
-    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith('/calls')
+    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith('/calls', 'stale-chunk')
   })
 
   it('非路由的懒加载失败（vite:preloadError）：延后一拍再处理，让路由先带地址', () => {
@@ -172,6 +177,6 @@ describe('installStaleChunkHandlers', () => {
     window.dispatchEvent(new Event('vite:preloadError'))
     expect(ctl.applyUpdate).not.toHaveBeenCalled()
     vi.advanceTimersByTime(0)
-    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith(undefined)
+    expect(ctl.applyUpdate).toHaveBeenCalledExactlyOnceWith(undefined, 'stale-chunk')
   })
 })

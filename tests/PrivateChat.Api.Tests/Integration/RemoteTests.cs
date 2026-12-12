@@ -856,6 +856,55 @@ public class RemoteTests
     }
 
     [PgFact]
+    public async Task Absence_end_records_which_side_was_missing()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+
+        // 控制端缺席满 30 秒：缺的是控制端，缺席时长不短于 30 秒
+        var first = await StartAsync(x.Admin, agent.DeviceId);
+        await ConsentAsync(agent, first.Id, true);
+        using (var agentWs = await ConnectAgentWsAsync(x.App, agent, first.Id))
+        {
+            Assert.False(await ReceivePeerAsync(agentWs));
+            await SweepAsync(x.App, TimeSpan.FromSeconds(31));
+        }
+        var byController = await EndedRowAsync(x.App, first.Id);
+        Assert.Equal(("disconnected", "controller"), (byController.EndReason, byController.EndMissing));
+        Assert.InRange(byController.EndAbsentMs ?? 0, 30_000, 60_000);
+
+        // 被控端缺席满 90 秒（控制端一直在）：缺的是被控端
+        var second = await StartAsync(x.Admin, agent.DeviceId);
+        await ConsentAsync(agent, second.Id, true);
+        using (var agentWs = await ConnectAgentWsAsync(x.App, agent, second.Id))
+        using (var controllerWs = await ConnectControllerWsAsync(x.App, "admin@example.com", second.Id))
+        {
+            Assert.True(await ReceivePeerAsync(controllerWs));
+            await agentWs.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", default);
+            Assert.False(await ReceivePeerAsync(controllerWs));
+            await SweepAsync(x.App, TimeSpan.FromSeconds(60));
+            Assert.Equal(RemoteSessionState.Active, (await (await x.Admin.GetAsync($"/api/remote/sessions/{second.Id}")).ReadAsync<RemoteSessionDto>()).State);
+            await SweepAsync(x.App, TimeSpan.FromSeconds(91));
+        }
+        var byAgent = await EndedRowAsync(x.App, second.Id);
+        Assert.Equal(("disconnected", "agent"), (byAgent.EndReason, byAgent.EndMissing));
+        Assert.InRange(byAgent.EndAbsentMs ?? 0, 90_000, 120_000);
+
+        // 正常挂断不带这两个值
+        var third = await StartAsync(x.Admin, agent.DeviceId);
+        await x.Admin.PostAsync($"/api/remote/sessions/{third.Id}/end", null);
+        var plain = await EndedRowAsync(x.App, third.Id);
+        Assert.Equal(("controller", null, null), (plain.EndReason, plain.EndMissing, plain.EndAbsentMs));
+    }
+
+    private static async Task<RemoteSession> EndedRowAsync(ApiFactory app, Guid id)
+    {
+        using var scope = app.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<AppDbContext>().RemoteSessions.AsNoTracking().SingleAsync(s => s.Id == id);
+    }
+
+    [PgFact]
     public async Task Losing_permission_ends_the_session_and_blocks_reconnecting()
     {
         await using var x = await SetupAsync();

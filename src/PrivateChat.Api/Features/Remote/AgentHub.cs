@@ -30,7 +30,7 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
         try
         {
             logger.LogInformation("Agent 上线：设备 {Device}", deviceId);
-            await connections.RecordServerAsync(deviceId, "online", "ok");
+            await connections.RecordServerAsync(deviceId, "online", "ok", transport: DeviceConnectionLogService.TransportOf(Context));
             await notifier.DeviceChangedAsync(deviceId);
             foreach (var request in await remote.OpenRequestsAsync(deviceId, Context.ConnectionAborted))
                 await Clients.Caller.SendAsync(AgentHubEvents.SessionRequested, request);
@@ -41,7 +41,7 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
             // OnConnectedAsync 抛异常时 SignalR 不会再调 OnDisconnectedAsync：自己把登记撤掉，免得一直显示在线；连接记录也在这里记下线
             var current = agents.Disconnected(deviceId, Context.ConnectionId);
             await connections.RecordServerAsync(deviceId, "offline", DeviceConnectionLogService.OfflineOutcome(ex, current),
-                DeviceConnectionLogService.CodeOf(ex), ConnectedMs());
+                DeviceConnectionLogService.CodeOf(ex), ConnectedMs(), DeviceConnectionLogService.TransportOf(Context));
             if (current) await notifier.DeviceChangedAsync(deviceId);
             throw;
         }
@@ -54,7 +54,7 @@ public sealed class AgentHub(AgentRegistry agents, RemoteService remote, RemoteN
             var current = agents.Disconnected(deviceId, Context.ConnectionId);
             var outcome = DeviceConnectionLogService.OfflineOutcome(exception, current);
             var connectedMs = ConnectedMs();
-            await connections.RecordServerAsync(deviceId, "offline", outcome, DeviceConnectionLogService.CodeOf(exception), connectedMs);
+            await connections.RecordServerAsync(deviceId, "offline", outcome, DeviceConnectionLogService.CodeOf(exception), connectedMs, DeviceConnectionLogService.TransportOf(Context));
             if (current)
             {
                 logger.LogInformation("Agent 下线：设备 {Device}（{Outcome}，连了 {Seconds} 秒）", deviceId, outcome, connectedMs / 1000);

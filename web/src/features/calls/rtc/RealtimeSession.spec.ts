@@ -126,3 +126,135 @@ describe('RealtimeSession 订阅重试', () => {
     expect(pulls).toHaveLength(1)
   })
 })
+
+describe('RealtimeSession 遥测', () => {
+  /** 能改状态、能派发 connectionstatechange 的假连接；按建出来的顺序：先发布、后订阅 */
+  class StatefulPeerConnection {
+    static made: StatefulPeerConnection[] = []
+    connectionState = 'new'
+    iceGatheringState = 'complete'
+    signalingState = 'stable'
+    statsError = false
+    private readonly listeners: (() => void)[] = []
+    constructor() { StatefulPeerConnection.made.push(this) }
+    addEventListener(type: string, cb: () => void): void { if (type === 'connectionstatechange') this.listeners.push(cb) }
+    removeEventListener(): void {}
+    close(): void {}
+    async getStats(): Promise<Map<string, unknown>> {
+      if (this.statsError) throw new Error('boom')
+      return new Map([['T1', { id: 'T1', type: 'transport' }]])
+    }
+    set(state: string): void {
+      this.connectionState = state
+      for (const cb of this.listeners) cb()
+    }
+  }
+
+  const signaling: Signaling = {
+    publish: async () => { throw new Error('not used') },
+    unpublish: async () => ({ answer: null }),
+    pull: async (tracks) => ({
+      requiresImmediateRenegotiation: false, offer: null,
+      tracks: tracks.map((t): PulledTrack => ({ participantId: t.participantId, trackName: t.trackName, kind: 'Audio', mid: `mid-${t.trackName}`, errorCode: null })),
+    }),
+    renegotiate: async () => undefined,
+    closePulled: async () => undefined,
+  }
+
+  let log: string[]
+  const open = (throwing = false) => {
+    const s = new RealtimeSession([], signaling, {
+      onRemoteTrack: () => undefined,
+      onRemoteTrackGone: () => undefined,
+      onConnectionLost: (reason, connection) => { log.push(`lost ${reason}/${connection}`) },
+      onFirstConnected: (c) => { log.push(`first ${c}`) },
+      onDisconnectEpisode: (e) => {
+        log.push(`episode ${e.connection} ${e.recovered} ${e.durationMs}`)
+        if (throwing) throw new Error('telemetry exploded')
+      },
+    })
+    const [pub, sub] = StatefulPeerConnection.made.slice(-2) as [StatefulPeerConnection, StatefulPeerConnection]
+    return { s, pub, sub }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 0 })
+    vi.stubGlobal('RTCPeerConnection', StatefulPeerConnection)
+    StatefulPeerConnection.made = []
+    log = []
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('第一次连通各报一次；宽限期内自己好了的断开记成 recovered，不重连', async () => {
+    const { s, pub, sub } = open()
+    pub.set('connected')
+    sub.set('connected')
+    sub.set('disconnected')
+    await vi.advanceTimersByTimeAsync(2000)
+    sub.set('connected')
+    pub.set('connected')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(log).toEqual(['first publish', 'first subscribe', 'episode subscribe true 2000'])
+    s.close()
+  })
+
+  it('宽限期到了还没好：先记一段没好的断开，再照旧整体重连（宽限 5 秒不变）', async () => {
+    const { s, pub } = open()
+    pub.set('connected')
+    pub.set('disconnected')
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(log).toEqual(['first publish'])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(log).toEqual(['first publish', 'episode publish false 5000', 'lost ice-disconnected/publish'])
+    s.close()
+    expect(log).toHaveLength(3)
+  })
+
+  it('断开后转成 failed、或者连接被关掉：都记成没好', async () => {
+    const a = open()
+    a.sub.set('connected')
+    a.sub.set('disconnected')
+    await vi.advanceTimersByTimeAsync(800)
+    a.sub.set('failed')
+    expect(log).toEqual(['first subscribe', 'episode subscribe false 800', 'lost ice-failed/subscribe'])
+    a.s.close()
+
+    log = []
+    const b = open()
+    b.pub.set('disconnected')
+    await vi.advanceTimersByTimeAsync(1200)
+    b.s.close()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(log).toEqual(['episode publish false 1200'])
+  })
+
+  it('遥测回调抛错不影响重连', async () => {
+    const { s, pub } = open(true)
+    pub.set('disconnected')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(log).toEqual(['episode publish false 5000', 'lost ice-disconnected/publish'])
+    s.close()
+  })
+
+  it('stats：两条连接的统计和 mid 对照；拿不到的那条是 null，不抛错', async () => {
+    const { s, pub, sub } = open()
+    s.setSubscriptions([{ participantId: 'p-dad', trackName: 'a', kind: 'Audio' }])
+    await vi.advanceTimersByTimeAsync(0)
+    sub.statsError = true
+    sub.connectionState = 'disconnected'
+    const st = await s.stats()
+    expect(st.pub).toBeInstanceOf(Map)
+    expect(st.sub).toBeNull()
+    expect([...st.subKinds]).toEqual([['mid-a', 'Audio']])
+    expect([...st.pubKinds]).toEqual([])
+    expect(st.disconnected).toEqual({ publish: false, subscribe: true })
+    expect(s.disconnected()).toEqual({ publish: false, subscribe: true })
+    pub.statsError = false
+    s.close()
+    expect(await s.stats()).toMatchObject({ pub: null, sub: null })
+  })
+})

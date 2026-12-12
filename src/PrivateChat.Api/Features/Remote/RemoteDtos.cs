@@ -114,4 +114,4 @@ public sealed record ConnectionEventDto(string Source, string Kind, DateTimeOffs
 
 /// <summary>一次远程：会话本身的记录（谁、何时、怎么结束的），加上被控端、控制端各自报的汇总（哪边没报过就是空）。</summary>
 public sealed record SessionTelemetryDto(Guid SessionId, DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? EndReason, RemoteSessionMode Mode, string ControllerName,
-    DateTimeOffset UpdatedAt, AgentSessionTelemetry? Agent, ViewerSessionTelemetry? Viewer);
+    DateTimeOffset UpdatedAt, AgentSessionTelemetry? Agent, ViewerSessionTelemetry? Viewer, string? EndMissing = null, int? EndAbsentMs = null);

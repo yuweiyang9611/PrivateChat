@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using PrivateChat.Api.Features.Auth;
+using PrivateChat.Api.Features.Remote;
 using PrivateChat.Api.Features.Notifications;
 using PrivateChat.Api.Infrastructure;
 
@@ -105,12 +107,18 @@ public sealed class PresenceTracker
 }
 
 [Authorize]
-public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTracker presence, PushService push) : Hub
+public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTracker presence, PushService push, ILogger<ChatHub> logger) : Hub
 {
+    /// <summary>Context.Items 里这个连接连上的时刻（Stopwatch 时间戳），断开时算连了多久（只进日志）。</summary>
+    private const string ConnectedAtKey = "privatechat.connectedAt";
+
     public override async Task OnConnectedAsync()
     {
         var user = Context.User!;
         var userId = user.UserId();
+        Context.Items[ConnectedAtKey] = Stopwatch.GetTimestamp();
+        // 聊天连接断线重连的原因复盘用：只记用户 Id 前 8 位和传输方式，不进库
+        logger.LogInformation("聊天连接上线：用户 {User}，传输 {Transport}", userId.ToString()[..8], DeviceConnectionLogService.TransportOf(Context) ?? "unknown");
         var role = user.Role();
         var id = Context.ConnectionId;
         var ct = Context.ConnectionAborted;
@@ -142,6 +150,9 @@ public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTr
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         var userId = Context.User!.UserId();
+        var seconds = Context.Items.TryGetValue(ConnectedAtKey, out var start) && start is long t ? (int)Stopwatch.GetElapsedTime(t).TotalSeconds : -1;
+        logger.LogInformation("聊天连接断开：用户 {User}，传输 {Transport}，连了 {Seconds} 秒，{Reason}",
+            userId.ToString()[..8], DeviceConnectionLogService.TransportOf(Context) ?? "unknown", seconds, exception?.GetType().Name ?? "closed");
         if (presence.Disconnected(userId, Context.ConnectionId))
             await Clients.Others.SendAsync(ChatEvents.Presence, new { userId, online = false, lastSeenAt = DateTimeOffset.UtcNow });
         await base.OnDisconnectedAsync(exception);

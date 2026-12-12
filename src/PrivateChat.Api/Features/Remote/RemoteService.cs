@@ -455,7 +455,7 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
     }
 
     /// <summary>带条件地结束：已经结束的不动。返回这次是否真的结束了它。通知不受调用方取消影响。</summary>
-    public async Task<bool> EndCoreAsync(Guid id, string reason, Expression<Func<RemoteSession, bool>>? only = null)
+    public async Task<bool> EndCoreAsync(Guid id, string reason, Expression<Func<RemoteSession, bool>>? only = null, string? missing = null, int? absentMs = null)
     {
         var now = DateTimeOffset.UtcNow;
         var target = db.RemoteSessions.Where(s => s.Id == id && s.EndedAt == null);
@@ -463,8 +463,11 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         var changed = await target.ExecuteUpdateAsync(set => set
             .SetProperty(s => s.State, RemoteSessionState.Ended)
             .SetProperty(s => s.EndedAt, now)
-            .SetProperty(s => s.EndReason, reason));
+            .SetProperty(s => s.EndReason, reason)
+            .SetProperty(s => s.EndMissing, missing)
+            .SetProperty(s => s.EndAbsentMs, absentMs));
         if (changed == 0) return false;
+        if (missing is not null) logger.LogInformation("远程控制会话 {Session} 因缺席结束：缺 {Missing}，缺席 {AbsentMs} 毫秒", id, missing, absentMs);
         await AfterEndedAsync(id, reason);
         return true;
     }
@@ -505,8 +508,13 @@ public sealed class RemoteService(AppDbContext db, AgentRegistry agents, RemoteR
         foreach (var s in active)
         {
             var p = relay.Track(s.Id, s.Mode);
-            if ((!p.Agent && now - p.AgentAbsentSince > AgentAbsentTimeout) || (!p.Controller && now - p.ControllerAbsentSince > AbsentTimeout))
-                await EndCoreAsync(s.Id, "disconnected");
+            var agentGone = !p.Agent && now - p.AgentAbsentSince > AgentAbsentTimeout;
+            var controllerGone = !p.Controller && now - p.ControllerAbsentSince > AbsentTimeout;
+            if (!agentGone && !controllerGone) continue;
+            // 结束原因的值不变（界面和被控端都在用），缺的是哪一端另记，复盘时才分得清
+            var missing = agentGone && controllerGone ? "both" : agentGone ? "agent" : "controller";
+            var absent = TimeSpan.FromTicks(Math.Max(agentGone ? (now - p.AgentAbsentSince).Ticks : 0, controllerGone ? (now - p.ControllerAbsentSince).Ticks : 0));
+            await EndCoreAsync(s.Id, "disconnected", null, missing, (int)Math.Min(int.MaxValue, absent.TotalMilliseconds));
         }
 
         // 中继里还挂着、会话却已结束的（结束和连上恰好同时发生）：关掉

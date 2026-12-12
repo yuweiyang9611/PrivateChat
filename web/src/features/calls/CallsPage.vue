@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import { House, Phone, VideoCamera } from '@element-plus/icons-vue'
 import { callsApi, type CallDto, type CallType, type CallUsageDto } from './api'
+import { copyCallDiagnostics } from './telemetryApi'
 import { callDuration, callOutcome, outcomeText } from './format'
 import { callsSupported } from './rtc/media'
 import { useCallsStore } from '@/stores/calls'
@@ -85,6 +87,20 @@ function dial(userId: string, type: CallType): void {
 function gigabytes(bytes: number): string {
   return (bytes / 1024 ** 3).toFixed(bytes > 1024 ** 3 ? 1 : 2)
 }
+
+// 管理员排查通话问题：把最近通话的遥测原样复制出去分析，页面上不展示
+const copyingDiagnostics = ref(false)
+async function copyDiagnostics(): Promise<void> {
+  copyingDiagnostics.value = true
+  try {
+    const n = await copyCallDiagnostics()
+    ElMessage.success(t('calls.diagnosticsCopied', { n }))
+  } catch {
+    ElMessage.error(t('calls.diagnosticsCopyFailed'))
+  } finally {
+    copyingDiagnostics.value = false
+  }
+}
 </script>
 
 <template>
@@ -158,6 +174,11 @@ function gigabytes(bytes: number): string {
       <p v-if="usage" class="text-center text-xs" style="color: var(--pc-text-muted)" data-testid="call-usage">
         {{ t('calls.usage', { n: usage.calls, minutes: Math.round(usage.seconds / 60), gb: gigabytes(usage.egressBytesEstimate) }) }}
       </p>
+      <div v-if="session.isAdmin" class="text-center">
+        <el-button text size="small" :loading="copyingDiagnostics" data-testid="copy-call-diagnostics" @click="copyDiagnostics">
+          {{ t('calls.copyDiagnostics') }}
+        </el-button>
+      </div>
     </div>
   </div>
 </template>
