@@ -428,6 +428,7 @@ export class ViewerTelemetry {
 
   /** RemoteClient 关了（会话结束、被别的窗口顶掉、离开页面）：正停着的画面算到这里为止，时长也停在这里 */
   stop(now: number): void {
+    this.startup.stopped(now)
     // 客户端关了：还在快速线路上的这一段到此为止（被接手后新客户端接着用同一份遥测，不能把中间这段空档也算进去）
     this.fastShowing(now, false)
     this.update(now, { ...this.state, connected: false })
@@ -548,8 +549,8 @@ export class ViewerTelemetry {
     this.revision++
   }
 
-  /** 到现在为止的汇总。正停着的画面（已经算得上卡住的）也算进去，但不记下来：之后出了帧再按实际的算 */
-  snapshot(now: number, env: ViewerEnvironment, final: boolean): ViewerSessionTelemetry {
+  /** 报告和续记快照都算到此刻（包括最后一次 tick 后的零头和正在卡住的画面），不改变正在采集的数。 */
+  private totalsAt(now: number) {
     let { freezes, longestFreezeMs, freezeMsTotal, totalMs, visibleMs, relayMs, realtimeMs } = this
     const last = this.lastFrameAt
     const keyFrom = this.watching && last !== null ? this.keyStallFrom(last) : null
@@ -565,6 +566,11 @@ export class ViewerTelemetry {
       if (this.state.connected && this.state.line === 'relay') relayMs += pending
       else if (this.state.connected && this.state.line === 'realtime') realtimeMs += pending
     }
+    return { freezes, longestFreezeMs, freezeMsTotal, totalMs, visibleMs, relayMs, realtimeMs }
+  }
+
+  snapshot(now: number, env: ViewerEnvironment, final: boolean): ViewerSessionTelemetry {
+    const { freezes, longestFreezeMs, freezeMsTotal, totalMs, visibleMs, relayMs, realtimeMs } = this.totalsAt(now)
     const optional = (s: Series): TelemetryStat | null => (s.samples ? s.stat() : null)
     const desktop = this.desktopTimes(now)
     return {
@@ -628,16 +634,10 @@ export class ViewerTelemetry {
       lossPermille: this.lossPermille.toJSON(),
       lineProblems: this.lineProblems.toJSON(),
       errors: this.errors.toJSON(),
-      totalMs: this.totalMs,
-      visibleMs: this.visibleMs,
+      ...this.totalsAt(now),
       pageLoads: this.pageLoads,
       reloads: { ...this.reloads },
       quiet: { count: this.quietCount, longestMs: this.quietLongestMs },
-      relayMs: this.relayMs,
-      realtimeMs: this.realtimeMs,
-      freezes: this.freezes,
-      longestFreezeMs: this.longestFreezeMs,
-      freezeMsTotal: this.freezeMsTotal,
       keyFrameRequests: this.keyFrameRequests,
       maxFpsCaps: this.maxFpsCaps,
       minMaxFps: this.minMaxFps,

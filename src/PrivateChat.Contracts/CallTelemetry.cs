@@ -51,11 +51,14 @@ public sealed record CallTelemetryEnv(string? Browser, string? Platform, string?
 /// <param name="RingMs">主叫：从进入到对方接听。</param>
 public sealed record CallStartupTelemetry(
     string? Entry, int? MicMs, int? JoinMs, int? PublishMs, int? PubConnectedMs, int? SubConnectedMs,
-    int? FirstRemoteTrackMs, int? FirstAudioPacketMs, int? FirstAudioPlayingMs, int? RingMs);
+    int? FirstRemoteTrackMs, int? FirstAudioPacketMs, int? FirstAudioPlayingMs, int? RingMs, int? FirstVideoFrameMs = null);
 
 /// <param name="Pub">发布连接最后选中的本地候选。</param>
 /// <param name="Sub">订阅连接最后选中的本地候选。</param>
-public sealed record CallPathTelemetry(CallCandidateTelemetry? Pub, CallCandidateTelemetry? Sub, TelemetryStat? RttMs, CallDisconnectTelemetry? Disconnects);
+/// <param name="PublishDisconnects">发布连接断开时的统计，WithMedia 只看本地发送包。</param>
+/// <param name="SubscribeDisconnects">订阅连接断开时的统计，WithMedia 只看本地收到的包。</param>
+public sealed record CallPathTelemetry(CallCandidateTelemetry? Pub, CallCandidateTelemetry? Sub, TelemetryStat? RttMs, CallDisconnectTelemetry? Disconnects,
+    CallDisconnectTelemetry? PublishDisconnects = null, CallDisconnectTelemetry? SubscribeDisconnects = null);
 
 /// <param name="LocalType">host / srflx / prflx / relay（relay = 经 TURN 中转）。</param>
 /// <param name="Protocol">udp / tcp。</param>
@@ -64,20 +67,25 @@ public sealed record CallCandidateTelemetry(string? LocalType, string? Protocol,
 
 /// <param name="Count">进入 disconnected 的次数。</param>
 /// <param name="Recovered">宽限期内自己好了的次数。</param>
-/// <param name="WithMedia">断开期间还在收到包的次数。</param>
+/// <param name="WithMedia">断开期间在对应连接上仍然观察到发包（发布）或收包（订阅）的次数。</param>
 /// <param name="LongestMs">最长一次。</param>
 public sealed record CallDisconnectTelemetry(int Count, int Recovered, int WithMedia, int LongestMs);
 
 /// <param name="ConcealPermille">丢包补偿：(Δconcealed − ΔsilentConcealed) / ΔtotalSamplesReceived，千分比。</param>
-/// <param name="Outages">断流：对方在发布、已经收到过包，之后整个采样窗口一个包都没来。</param>
+/// <param name="Outages">断流：对方在发布、已经收到过包，之后整段没来包，包括重建时的等待。</param>
+/// <param name="RebuildGapMs">OutageMsTotal 中拆旧连接到首次观测新音频包的部分（含尚未恢复的时长）。</param>
 public sealed record CallAudioTelemetry(
     int Seconds, TelemetryStat? LossPermille, TelemetryStat? ConcealPermille, TelemetryStat? JitterBufferMs, int? ConcealmentEvents,
-    int Outages, int OutageMsTotal, int LongestOutageMs);
+    int Outages, int OutageMsTotal, int LongestOutageMs, int? RebuildGapMs = null);
 
+/// <summary>收发码率按 RTP 字节增量和采样间隔计算（kbps）；丢包率和 NACK / PLI / FIR 请求均为接收侧。</summary>
 public sealed record CallVideoTelemetry(
     int ReceiveSeconds, TelemetryStat? Fps, TelemetryStat? Height, int? Freezes, int? FreezeMs,
     int SendSeconds, TelemetryStat? SentFps, TelemetryStat? SentHeight,
-    int? LimitedByBandwidthSeconds, int? LimitedByCpuSeconds, int? ResolutionChanges);
+    int? LimitedByBandwidthSeconds, int? LimitedByCpuSeconds, int? ResolutionChanges,
+    TelemetryStat? ReceivedKbps = null, TelemetryStat? SentKbps = null, TelemetryStat? LossPermille = null,
+    int? NackCount = null, int? PliCount = null, int? FirCount = null,
+    int? RetransmittedPacketsReceived = null, int? RetransmittedPacketsSent = null);
 
 /// <param name="MicEverHadEnergy">这通通话里麦克风采到过声音没有（浏览器拿不到能量时为空）。</param>
 /// <param name="MicSilentLongestMs">麦克风开着（没静音）却连续 ≥15 秒没有能量，最长一次。</param>
@@ -98,6 +106,10 @@ public sealed record CallPageTelemetry(int HiddenSeconds, int HiddenCount, int F
 /// <param name="ReadyMs">从开始重建到重新发布成功（含等待）。</param>
 /// <param name="FirstRemoteMs">从开始重建到收到对方的第一条媒体轨道。</param>
 /// <param name="PullRetries">这一轮拿到对方媒体之前订阅重试的次数。</param>
+/// <param name="PubConnectedMs">从本轮开始到新发布连接首次连通。</param>
+/// <param name="SubConnectedMs">从本轮开始到新订阅连接首次连通。</param>
+/// <param name="FirstAudioPacketMs">从本轮开始到首次在接收统计中观测到对方话音包。</param>
+/// <param name="FirstVideoFrameMs">从本轮开始到首次观测到解码成功的摄像头或屏幕帧。</param>
 public sealed record CallRebuildEvent(
     string? Reason,
     string? Connection,
@@ -108,7 +120,8 @@ public sealed record CallRebuildEvent(
     int? PublishMs,
     int? ReadyMs,
     int? FirstRemoteMs,
-    int PullRetries);
+    int PullRetries,
+    int? PubConnectedMs = null, int? SubConnectedMs = null, int? FirstAudioPacketMs = null, int? FirstVideoFrameMs = null);
 
 public static class CallTelemetryCodes
 {

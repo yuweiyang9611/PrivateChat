@@ -19,6 +19,8 @@ describe('通话记录的显示', () => {
     expect(callOutcome('Cancelled', 'dad', 'me')).toBe('missed-by-me')
     expect(callOutcome('Cancelled', 'dad', 'dad')).toBe('cancelled')
     expect(callOutcome('Completed', 'dad', 'me')).toBe('completed')
+    expect(callOutcome('TimedOut', 'dad', 'me')).toBe('timed-out')
+    expect(outcomeText('timed-out', 75)).toEqual({ key: 'calls.outcome.timedOut', params: { d: '01:15' } })
     expect(outcomeText('completed', 75)).toEqual({ key: 'calls.outcome.completed', params: { d: '01:15' } })
     expect(outcomeText('missed-by-me', 0)).toEqual({ key: 'calls.outcome.missed' })
   })

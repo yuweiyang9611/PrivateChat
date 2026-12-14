@@ -77,11 +77,33 @@ describe('控制端起播计时', () => {
         { attempt: 1, outcome: 'cancelled', totalMs: 500, publisherWaitMs: 400, pullToFirstFrameMs: 100 },
         { attempt: 2, outcome: 'firstFrame', totalMs: 45, publisherWaitMs: 25, pullToFirstFrameMs: 20 },
       ] })
-    const route = requestedSessionRoute('demo', 40_000)
-    expect(requestTimeInDocument(route.state, 'demo', performance.timeOrigin)).toBe(40_000)
-    expect(requestTimeInDocument(route.state, 'demo', performance.timeOrigin + 1)).toBeNull()
-    expect(requestTimeInDocument(route.state, 'other', performance.timeOrigin)).toBeNull()
-    expect(requestTimeInDocument(null, 'demo', performance.timeOrigin)).toBeNull()
+  })
+
+  it('只有发起导航的文档和会话能取一次点击时刻，历史记录里的旧点击、未来时刻不能冒充新请求', () => {
+    const { timeOrigin } = performance
+    const { state } = requestedSessionRoute('demo', 40_000)
+    expect(requestTimeInDocument(state, 'demo', timeOrigin + 1, 41_000)).toBeNull()
+    expect(requestTimeInDocument(state, 'other', timeOrigin, 41_000)).toBeNull()
+    expect(requestTimeInDocument(null, 'demo', timeOrigin, 41_000)).toBeNull()
+    expect(requestTimeInDocument(state, 'demo', timeOrigin, 41_000)).toBe(40_000)
+    expect(requestTimeInDocument(state, 'demo', timeOrigin, 41_001)).toBeNull()
+    expect(requestTimeInDocument(requestedSessionRoute('old', 0).state, 'old', timeOrigin, 48 * 60_000)).toBeNull()
+    expect(requestTimeInDocument(requestedSessionRoute('future', 100).state, 'future', timeOrigin, 99)).toBeNull()
+  })
+
+  it('首帧前被接手，回来后不把中间的空档算进最初的点击和连接耗时', () => {
+    const t = new ViewerTelemetry()
+    t.startup.requested(0)
+    t.startup.connecting(100)
+    t.startup.fastRequested(200)
+    t.stop(300)
+    const back = 48 * 60_000
+    t.startup.connecting(back)
+    t.startup.painted(back + 50, 'relay')
+    expect(t.startup.snapshot(back + 50)).toMatchObject({
+      firstFrameLine: 'relay', requestToFirstFrameMs: null, connectToFirstFrameMs: null,
+      attempts: [{ attempt: 1, outcome: 'cancelled', totalMs: 100 }],
+    })
   })
 
   it('候选统计晚于首帧时仍归原尝试，刷新和失败只保留安全摘要', () => {

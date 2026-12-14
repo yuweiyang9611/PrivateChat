@@ -15,7 +15,14 @@ export const MIC_SILENT_MIN_MS = 15_000
 export type CandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
 export interface CallPathEnd { localType: CandidateType; protocol: 'udp' | 'tcp' | null; relayProtocol: 'udp' | 'tcp' | 'tls' | null }
 export interface CallDisconnects { count: number; recovered: number; withMedia: number; longestMs: number }
-export interface CallPathTelemetry { pub: CallPathEnd | null; sub: CallPathEnd | null; rttMs: TelemetryStat | null; disconnects: CallDisconnects }
+export interface CallPathTelemetry {
+  pub: CallPathEnd | null
+  sub: CallPathEnd | null
+  rttMs: TelemetryStat | null
+  disconnects: CallDisconnects
+  publishDisconnects: CallDisconnects
+  subscribeDisconnects: CallDisconnects
+}
 
 export interface CallAudioQuality {
   seconds: number
@@ -26,6 +33,8 @@ export interface CallAudioQuality {
   outages: number
   outageMsTotal: number
   longestOutageMs: number
+  /** 断流中从拆掉旧连接到首次观测到新声音包的部分。 */
+  rebuildGapMs: number
 }
 
 export interface CallVideoQuality {
@@ -40,6 +49,14 @@ export interface CallVideoQuality {
   limitedByBandwidthSeconds: number | null
   limitedByCpuSeconds: number | null
   resolutionChanges: number | null
+  receivedKbps: TelemetryStat | null
+  sentKbps: TelemetryStat | null
+  lossPermille: TelemetryStat | null
+  nackCount: number | null
+  pliCount: number | null
+  firCount: number | null
+  retransmittedPacketsReceived: number | null
+  retransmittedPacketsSent: number | null
 }
 
 export interface CallStatsSummary {
@@ -76,11 +93,15 @@ export interface CallStatsInput {
   localCamOn: boolean
   /** 对方有人开着摄像头（同上，对方的占位画面不算） */
   remoteCamOn: boolean
+  /** 有开着麦克风的远端说话轨道。关麦或离开期间不累计重建空档。 */
+  remoteVoiceActive?: boolean
 }
 
 export interface CallStatsSampleResult {
   /** 已经收到过对方说话声音的包 */
   voicePackets: boolean
+  /** 对方的摄像头或共享屏幕已有成功解码的帧。 */
+  videoDecoded: boolean
 }
 
 type Stats = Record<string, unknown>
@@ -150,6 +171,35 @@ class VideoAgg {
   bandwidthS: number | null = null
   cpuS: number | null = null
   resolutionChanges: number | null = null
+  readonly receivedKbps = new Series()
+  readonly sentKbps = new Series()
+  readonly lossPermille = new Series()
+  nackCount: number | null = null
+  pliCount: number | null = null
+  firCount: number | null = null
+  retransmittedPacketsReceived: number | null = null
+  retransmittedPacketsSent: number | null = null
+
+  receive(s: Stats, p: Stats | undefined, windowMs: number): void {
+    this.nackCount = add(this.nackCount, delta(s, p, 'nackCount'))
+    this.pliCount = add(this.pliCount, delta(s, p, 'pliCount'))
+    this.firCount = add(this.firCount, delta(s, p, 'firCount'))
+    this.retransmittedPacketsReceived = add(this.retransmittedPacketsReceived, delta(s, p, 'retransmittedPacketsReceived'))
+    if (!p || windowMs <= 0) return
+    const bytes = delta(s, p, 'bytesReceived')
+    if (bytes !== null && num(p.bytesReceived) !== null) this.receivedKbps.add(bytes * 8 / windowMs)
+    const received = delta(s, p, 'packetsReceived')
+    const lost = delta(s, p, 'packetsLost')
+    if (lost !== null && received !== null && num(p.packetsReceived) !== null && num(p.packetsLost) !== null && received + lost > 0)
+      this.lossPermille.add(1000 * lost / (received + lost))
+  }
+
+  send(s: Stats, p: Stats | undefined, windowMs: number): void {
+    this.retransmittedPacketsSent = add(this.retransmittedPacketsSent, delta(s, p, 'retransmittedPacketsSent'))
+    if (!p || windowMs <= 0) return
+    const bytes = delta(s, p, 'bytesSent')
+    if (bytes !== null && num(p.bytesSent) !== null) this.sentKbps.add(bytes * 8 / windowMs)
+  }
 
   report(): CallVideoQuality | null {
     if (this.receiveMs <= 0 && this.sendMs <= 0 && !this.fps.samples && !this.sentFps.samples) return null
@@ -165,6 +215,14 @@ class VideoAgg {
       limitedByBandwidthSeconds: this.bandwidthS === null ? null : Math.round(this.bandwidthS),
       limitedByCpuSeconds: this.cpuS === null ? null : Math.round(this.cpuS),
       resolutionChanges: this.resolutionChanges,
+      receivedKbps: stat(this.receivedKbps),
+      sentKbps: stat(this.sentKbps),
+      lossPermille: stat(this.lossPermille),
+      nackCount: this.nackCount,
+      pliCount: this.pliCount,
+      firCount: this.firCount,
+      retransmittedPacketsReceived: this.retransmittedPacketsReceived,
+      retransmittedPacketsSent: this.retransmittedPacketsSent,
     }
   }
 }
@@ -189,13 +247,17 @@ export function createCallStats() {
   let longestOutageMs = 0
   let outageRun = 0
   let voicePackets = false
+  let gapSince: number | null = null
+  let rebuildGapMs = 0
 
   const video = new VideoAgg()
   const screen = new VideoAgg()
 
   const path: { pub: CallPathEnd | null; sub: CallPathEnd | null } = { pub: null, sub: null }
   const rtt = new Series()
-  const disconnects: CallDisconnects = { count: 0, recovered: 0, withMedia: 0, longestMs: 0 }
+  const emptyDisconnects = (): CallDisconnects => ({ count: 0, recovered: 0, withMedia: 0, longestMs: 0 })
+  const disconnects = emptyDisconnects()
+  const byDirection = { publish: emptyDisconnects(), subscribe: emptyDisconnects() }
   const prevDisconnected = { publish: false, subscribe: false }
   const mediaDuring = { publish: false, subscribe: false }
 
@@ -203,6 +265,19 @@ export function createCallStats() {
   let micEverHadEnergy = false
   let micSilentRun = 0
   let micSilentLongest = 0
+
+  function beginRebuild(at: number, expectingVoice: boolean): void {
+    if (voicePackets && expectingVoice) gapSince ??= at
+    voicePackets = false
+  }
+
+  function recordOutage(ms: number): void {
+    if (ms <= 0) return
+    if (outageRun === 0) outages++
+    outageRun += ms
+    outageMsTotal += ms
+    longestOutageMs = Math.max(longestOutageMs, outageRun)
+  }
 
   function kindOf(kinds: ReadonlyMap<string, TrackKind>, s: Stats): TrackKind | null {
     const mid = str(s.mid)
@@ -219,7 +294,8 @@ export function createCallStats() {
       lastSession = input.session
       prevDisconnected.publish = prevDisconnected.subscribe = false
       mediaDuring.publish = mediaDuring.subscribe = false
-      outageRun = 0
+      voicePackets = false
+      if (gapSince === null) outageRun = 0
       micSilentRun = 0
     }
     const dt = lastAt === null ? null : Math.max(0, input.at - lastAt)
@@ -232,6 +308,7 @@ export function createCallStats() {
 
     // ---- 收：订阅连接
     let voice = false
+    let videoDecoded = false
     let recv = 0
     let lost = 0
     let concealed: number | null = null
@@ -239,7 +316,8 @@ export function createCallStats() {
     let jbDelay = 0
     let jbEmitted = 0
     let outage = false
-    let allPackets = 0
+    let receivedPackets = 0
+    let sentPackets = 0
     if (input.sub) {
       for (const s of list(input.sub)) {
         if (s.type !== 'inbound-rtp' || typeof s.id !== 'string') continue
@@ -247,7 +325,7 @@ export function createCallStats() {
         const p = prev.get(key)
         next.set(key, s)
         const dRecv = delta(s, p, 'packetsReceived')
-        allPackets += dRecv ?? 0
+        if (p) receivedPackets += dRecv ?? 0
         const kind = kindOf(input.subKinds, s)
         if (s.kind === 'audio' && kind === 'Audio') {
           voice = true
@@ -271,12 +349,14 @@ export function createCallStats() {
             }
           }
           concealmentEvents = add(concealmentEvents, delta(s, p, 'concealmentEvents'))
-          // 断流：之前收到过包，这一整个窗口一个包都没来，而且播放那头在补偿（在等声音）。
-          // 补偿不涨（对方开了 DTX 在静音、或者拿不到这个字段）就拿不准，不算
-          if (rated && p && (num(p.packetsReceived) ?? 0) > 0 && dRecv === 0 && dAudible !== null && dAudible > 0) outage = true
+          // 长断流时补偿可能已转为静音。连接已断、仍有补偿或前一拍已确认断流才计入；正常 DTX 不算。
+          if (rated && p && (num(p.packetsReceived) ?? 0) > 0 && dRecv === 0 && input.remoteVoiceActive !== false &&
+              (input.disconnected.subscribe || (dConcealed ?? 0) > 0 || outageRun > 0)) outage = true
         } else if (s.kind === 'video' && (kind === 'Video' || kind === 'Screen')) {
           if (kind === 'Video' && !input.remoteCamOn) continue
+          if ((num(s.framesDecoded) ?? 0) > 0) videoDecoded = true
           const agg = kind === 'Video' ? video : screen
+          agg.receive(s, p, rated ? dt : 0)
           if (dt !== null) agg.receiveMs += dt
           agg.freezes = add(agg.freezes, delta(s, p, 'freezeCount'))
           const dFreeze = delta(s, p, 'totalFreezesDuration')
@@ -298,11 +378,17 @@ export function createCallStats() {
         if (jbEmitted > 0) jitterBuffer.add((jbDelay / jbEmitted) * 1000)
       }
     }
-    if (outage && dt !== null) {
-      if (outageRun === 0) outages++
-      outageRun += dt
-      outageMsTotal += dt
-      longestOutageMs = Math.max(longestOutageMs, outageRun)
+    if (gapSince !== null) {
+      // 跨重建时没有可比的 RTP 计数器，从拆连接到确认恢复单独计时，不重复加采样窗口。
+      if (voicePackets || input.remoteVoiceActive === false) {
+        const ms = Math.max(0, input.at - gapSince)
+        rebuildGapMs += ms
+        recordOutage(ms)
+        gapSince = null
+        outageRun = 0
+      }
+    } else if (outage && dt !== null) {
+      recordOutage(dt)
     } else {
       outageRun = 0
     }
@@ -320,6 +406,7 @@ export function createCallStats() {
         const key = `pub:${s.id}`
         const p = prev.get(key)
         next.set(key, s)
+        if (p) sentPackets += delta(s, p, 'packetsSent') ?? 0
         const kind = kindOf(input.pubKinds, s)
         if (s.kind === 'audio' && kind === 'Audio') {
           micSource = str(s.mediaSourceId) ?? micSource
@@ -328,6 +415,7 @@ export function createCallStats() {
         if (s.kind !== 'video' || (kind !== 'Video' && kind !== 'Screen')) continue
         if (kind === 'Video' && !input.localCamOn) continue
         const agg = kind === 'Video' ? video : screen
+        agg.send(s, p, rated ? dt : 0)
         if (dt !== null) agg.sendMs += dt
         const limits = s.qualityLimitationDurations as Stats | undefined
         const prevLimits = p?.qualityLimitationDurations as Stats | undefined
@@ -378,32 +466,39 @@ export function createCallStats() {
       if (rtts.length) rtt.add(Math.max(...rtts))
     }
 
-    // 断开期间还在收到包：上一次和这一次采样都在断开状态，窗口整个落在断开里才算，拿不准不算
+    // 仅看发生断开的那条连接。发布侧有发包不代表对方成功收到。
     for (const c of ['publish', 'subscribe'] as const) {
-      if (input.disconnected[c] && prevDisconnected[c] && dt !== null && allPackets > 0) mediaDuring[c] = true
+      const packets = c === 'publish' ? sentPackets : receivedPackets
+      if (input.disconnected[c] && prevDisconnected[c] && rated && packets > 0) mediaDuring[c] = true
       prevDisconnected[c] = input.disconnected[c]
     }
 
     prev = next
-    return { voicePackets }
+    return { voicePackets, videoDecoded }
   }
 
   /** RealtimeSession 报来的一次 disconnected 片段（结束时报） */
   function disconnectEnded(e: DisconnectEpisode): void {
     // 两次断开之间可能来不及采样。下一段的第一拍不能把中间恢复时收到的包算进去。
     prevDisconnected[e.connection] = false
-    disconnects.count++
-    if (e.recovered) disconnects.recovered++
-    if (mediaDuring[e.connection]) disconnects.withMedia++
+    for (const counter of [disconnects, byDirection[e.connection]]) {
+      counter.count++
+      if (e.recovered) counter.recovered++
+      if (mediaDuring[e.connection]) counter.withMedia++
+      counter.longestMs = Math.max(counter.longestMs, Math.max(0, Math.round(e.durationMs)))
+    }
     mediaDuring[e.connection] = false
-    disconnects.longestMs = Math.max(disconnects.longestMs, Math.max(0, Math.round(e.durationMs)))
   }
 
-  function report(): CallStatsSummary {
-    const hasAudio = audioMs > 0 || loss.samples > 0 || outages > 0
+  function report(at = lastAt ?? 0): CallStatsSummary {
+    const pendingGap = gapSince === null ? 0 : Math.max(0, at - gapSince)
+    const hasAudio = audioMs > 0 || loss.samples > 0 || outages > 0 || pendingGap > 0
     return {
       path: sampled || disconnects.count
-        ? { pub: path.pub ? { ...path.pub } : null, sub: path.sub ? { ...path.sub } : null, rttMs: stat(rtt), disconnects: { ...disconnects } }
+        ? {
+            pub: path.pub ? { ...path.pub } : null, sub: path.sub ? { ...path.sub } : null, rttMs: stat(rtt),
+            disconnects: { ...disconnects }, publishDisconnects: { ...byDirection.publish }, subscribeDisconnects: { ...byDirection.subscribe },
+          }
         : null,
       audio: hasAudio
         ? {
@@ -412,9 +507,10 @@ export function createCallStats() {
             concealPermille: stat(conceal),
             jitterBufferMs: stat(jitterBuffer),
             concealmentEvents,
-            outages,
-            outageMsTotal: Math.round(outageMsTotal),
-            longestOutageMs: Math.round(longestOutageMs),
+            outages: outages + (pendingGap > 0 && !outageRun ? 1 : 0),
+            outageMsTotal: Math.round(outageMsTotal + pendingGap),
+            longestOutageMs: Math.round(Math.max(longestOutageMs, outageRun + pendingGap)),
+            rebuildGapMs: Math.round(rebuildGapMs + pendingGap),
           }
         : null,
       video: video.report(),
@@ -424,7 +520,7 @@ export function createCallStats() {
     }
   }
 
-  return { sample, disconnectEnded, report }
+  return { sample, beginRebuild, disconnectEnded, report }
 }
 
 export type CallStats = ReturnType<typeof createCallStats>

@@ -170,6 +170,43 @@ public class CallTelemetrySanitizerTests
     }
 
     [Fact]
+    public void Recovery_and_screen_quality_have_independent_bounds_and_null_for_old_clients()
+    {
+        var input = Full();
+        var clean = CallTelemetrySanitizer.Report(input with
+        {
+            Events = [Event() with { PubConnectedMs = -1, SubConnectedMs = 1700, FirstAudioPacketMs = int.MaxValue, FirstVideoFrameMs = 2710 }],
+            Path = input.Path! with
+            {
+                PublishDisconnects = new CallDisconnectTelemetry(1, 0, 1, 3100),
+                SubscribeDisconnects = new CallDisconnectTelemetry(3, 0, -1, 5100),
+            },
+            Audio = input.Audio! with { RebuildGapMs = -2 },
+            Screen = Video() with
+            {
+                ReceivedKbps = Stat(400), SentKbps = Stat(1000), LossPermille = Stat(1800),
+                NackCount = 8, PliCount = -1, FirCount = int.MaxValue,
+                RetransmittedPacketsReceived = 4, RetransmittedPacketsSent = 9,
+            },
+        });
+        var ev = Assert.Single(clean.Events!);
+        Assert.Null(ev.PubConnectedMs);
+        Assert.Equal(1700, ev.SubConnectedMs);
+        Assert.Equal(86_400_000, ev.FirstAudioPacketMs);
+        Assert.Equal(2710, ev.FirstVideoFrameMs);
+        Assert.Equal(1, clean.Path!.PublishDisconnects!.WithMedia);
+        Assert.Equal(0, clean.Path.SubscribeDisconnects!.WithMedia);
+        Assert.Null(clean.Audio!.RebuildGapMs);
+        Assert.Equal(Stat(400), clean.Screen!.ReceivedKbps);
+        Assert.Equal(Stat(1000), clean.Screen.SentKbps);
+        Assert.Equal(Stat(1000), clean.Screen.LossPermille);
+        Assert.Equal((8, 0, 100_000_000, 4, 9), (clean.Screen.NackCount!.Value, clean.Screen.PliCount!.Value,
+            clean.Screen.FirCount!.Value, clean.Screen.RetransmittedPacketsReceived!.Value, clean.Screen.RetransmittedPacketsSent!.Value));
+        Assert.Null(clean.Video!.ReceivedKbps);
+        Assert.Null(clean.Video.NackCount);
+    }
+
+    [Fact]
     public void Old_reports_without_the_new_blocks_keep_them_null()
     {
         var clean = CallTelemetrySanitizer.Report(JsonSerializer.Deserialize<CallTelemetryReport>("""{"seconds":5,"rebuilds":0,"pullRetries":0}""", Web)!);

@@ -43,6 +43,7 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
     /// <summary>探测确认服务器开了快速线路后在后台预取的 ICE 配置（有效 5 分钟，避免收到切线请求后再走一次往返）。</summary>
     private const long RealtimeIceCacheMs = 5 * 60_000;
     private (long At, Task<RemoteRealtimeInfo?> Task)? _realtimeIcePrefetch;
+    private volatile bool _prefetchAfterFrame;
     // 服务端每个远程会话只保留一份发布登记。换 peer 时让已提交的请求结束后再提交新的。
     private readonly SemaphoreSlim _publishGate = new(1, 1);
     /// <summary>第几次接通（发给控制端，它据此知道要重新拉流）。</summary>
@@ -98,7 +99,7 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
     }
 
     /// <summary>问一次服务器这次远程能不能走快速线路；能的话补发一次 VideoConfig 告诉控制端。</summary>
-    public async Task ProbeRealtimeAsync(CancellationToken ct)
+    public async Task ProbeRealtimeAsync(AgentSessionRequest request, CancellationToken ct)
     {
         Interlocked.Exchange(ref _probeDeadline, clock.ElapsedMilliseconds + ProbeWaitMs);
         if (Environment.GetEnvironmentVariable(SessionRunner.RealtimeSwitchVariable)?.Trim().ToLowerInvariant() is "off" or "0" or "false")
@@ -120,8 +121,9 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             // 只问有没有（采集线程在等这个结果）；确认开了之后立刻在后台复用同一连接预取 ICE 凭据
             var asked = clock.ElapsedMilliseconds;
-            var offered = await api.GetRealtimeAsync(sessionId(), timeout.Token, withIce: false) is { Available: true };
-            AgentLog.Info($"服务器{(offered ? "开了" : "没开")}快速线路（问了 {clock.ElapsedMilliseconds - asked} ms）");
+            var offered = request.FastLineAvailable ?? (await api.GetRealtimeAsync(sessionId(), timeout.Token, withIce: false) is { Available: true });
+            var source = request.FastLineAvailable.HasValue ? "会话请求已告知" : $"问了 {clock.ElapsedMilliseconds - asked} ms";
+            AgentLog.Info($"服务器{(offered ? "开了" : "没开")}快速线路（{source}）");
             if (!offered) return;
             _realtimeOffered = true;
             // 采集线程等到了这个结果的话，第一份配置里就带着；没等到（超过 2 秒）才需要补发
@@ -129,7 +131,8 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
             lock (_lineGate)
             {
                 _realtimeProbed = true;
-                _realtimeIcePrefetch = (clock.ElapsedMilliseconds, PrefetchRealtimeIceAsync(ct));
+                _prefetchAfterFrame = request.StartLine == "relay" && !_realtimePending;
+                if (!_prefetchAfterFrame) _realtimeIcePrefetch = (clock.ElapsedMilliseconds, PrefetchRealtimeIceAsync(ct));
                 if (_realtimePending && peerConnected() && !stopped.IsCancellationRequested && _line is null && _openingLine is null)
                     _openingLine = pendingAttempt = new PublisherOpening(telemetry?.BeginPublisherAttempt());
                 _realtimePending = false;
@@ -153,6 +156,18 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
         {
             AgentLog.Info("控制端要走快速线路，开始接通");
             _ = Task.Run(() => OpenRealtimeAsync(pendingAttempt));
+        }
+    }
+
+    // 标准线路先送出画面，再准备手动切线所需的 ICE 信息。
+    public void FrameSent()
+    {
+        if (!_prefetchAfterFrame) return;
+        lock (_lineGate)
+        {
+            if (!_prefetchAfterFrame || stopped.IsCancellationRequested) return;
+            _prefetchAfterFrame = false;
+            _realtimeIcePrefetch = (clock.ElapsedMilliseconds, Task.Run(() => PrefetchRealtimeIceAsync(stopped)));
         }
     }
 
@@ -212,6 +227,7 @@ internal sealed class SessionRealtimeCoordinator(ServerApi api, Func<Guid> sessi
                 return;
             }
             _realtimePending = false;
+            _prefetchAfterFrame = false;
             _openingLine = attempt = new PublisherOpening(telemetry?.BeginPublisherAttempt());
         }
         AgentLog.Info("控制端要走快速线路，开始接通");

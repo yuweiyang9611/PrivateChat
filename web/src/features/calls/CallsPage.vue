@@ -7,6 +7,7 @@ import { callsApi, type CallDto, type CallType, type CallUsageDto } from './api'
 import { copyCallDiagnostics } from './telemetryApi'
 import { callDuration, callOutcome, outcomeText } from './format'
 import { callsSupported } from './rtc/media'
+import CallPushHint from './CallPushHint.vue'
 import { useCallsStore } from '@/stores/calls'
 import { useConversationsStore } from '@/stores/conversations'
 import { useFamilyStore } from '@/stores/family'
@@ -108,6 +109,7 @@ async function copyDiagnostics(): Promise<void> {
     <div class="mx-auto flex max-w-2xl flex-col gap-4 p-4">
       <el-alert v-if="!supported" type="warning" :closable="false" show-icon :title="t('calls.unsupported')" data-testid="calls-unsupported" />
       <el-alert v-else-if="calls.config && !calls.enabled" type="warning" :closable="false" show-icon :title="t('calls.notConfigured')" data-testid="calls-disabled" />
+      <CallPushHint v-if="supported && calls.enabled" />
 
       <!-- 客厅：常驻会议室，随时可进 -->
       <section v-if="room" class="flex items-center gap-4 rounded-2xl border p-4" style="border-color: var(--pc-border); background: var(--pc-surface)" data-testid="living-room">

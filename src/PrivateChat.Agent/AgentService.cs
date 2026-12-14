@@ -24,7 +24,7 @@ namespace PrivateChat.Agent;
 /// 显示器从哪儿来（界面进程报的：服务在会话 0 里看不到真显示器）、新版本怎么换（交给 --apply-update 换文件、重启服务）。都是 null 就是普通模式。
 /// </summary>
 internal sealed record AgentHooks(
-    Func<AgentSessionRequest, ServerInfo, ISessionHost>? SessionFactory = null,
+    Func<AgentSessionRequest, ServerInfo, SessionFinalTarget?, ISessionHost>? SessionFactory = null,
     TelemetryEnvironment? Telemetry = null,
     Func<IReadOnlyList<ScreenInfo>>? Screens = null,
     Action<string, string, string>? ApplyUpdate = null,
@@ -98,6 +98,8 @@ public sealed partial class AgentService
     /// <summary>连接记录：每次连服务器、每次掉线、每次下载安装包都记在本地，连上了补报（弱网时好知道是怎么断的）。关了遥测是 null。</summary>
     private readonly ConnectionJournal? _connectionLog;
     private readonly ConnectionLogReporter? _connectionLogReporter;
+    private readonly SessionFinalJournal? _finalJournal;
+    private volatile SessionFinalSender? _finalSender;
 
     public AgentService(AgentOptions options, IAgentUi ui) : this(options, ui, new AgentHooks()) { }
 
@@ -114,6 +116,7 @@ public sealed partial class AgentService
         {
             _connectionLog = new ConnectionJournal(options.DataDir);
             _connectionLogReporter = new ConnectionLogReporter(_connectionLog);
+            _finalJournal = new SessionFinalJournal(options.DataDir);
         }
         _updates = new AgentUpdateScheduler(options.DataDir, telemetryEnabled, _updateGate, _gate, () => _config,
             () => _updating ? (RetiredForHandover ? "正在交给系统服务。" : "新版本已启动，正在重新打开。") : null,
@@ -161,6 +164,16 @@ public sealed partial class AgentService
     private IAudioSource CreateAudioSource() => _options.UsePattern ? new TestToneSource() : new WasapiLoopback();
 
     public async Task RunAsync(CancellationToken ct)
+    {
+        try { await RunCoreAsync(ct); }
+        finally
+        {
+            // 托盘 / 无界面模式取消时也要让会话写完最后的汇总。服务由 AgentServiceHost 在界面退出前收尾。
+            if (ct.IsCancellationRequested && _hooks.SessionFactory is null && !RetiredForHandover) await ShutdownSessionAsync();
+        }
+    }
+
+    private async Task RunCoreAsync(CancellationToken ct)
     {
         using var stopUpdates = ct.Register(() => _stopping.Cancel());
         _updates.Start(ct);
@@ -467,6 +480,12 @@ public sealed partial class AgentService
         builder.Services.AddSingleton<IConnectionFactory>(sp => new TransportSwitch(
             sp.GetRequiredService<IOptions<HttpConnectionOptions>>().Value, sp.GetRequiredService<ILoggerFactory>(), _hubTransports));
         await using var hub = builder.Build();
+        using var finals = _finalJournal is not null && SessionFinalTarget.Create(_config.DeviceId, server.Url, server.DeviceToken) is { } target
+            ? new SessionFinalSender(_finalJournal, target, async (id, report, token) =>
+            {
+                using var api = new ServerApi(server);
+                return await api.PutSessionTelemetryAsync(id, report, token);
+            }, ct) : null;
         // 90 秒收不到服务器的任何消息才算断（默认 30 秒）：有的家里的网络会整段断 20 秒到几分钟，TCP 重传（TCP_MAXRT）、
         // 服务器那边的 ClientTimeoutInterval 和 WebSocket Ping 超时也都放宽到了 90 秒。15 秒一次 Ping 不变（默认值，写明）
         hub.ServerTimeout = HubServerTimeout;
@@ -484,6 +503,7 @@ public sealed partial class AgentService
             tracker?.Lost(ex);
             _connectionLogReporter?.Disconnected();
             SuspendSecureWhileReconnecting();
+            finals?.Disconnected();
             return SetConnectionStateAsync(AgentState.Connecting, "网络断开，正在重新连接");
         };
         hub.Reconnected += async connectionId =>
@@ -495,10 +515,12 @@ public sealed partial class AgentService
             if (_config.DeviceId is { } id) _updates.Connected(id, server);
             _telemetry?.Connected(server);
             _connectionLogReporter?.Connected(server);
+            if (hub.State == HubConnectionState.Connected) finals?.Connected();
         };
         hub.Closed += ex =>
         {
             tracker?.Closed(ex);
+            finals?.Disconnected();
             closed.TrySetResult();
             return Task.CompletedTask;
         };
@@ -528,6 +550,7 @@ public sealed partial class AgentService
         _lastProblem = null;
         NewConnectionAuthority();
         _hub = hub;
+        _finalSender = finals;
         _ = DrainPendingEndsAsync(server);
         AgentLog.Info("已连接服务器，等待远程请求");
         _updates.SignalCheck();
@@ -536,6 +559,7 @@ public sealed partial class AgentService
         if (_config.DeviceId is { } id) _updates.Connected(id, server);
         _telemetry?.Connected(server); // 硬件和能力走 REST，不走 hub（后台做，这里立刻返回）
         _connectionLogReporter?.Connected(server); // 攒下的连接记录也走 REST，后台送
+        if (hub.State == HubConnectionState.Connected) finals?.Connected();
         // 显示设置变了（插拔显示器、换主显示器，装显卡驱动时多半也有一次）：重报显示器；指纹变了的话验证过的先作废、没有远程时重探
         EventHandler displayChanged = (_, _) =>
         {
@@ -557,6 +581,7 @@ public sealed partial class AgentService
             // 还连着就是自己停的（令牌被吊销、取消）；SignalR 放弃重连时断开已经记过了
             tracker?.StoppingLocally();
             _hub = null;
+            _finalSender = null;
             if (!_options.Headless) SystemEvents.DisplaySettingsChanged -= displayChanged;
             _telemetry?.Disconnected();
             _connectionLogReporter?.Disconnected();
@@ -803,7 +828,10 @@ public sealed partial class AgentService
         ForgetLocalConsent(request.SessionId);
         SessionLogin = principal;
         SessionConsole = console;
-        var runner = _hooks.SessionFactory?.Invoke(request, _server!) ?? new SessionRunner(request, _server!, CreateSource, ValidatedEncoders, CreateAudioSource, _input, _ui);
+        var server = _server!;
+        var target = _finalJournal is null ? null : SessionFinalTarget.Create(_config.DeviceId, server.Url, server.DeviceToken);
+        var runner = _hooks.SessionFactory?.Invoke(request, server, target) ?? new SessionRunner(request, server, CreateSource, ValidatedEncoders, CreateAudioSource, _input, _ui,
+            saveFinal: target is null ? null : (id, report) => _finalJournal!.Save(target, id, report));
         _runner = runner;
         InheritAuthority(runner);
         // 建截屏、问验证过的编码器（runner.Start 之后在采集线程上）之前再对一次指纹：连着服务器时装了新显卡驱动、换了显示器，
@@ -966,7 +994,10 @@ public sealed partial class AgentService
         _ui.ShowBanner(null);
         _ui.SetState(_connectionState.State, _connectionState.Detail);
         _telemetry?.SessionEnded();
-        return _teardown.DisposeOutsideGate(runner);
+        var drain = _teardown.DisposeOutsideGate(runner);
+        // 服务模式也等工作进程交完这一份再唤醒；网络请求不占会话锁，不加入 drain。
+        if (_finalJournal is not null) _ = drain.ContinueWith(_ => _finalSender?.Wake(), TaskScheduler.Default);
+        return drain;
     }
 }
 

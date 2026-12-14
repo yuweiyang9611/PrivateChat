@@ -1,7 +1,8 @@
 import type { Ref } from 'vue'
 import { callsApi, isReplaced, type CallDto, type ParticipantDto } from './api'
-import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
-import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
+import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type PublishItem, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
+import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, setScreenFrameRate, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
+import { saveScreenQuality, SCREEN_PROFILES, type ScreenQuality } from './rtc/screenQuality'
 import { startRingtone, stopRingtone } from './ringtone'
 import { createCallTelemetry, leaveModeFor, serverLeftReason, sessionLossReason, type CallEntry, type CallEnvironment, type LeaveMode, type RebuildConnection, type RebuildReason } from './telemetry'
 import { describeBrowser, type NavigatorLike } from '@/features/remote/viewerTelemetry'
@@ -33,6 +34,8 @@ export interface CallControllerHost {
   current: Ref<CurrentCall | null>
   localVideo: Ref<MediaStreamTrack | null>
   localScreen: Ref<MediaStreamTrack | null>
+  /** 共享屏幕的画质：用户选的，跨通话保留 */
+  screenQuality: Ref<ScreenQuality>
   remote: Ref<Record<string, RemoteMedia>>
   camBusy: Ref<boolean>
   others: Readonly<Ref<ParticipantDto[]>>
@@ -100,7 +103,7 @@ export function callFailureKey(e: unknown): string {
 
 /** 每个通话 store 持有一个控制器。媒体资源只在这里持有，界面通过 host 的引用观察当前通话。 */
 export function createCallController(host: CallControllerHost) {
-  const { current, localVideo, localScreen, remote, camBusy, others, notify } = host
+  const { current, localVideo, localScreen, screenQuality, remote, camBusy, others, notify } = host
   let session: RealtimeSession | null = null
   let mic: MediaStreamTrack | null = null
   let cam: MediaStreamTrack | null = null
@@ -108,6 +111,8 @@ export function createCallController(host: CallControllerHost) {
   /** 共享屏幕带的电脑声音：跟着 screen 一起来、一起走 */
   let screenAudio: MediaStreamTrack | null = null
   let pickingScreenFor: CurrentCall | null = null
+  /** 最近一次换成功（或下次发布会用上）的画质：浏览器拒绝换档时退回它 */
+  let workingQuality = screenQuality.value
   let placeholder: PlaceholderVideo | null = null
   let facing: Facing = 'user'
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined
@@ -249,9 +254,9 @@ export function createCallController(host: CallControllerHost) {
       localVideo.value = cam
       restartRounds = 0
       if (ringing) startRingtone('outgoing')
-      startHeartbeat(callId)
       void acquireWakeLock()
       startSession(callId, joined.participantId, joined.iceServers)
+      startHeartbeat(callId, joined.participantId)
       scheduleStats()
       const publishStart = Date.now()
       const ok = await publishLocal(callId)
@@ -284,6 +289,8 @@ export function createCallController(host: CallControllerHost) {
    */
   function finish(noticeKey?: string, leave?: LeaveMode): void {
     const cur = current.value
+    // close() 会结算仍在进行的断开片段，先记入统计再生成离开报告。
+    closeSession()
     if (cur) {
       logCall(`通话收场${noticeKey ? `：${noticeKey}` : ''}`)
       telemetry.abortPending()
@@ -300,7 +307,6 @@ export function createCallController(host: CallControllerHost) {
     // 不为补采最后一拍去等 getStats：收场要快，最后不到几秒的数据丢了无妨
     clearTimeout(statsTimer)
     statsTimer = undefined
-    closeSession()
     releaseMedia()
     remote.value = {}
     pickingScreenFor = null
@@ -348,7 +354,11 @@ export function createCallController(host: CallControllerHost) {
         // 断开期间改成每秒采一次：看断开时媒体还在不在流
         if (s === 'unstable' && current.value) scheduleStats(STATS_DISCONNECTED_MS)
       },
-      onFirstConnected: (c) => telemetry.mark(c === 'publish' ? 'pubConnectedMs' : 'subConnectedMs'),
+      onFirstConnected: (c) => {
+        telemetry.mark(c === 'publish' ? 'pubConnectedMs' : 'subConnectedMs')
+        // 订阅接通后尽早确认话音包，不能把 connected 或 ontrack 当成已经收到了声音。
+        if (c === 'subscribe') scheduleStats(150)
+      },
       onDisconnectEpisode: (e) => {
         try {
           telemetry.stats.disconnectEnded(e)
@@ -391,11 +401,11 @@ export function createCallController(host: CallControllerHost) {
     const s = session
     const cur = current.value
     if (!s || !cur) return false
-    const items: { kind: TrackKind; track: MediaStreamTrack }[] = []
+    const items: PublishItem[] = []
     if (mic) items.push({ kind: 'Audio', track: mic })
     const video = cam ?? placeholder?.track
     if (video) items.push({ kind: 'Video', track: video })
-    if (screen) items.push({ kind: 'Screen', track: screen })
+    if (screen) items.push({ kind: 'Screen', track: screen, quality: screenQuality.value })
     if (screen && screenAudio) items.push({ kind: 'ScreenAudio', track: screenAudio })
     try {
       await s.publish(items)
@@ -423,7 +433,7 @@ export function createCallController(host: CallControllerHost) {
     const cur = current.value
     if (!cur || restarting) return
     restarting = true
-    telemetry.begin(reason, connection)
+    telemetry.begin(reason, connection, expectingVoice())
     const gen = generation
     const callId = cur.callId
     const stale = (): boolean => gen !== generation || current.value !== cur
@@ -461,6 +471,7 @@ export function createCallController(host: CallControllerHost) {
         cur.participantId = joined.participantId
         telemetry.joined(joinMs)
         startSession(callId, joined.participantId, joined.iceServers)
+        startHeartbeat(callId, joined.participantId)
         const publishStart = Date.now()
         const ok = await publishLocal(callId)
         if (stale()) return
@@ -512,7 +523,7 @@ export function createCallController(host: CallControllerHost) {
       if (current.value !== cur || restarting || cur.participantId !== pid) return
       host.saveSnapshot(c)
       if (c.endedAt) {
-        finish('calls.ended')
+        finish(c.endReason === 'TimedOut' ? 'calls.timedOut' : 'calls.ended')
         return
       }
       if (!c.participants.some((p) => p.id === pid)) {
@@ -527,10 +538,24 @@ export function createCallController(host: CallControllerHost) {
     }
   }
 
-  function startHeartbeat(callId: string): void {
+  function startHeartbeat(callId: string, pid: string): void {
     clearInterval(heartbeatTimer)
     const every = host.heartbeatMs()
+    const beat = (): void => {
+      const cur = current.value
+      if (!cur || cur.callId !== callId || cur.participantId !== pid) return
+      void callsApi.heartbeat(callId, pid).catch((e: unknown) => {
+        if (current.value !== cur || cur.participantId !== pid) return
+        telemetry.count('heartbeatFailed')
+        if (restarting) return
+        if (isReplaced(e)) finish('calls.replaced')
+        else if (e instanceof SignalingError && e.status === 410) void reconcileCurrent()
+      })
+    }
+    // 服务器从创建席位开始计时，慢网络上加入响应可能已经用掉大部分宽限。
+    // 新席位一到就续期，发布和协商还在进行时也继续发送。
     lastBeat = Date.now()
+    beat()
     heartbeatTimer = setInterval(() => {
       // 定时器迟到了很久、而页面在后台：页面被冻结过（采集多半也停了）
       const now = Date.now()
@@ -540,17 +565,7 @@ export function createCallController(host: CallControllerHost) {
         telemetry.heartbeatGap(now - lastBeat)
       }
       lastBeat = now
-      const cur = current.value
-      // 重连期间身份在换：旧身份的心跳必然 410，别据此收场
-      if (!cur || cur.callId !== callId || restarting) return
-      const pid = cur.participantId
-      callsApi.heartbeat(callId, pid).catch((e: unknown) => {
-        if (current.value === cur) telemetry.count('heartbeatFailed')
-        if (current.value !== cur || cur.participantId !== pid || restarting) return
-        // 410 replaced：我在别的设备上了，这边收场；其它 410：断网太久被清理，对账后重新加入。别的错误（断网）先不管
-        if (isReplaced(e)) finish('calls.replaced')
-        else if (e instanceof SignalingError && e.status === 410) void reconcileCurrent()
-      })
+      beat()
     }, every)
   }
 
@@ -795,8 +810,12 @@ export function createCallController(host: CallControllerHost) {
     track.addEventListener('ended', () => { if (screen === track) void stopScreen() })
     // 声音自己先没了（画面还在）：只撤声音那一条
     sound?.addEventListener('ended', () => { if (screenAudio === sound) void stopScreenAudio() })
+    const quality = screenQuality.value
+    // 采集本来就是最高帧率：默认的清晰档不用动它
+    if (SCREEN_PROFILES[quality].fps < SCREEN_PROFILES.clear.fps) void setScreenFrameRate(track, SCREEN_PROFILES[quality].fps)
+    const picture: PublishItem = { kind: 'Screen', track, quality }
     try {
-      await session.publish(sound ? [{ kind: 'Screen', track }, { kind: 'ScreenAudio', track: sound }] : [{ kind: 'Screen', track }])
+      await session.publish(sound ? [picture, { kind: 'ScreenAudio', track: sound }] : [picture])
     } catch {
       // 被服务器拒绝（已回滚）：撤回本地状态；连接问题则由重连接手，重连后会带着屏幕重新发布
       if (session && !sessionLost && screen === track) {
@@ -810,6 +829,37 @@ export function createCallController(host: CallControllerHost) {
         notify('calls.screenFailed', 'warning')
       }
     }
+  }
+
+  /**
+   * 选共享屏幕的画质。没在共享：记下来，下次共享用；正在共享：马上换，不重新选屏幕、不动声音和摄像头；
+   * 正在重连：重连后按新选的发布。
+   */
+  async function setScreenQuality(quality: ScreenQuality): Promise<void> {
+    if (screenQuality.value === quality) return
+    screenQuality.value = quality
+    saveScreenQuality(quality)
+    const track = screen
+    const s = session
+    if (track && s) {
+      try {
+        await s.setScreenQuality(quality)
+      } catch (e) {
+        // 连接还好好的、共享也还在，却换不了：退回原来的档位，别让界面显示一个没生效的。
+        // 连接断了的不算：重连后会按新选的重新发布
+        if (session === s && !sessionLost && screen === track) {
+          logCall('换共享画质失败', e)
+          if (screenQuality.value !== quality) return
+          screenQuality.value = workingQuality
+          saveScreenQuality(workingQuality)
+          notify('calls.screenQuality.failed', 'warning')
+          return
+        }
+      }
+    }
+    workingQuality = quality
+    // 等的时候又换了一档 / 停了共享：由后来的那次管
+    if (track && screen === track && screenQuality.value === quality) await setScreenFrameRate(track, SCREEN_PROFILES[quality].fps)
   }
 
   async function stopScreen(): Promise<void> {
@@ -907,6 +957,10 @@ export function createCallController(host: CallControllerHost) {
 
   // ---------------------------------------------------------------- 质量统计
 
+  function expectingVoice(): boolean {
+    return others.value.some(p => p.micOn && p.tracks.some(t => t.kind === 'Audio'))
+  }
+
   /** 排下一次采样。遥测：出什么错都吞掉 */
   function scheduleStats(every?: number): void {
     clearTimeout(statsTimer)
@@ -930,7 +984,8 @@ export function createCallController(host: CallControllerHost) {
     const cur = current.value
     if (!cur) return
     const s = session
-    if (s && !statsBusy && !restarting && typeof s.stats === 'function') {
+    // 新连接可能先收到声音，自己的发布请求仍在等待。两条路径独立计时。
+    if (s && !statsBusy && typeof s.stats === 'function') {
       statsBusy = true
       try {
         const st = await s.stats()
@@ -941,8 +996,12 @@ export function createCallController(host: CallControllerHost) {
             micActive: !!mic && cur.micOn && mic.enabled && mic.readyState !== 'ended',
             localCamOn: !!cam && cur.camOn,
             remoteCamOn: others.value.some((p) => p.camOn),
+            remoteVoiceActive: expectingVoice(),
           })
-          if (res.voicePackets) telemetry.mark('firstAudioPacketMs')
+          // 重新发布和 ontrack 都可能早于首包。同一拍采到的音频包和解码帧一起上报。
+          const audio = res.voicePackets && telemetry.mark('firstAudioPacketMs')
+          const video = res.videoDecoded && telemetry.mark('firstVideoFrameMs')
+          if (audio || video) uploadTelemetry(cur.callId, cur.participantId)
         }
       } catch {
         // 遥测出错不影响通话
@@ -982,7 +1041,7 @@ export function createCallController(host: CallControllerHost) {
 
   return {
     enter, finish, dispose, reconcileCurrent, syncSubscriptions, participantLeft,
-    ringIncoming, stopRingtone, markAnswered, toggleMic, toggleCam, flipCamera, toggleScreen, audioPlaying, playbackBlocked,
+    ringIncoming, stopRingtone, markAnswered, toggleMic, toggleCam, flipCamera, toggleScreen, setScreenQuality, audioPlaying, playbackBlocked,
   }
 }
 

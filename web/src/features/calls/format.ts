@@ -31,12 +31,13 @@ export function parseCallPayload(payload: string | null | undefined): CallMessag
 }
 
 /** 一条通话记录对"我"来说是什么：打出去的、接到的、没接到的 */
-export type CallOutcome = 'completed' | 'missed-by-me' | 'no-answer' | 'declined-by-me' | 'declined-by-peer' | 'cancelled'
+export type CallOutcome = 'completed' | 'timed-out' | 'missed-by-me' | 'no-answer' | 'declined-by-me' | 'declined-by-peer' | 'cancelled'
 
 export function callOutcome(reason: CallEndReason, startedBy: string, me: string | undefined): CallOutcome {
   const mine = startedBy === me
   switch (reason) {
     case 'Completed': return 'completed'
+    case 'TimedOut': return 'timed-out'
     case 'Missed': return mine ? 'no-answer' : 'missed-by-me'
     case 'Declined': return mine ? 'declined-by-peer' : 'declined-by-me'
     default: return mine ? 'cancelled' : 'missed-by-me'
@@ -46,7 +47,8 @@ export function callOutcome(reason: CallEndReason, startedBy: string, me: string
 /** i18n 键与参数：通话记录的一行说明 */
 export function outcomeText(outcome: CallOutcome, durationSeconds: number): { key: string; params?: Record<string, string> } {
   if (outcome === 'completed') return { key: 'calls.outcome.completed', params: { d: formatDuration(durationSeconds) } }
-  const map: Record<Exclude<CallOutcome, 'completed'>, string> = {
+  if (outcome === 'timed-out') return { key: 'calls.outcome.timedOut', params: { d: formatDuration(durationSeconds) } }
+  const map: Record<Exclude<CallOutcome, 'completed' | 'timed-out'>, string> = {
     'missed-by-me': 'calls.outcome.missed',
     'no-answer': 'calls.outcome.noAnswer',
     'declined-by-me': 'calls.outcome.declined',

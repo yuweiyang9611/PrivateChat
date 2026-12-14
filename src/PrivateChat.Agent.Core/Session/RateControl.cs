@@ -34,11 +34,11 @@ public interface IRateController
 ///   多等的时间里扣掉按目标码率本来就该花的传输时间，所以一个大帧不会被误判成拥塞。
 ///   "本来的往返时间"有两个：线路本身的（小探测包量，它不带画面），和一帧画面从发出到确认的（小帧量，比前者多出控制端解码、
 ///   画出来的时间）。判断拥塞用后一个：手机解码慢是每一帧都慢，不是网络堵了，不能因此把码率压下去。
-/// - 降：连续多等超过阈值（至少两次、持续 100 ms 以上）就降到实测送达速率的九成（最少降两成；刚开始还在试探时降多少都行，之后一次最多降一半）；
+/// - 降：连续多等超过阈值（至少两次、持续 100 ms 以上）就降到实测送达速率的九成（最少降两成，一次最多降一半，样本不足只降两成）；
 ///   但最近一秒实际发出去的不到目标码率的四分之一时不降（线路空着，晚是线路自己的抖动，见 IdleShare）；
 ///   降过之后要等"降速之后发的帧"的确认回来才会再降。只看一次不算：解码器刚启动时第一帧会慢几百毫秒。
 /// - 在途的帧数也有上限（按往返时间算，够它本来该有的再多几帧）：控制端解码跟不上时，发得再小也没用，只能少发。
-/// - 升：只有真的把码率用起来过（发过够大的帧）而且没有多等，才每秒往上试一步；画面一直不动时不升——没有证据。
+/// - 升：只有真的把码率用起来过（发过够大的帧，或持续发出小帧）而且没有多等，才每秒往上试一步；画面一直不动时不升——没有证据。
 /// 线程：采集线程调 OnSent / CanSend / Tick，接收循环调 OnAck / OnProbe，声音线程调 OnSentUntracked。
 /// </summary>
 public sealed class NetworkEstimator : IRateController
@@ -75,6 +75,7 @@ public sealed class NetworkEstimator : IRateController
     private readonly Lock _gate = new();
     private readonly Queue<Sent> _inFlight = new();
     private readonly int _minKbps;
+    private readonly int _startKbps;
     private int _maxKbps;
     private double _targetKbps;
     private double _virtualFreeMs;
@@ -92,9 +93,8 @@ public sealed class NetworkEstimator : IRateController
     private long _lastIncreaseAt;
     private bool _slowStart = true;
     private bool _probeOk;
+    private long _promptBytes;
     private long _ackedBytes;
-    private double _rateSampleKbps;
-    private long _rateSampleAt = long.MinValue / 2;
     /// <summary>最近几次降码率：什么时候、降之前是多少（控制端说它跟不上时用来补回来）。</summary>
     private readonly Queue<(long At, double Before)> _decreases = new();
     private long _forgiveUntil = long.MinValue / 2;
@@ -109,8 +109,9 @@ public sealed class NetworkEstimator : IRateController
     public NetworkEstimator(int minKbps, int maxKbps, int startKbps)
     {
         _minKbps = minKbps;
+        _startKbps = Math.Max(minKbps, startKbps);
         _maxKbps = Math.Max(minKbps, maxKbps);
-        _targetKbps = Math.Clamp(startKbps, minKbps, _maxKbps);
+        _targetKbps = Math.Min(_startKbps, _maxKbps);
     }
 
     public int TargetKbps { get { lock (_gate) return (int)_targetKbps; } }
@@ -158,21 +159,21 @@ public sealed class NetworkEstimator : IRateController
     /// <summary>按目标码率，这些字节要到什么时候才"发完"；返回从现在算起要多久。</summary>
     private int Charge(int bytes, long nowMs)
     {
+        // 长时间没有拥塞时也要淘汰过期样本，避免把整场远程的发送记录留到第一次降速。
+        TrimRecent(nowMs);
         _recent.Enqueue((nowMs, bytes));
         _recentBytes += bytes;
         _virtualFreeMs = Math.Max(_virtualFreeMs, nowMs) + bytes * 8.0 / _targetKbps;
         return (int)(_virtualFreeMs - nowMs);
     }
 
-    /// <summary>最近 <see cref="SentWindowMs"/> 里实际发出去的速率（kbps）。</summary>
-    private double RecentKbps(long nowMs)
+    private void TrimRecent(long nowMs)
     {
         while (_recent.TryPeek(out var s) && s.At <= nowMs - SentWindowMs)
         {
             _recent.Dequeue();
             _recentBytes -= s.Bytes;
         }
-        return _recentBytes * 8.0 / SentWindowMs;
     }
 
     /// <summary>探测包的往返时间（不带画面，量的是线路本身）。</summary>
@@ -217,14 +218,6 @@ public sealed class NetworkEstimator : IRateController
             if (frame.ModelDelayMs <= SmallFrameMs) _minFrameCur = Math.Min(_minFrameCur, rtt);
             var minRtt = MinRtt;
 
-            // 送达速率：这一帧在路上的这段时间里，对面一共收到了多少。只在它确实排了队 / 传了一阵时才算数
-            var sojourn = rtt - (known == int.MaxValue ? 0 : known);
-            if (sojourn >= 50)
-            {
-                _rateSampleKbps = (_ackedBytes - frame.AckedBytesAtSend) * 8.0 / sojourn;
-                _rateSampleAt = nowMs;
-            }
-
             var excess = rtt - FrameBase - frame.ModelDelayMs;
             var threshold = Threshold(minRtt);
             if (nowMs < _forgiveUntil)
@@ -235,23 +228,31 @@ public sealed class NetworkEstimator : IRateController
             else if (excess > threshold)
             {
                 if (_overuseStreak++ == 0) _overuseSince = nowMs;
-                _lastOveruseAt = nowMs;
                 // 连着晚、而且晚了有一阵（按时间算，不按帧数：帧率高时两次确认只隔 33 ms，控制端那边偶尔慢一下就连成了两次）
-                if (_overuseStreak >= 2 && nowMs - _overuseSince >= OveruseForMs && frame.At >= _lastDecreaseAt)
+                if (_overuseStreak >= 2 && nowMs - _overuseSince >= OveruseForMs)
                 {
-                    if (RecentKbps(nowMs) < _targetKbps * IdleShare)
+                    TrimRecent(nowMs);
+                    if (_recentBytes * 8.0 / SentWindowMs < _targetKbps * IdleShare)
                     {
-                        // 线路空着：不降（见 IdleShare）；这一串算过了，下一串晚的再看
+                        // 线路空着：既不降也不延长恢复等待；这一串算过了，下一串晚的再看
                         _idleHolds++;
                         _overuseStreak = 0;
                     }
-                    else Decrease(nowMs);
+                    else
+                    {
+                        _lastOveruseAt = nowMs;
+                        if (frame.At >= _lastDecreaseAt) Decrease(nowMs, rtt - known, _ackedBytes - frame.AckedBytesAtSend);
+                    }
                 }
             }
             else
             {
                 _overuseStreak = 0;
-                if (excess < threshold / 2 && frame.ModelDelayMs >= ProbeMs) _probeOk = true;
+                if (excess < threshold / 2)
+                {
+                    _promptBytes += frame.Bytes;
+                    if (frame.ModelDelayMs >= ProbeMs) _probeOk = true;
+                }
             }
         }
     }
@@ -272,23 +273,28 @@ public sealed class NetworkEstimator : IRateController
             _forgiveUntil = nowMs + DrainMs;
             // 补回来的码率先别再往上加：之前攒下的"可以往上试"作废，排着的帧消完之前也不试
             _probeOk = false;
+            _promptBytes = 0;
             _lastOveruseAt = nowMs + DrainMs;
         }
     }
 
-    private void Decrease(long nowMs)
+    private void Decrease(long nowMs, int sojournMs, long deliveredBytes)
     {
         _decreaseCount++;
         _decreases.Enqueue((nowMs, _targetKbps));
         while (_decreases.Count > 32) _decreases.Dequeue();
         var next = _targetKbps * 0.8;
-        if (nowMs - _rateSampleAt < 1500) next = Math.Clamp(_rateSampleKbps * 0.9, _slowStart ? _minKbps : _targetKbps * 0.5, _targetKbps * 0.8);
+        // 这帧发出后，至少确认了按目标码率传 ProbeMs 的数据才采信送达速率。
+        // 刚动起来的大帧可能还在路上，不能用前面几个小帧的慢确认估算整条线路。
+        if (sojournMs >= 50 && deliveredBytes * 8 >= _targetKbps * ProbeMs)
+            next = Math.Clamp(deliveredBytes * 8.0 / sojournMs * 0.9, _targetKbps * 0.5, next);
         _targetKbps = Math.Max(_minKbps, next);
         _lastDecreaseAt = nowMs;
         _lastIncreaseAt = nowMs;
         _slowStart = false;
         _overuseStreak = 0;
         _probeOk = false;
+        _promptBytes = 0;
     }
 
     /// <summary>采集循环每一轮调一次：条件满足时每秒把码率往上试一步。</summary>
@@ -296,9 +302,14 @@ public sealed class NetworkEstimator : IRateController
     {
         lock (_gate)
         {
-            if (nowMs - _lastIncreaseAt < 1000) return;
+            var elapsed = nowMs - _lastIncreaseAt;
+            if (elapsed < 1000) return;
             _lastIncreaseAt = nowMs;
-            if (!_probeOk || nowMs - _lastOveruseAt < 2000) return;
+            // 20–30 fps 的连续小帧每帧只占 33–50 ms，单帧永远够不到 ProbeMs。
+            // 这段时间里光是及时确认的画面就达到了非空闲门槛，也能证明有继续试探的必要。
+            var sustained = _promptBytes * 8.0 >= _targetKbps * elapsed * IdleShare;
+            _promptBytes = 0;
+            if ((!_probeOk && !sustained) || nowMs - _lastOveruseAt < 2000) return;
             _probeOk = false;
             _targetKbps = Math.Min(_maxKbps, _slowStart ? _targetKbps * 1.3 : _targetKbps * 1.08 + 10);
         }
@@ -362,13 +373,21 @@ public sealed class NetworkEstimator : IRateController
         }
     }
 
-    /// <summary>控制端换了一条连接：往返时间的基准重新量。</summary>
+    /// <summary>控制端换了一条连接：按本次画质上限重新起步，只保留整场会话的计数。</summary>
     public void ResetPath()
     {
         lock (_gate)
         {
             _inFlight.Clear();
+            _recent.Clear();
+            _recentBytes = _ackedBytes = 0;
+            _promptBytes = 0;
+            _targetKbps = Math.Min(_startKbps, _maxKbps);
+            _slowStart = true;
             _overuseStreak = 0;
+            _lastOveruseAt = _lastDecreaseAt = long.MinValue / 2;
+            _lastIncreaseAt = _minRttRotatedAt = 0;
+            _lastRttMs = 0;
             _minRttCur = _minRttPrev = int.MaxValue;
             _minFrameCur = _minFramePrev = int.MaxValue;
             _virtualFreeMs = 0;

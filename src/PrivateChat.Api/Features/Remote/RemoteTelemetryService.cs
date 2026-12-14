@@ -15,9 +15,8 @@ namespace PrivateChat.Api.Features.Remote;
 ///   只有性能数字、硬件和驱动型号、出错的说明，进库之前清理一遍（<see cref="TelemetrySanitizer"/>）。
 /// - 谁能写：硬件只能是被控端自己（设备令牌）。会话里被控端那列只能是这次被控的那台电脑，控制端那列只能是这次发起远程的人（浏览器登录，设备令牌不行）；
 ///   别人一律当作没有这个会话（404）。会话进行中、结束后 24 小时内都收：被控端的结束汇总总是在会话结束之后才到。
-/// - 结束汇总：两列各自按会话覆盖、最后到的算数，只有一种例外——这一列存着的已经是结束汇总（final），来的却是中途汇总，
-///   而且累计秒数（被控端 VideoSeconds、控制端 Seconds）不比存着的多：那是排在后面晚到的旧数据（重试的、关页面前还在路上的），不要它，
-///   照样回 204（被控端、网页遇到 409 / 410 就不再报了）。秒数更多的照收：刷新以后的网页从存着的累计数接着数，发的是中途汇总。
+/// - 结束汇总：被控端已有 final 后，只收画面秒数更多的中途汇总。控制端可能由多个窗口先后上报，保留累计秒数最长的那份，
+///   秒数相同时允许 final 补齐。刷新后累计秒数更多的中途汇总照收。忽略的报告也回 204（遇到 409 / 410 客户端就不再报了）。
 /// - 谁能看：只有管理员（<see cref="TelemetryController"/>，设备令牌不行）。
 /// - 留多久：每次远程那一行 90 天（按最后一次更新算，<see cref="RemoteTelemetryRetentionWorker"/>），硬件那一行跟着设备。
 /// </summary>
@@ -91,7 +90,7 @@ public sealed class RemoteTelemetryService(AppDbContext db, ILogger<RemoteTeleme
         return await AcceptingAsync(sessionId, s => s.ControllerUserId == me, ct);
     }
 
-    /// <summary>存控制端那列：已经存着结束汇总时，中途汇总要秒数（Seconds）比它多才覆盖（见类注释"结束汇总"那条）。</summary>
+    /// <summary>在锁住的行上比较累计秒数。接手窗口的 final 可能只覆盖最后几秒，不能据此替换整段汇总。</summary>
     public async Task PutViewerAsync(RemoteSession session, ViewerSessionTelemetry telemetry, CancellationToken ct)
     {
         var clean = TelemetrySanitizer.Viewer(telemetry);
@@ -100,10 +99,12 @@ public sealed class RemoteTelemetryService(AppDbContext db, ILogger<RemoteTeleme
         var stored = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO remote_session_telemetry AS t (session_id, device_id, updated_at, viewer) VALUES ({session.Id}, {session.TargetDeviceId}, {now}, {json}::jsonb)
             ON CONFLICT (session_id) DO UPDATE SET viewer = excluded.viewer, updated_at = excluded.updated_at
-            WHERE {clean.Final} OR NOT COALESCE((t.viewer ->> 'final')::boolean, false) OR {clean.Seconds} > COALESCE((t.viewer ->> 'seconds')::int, 0)
+            WHERE t.viewer IS NULL
+               OR {clean.Seconds} > COALESCE((t.viewer ->> 'seconds')::int, 0)
+               OR ({clean.Final} AND {clean.Seconds} = COALESCE((t.viewer ->> 'seconds')::int, 0))
             """, ct);
         if (stored == 0)
-            logger.LogDebug("远程会话 {Session}：控制端的中途遥测（{Seconds} 秒）比已有的结束汇总晚到，没有覆盖", session.Id, clean.Seconds);
+            logger.LogDebug("远程会话 {Session}：控制端的遥测（{Kind}，{Seconds} 秒）未超过已有累计，没有覆盖", session.Id, clean.Final ? "结束汇总" : "中途", clean.Seconds);
         else
             logger.LogDebug("远程会话 {Session}：收到控制端的遥测（{Kind}，{Seconds} 秒）", session.Id, clean.Final ? "结束汇总" : "中途", clean.Seconds);
     }

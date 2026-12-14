@@ -140,6 +140,11 @@ public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTr
                 await Clients.Others.SendAsync(ChatEvents.Presence, new { userId, online = true, lastSeenAt = (DateTimeOffset?)null }, ct);
             await base.OnConnectedAsync();
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // 页面在初始化期间关闭，或成员状态变化主动断开。正常返回，让 OnDisconnectedAsync
+            // 统一清理登记，并在已经广播过上线时通知其他连接。
+        }
         catch
         {
             presence.Disconnected(userId, id);

@@ -19,6 +19,12 @@ public static class ScreenCaptures
     public static IFrameSource Create(IReadOnlySet<string> validatedOutputs)
         => new ScreenCapture(Mode(Environment.GetEnvironmentVariable(SwitchVariable)), validatedOutputs);
 
+    internal static ScreenInfo? SelectScreen(IReadOnlyList<ScreenInfo> screens, int monitor)
+        => screens.FirstOrDefault(s => s.Index == monitor) ?? screens.FirstOrDefault(s => s.IsPrimary) ?? screens.FirstOrDefault();
+
+    internal static bool Recovered(IFrameSource source, int epoch)
+        => !source.SecureDesktop && source.ContentEpoch == epoch;
+
     /// <summary>环境变量的值 → 方式；没设、认不出来都是 auto。</summary>
     internal static CaptureMode Mode(string? value) => value?.Trim().ToLowerInvariant() switch
     {
@@ -108,6 +114,13 @@ internal sealed class ScreenCapture(ScreenCaptures.CaptureMode mode, IReadOnlySe
 
     /// <summary>用着桌面复制、而且它被拒了（锁屏、UAC）。GDI 看不出来（截到的是黑屏），采集循环另外查输入桌面。</summary>
     public bool SecureDesktop => _usingDxgi && _dxgi is { } dxgi && (_epoch < 0 ? dxgi.SecureDesktop : dxgi.Denied);
+
+    /// <summary>暂停时主循环不会再选屏。原输出被拔走后，只在仍可尝试 DXGI 的输出上试采，不能借换屏消掉拒绝状态。</summary>
+    internal ScreenInfo DenialTarget(IReadOnlyList<ScreenInfo> screens, int monitor, ScreenInfo previous)
+    {
+        var selected = ScreenCaptures.SelectScreen(screens, monitor);
+        return selected is not null && WantDxgi(selected, out _) ? selected : previous;
+    }
 
     public void RetryAfterDenial()
     {

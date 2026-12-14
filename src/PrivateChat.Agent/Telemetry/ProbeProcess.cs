@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using PrivateChat.Agent.Platform;
+using PrivateChat.Agent.Video;
 
 namespace PrivateChat.Agent.Telemetry;
 
@@ -18,12 +19,13 @@ internal interface IProbeProcess : IDisposable
 /// HardwareTelemetry 在哪儿、怎么探测：
 /// - StartProbe：起探测子进程，结果写到给的文件；
 /// - ScreenLocked：控制台会话现在锁着屏 / 在安全桌面上（这时探到的截屏结果不准）；
-/// - Fingerprint：便宜的指纹（版本、显卡驱动、显示器），见 <see cref="HardwareInfo.Fingerprint()"/>。
+/// - ConsoleScreens：服务读取的控制台显示器。普通模式在本进程读取。
 /// 普通模式（<see cref="Local"/>）都在自己的会话里；服务在会话 0，显示器、锁屏要看控制台会话（见 Service/AgentServiceHost）。
 /// </summary>
-internal sealed record TelemetryEnvironment(Func<string, IProbeProcess> StartProbe, Func<bool> ScreenLocked, Func<string> Fingerprint)
+internal sealed record TelemetryEnvironment(Func<string, IProbeProcess> StartProbe, Func<bool> ScreenLocked,
+    Func<IReadOnlyList<ScreenInfo>>? ConsoleScreens = null)
 {
-    public static TelemetryEnvironment Local { get; } = new(LocalProbeProcess.Start, HardwareInfo.ScreenLocked, HardwareInfo.Fingerprint);
+    public static TelemetryEnvironment Local { get; } = new(LocalProbeProcess.Start, HardwareInfo.ScreenLocked);
 }
 
 /// <summary>

@@ -89,13 +89,14 @@ internal static class AgentServiceHost
             var telemetry = new TelemetryEnvironment(
                 output => SessionProbeProcess.Start(output, ServicePaths.SystemChildEnvironment()),
                 ConsoleLocked,
-                () => HardwareInfo.Fingerprint(bridge.Screens.Select(s => (s.DeviceName ?? "", s.IsPrimary))));
+                () => bridge.Screens);
             var hooks = new AgentHooks(
                 LocalCeiling: settings.Read,
                 Features: () => WorkerSessionHost.SasAvailable() ? ["sas"] : [],
-                SessionFactory: (request, server) => new WorkerSessionHost(request,
+                SessionFactory: (request, server, target) => new WorkerSessionHost(request,
                     () => new WorkerStart(request, server, agent!.ValidatedOutputs(), agent.ValidatedEncoders(), dev?.UsePattern ?? false, dev?.BusyPattern ?? false, dev?.DryInputPath, dev?.TestElevated,
-                        TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0, Owner: dev is null ? InstallTransaction.OwnerForService() : null, Approved: agent.SessionLogin),
+                        TestDesktopPath: dev?.TestDesktop, TestHoldFreshMs: dev?.HoldFreshMs ?? 0, Owner: dev is null ? InstallTransaction.OwnerForService() : null, Approved: agent.SessionLogin,
+                        FinalTarget: target),
                     bridge, logDir, SecureDesktopGrant.ForSession(request, settings.Read()) with { CanSendSas = WorkerSessionHost.SasAvailable() },
                     agent!.SessionConsole, login => agent.AskNewLoginAsync(request, login),
                     // 别的账户登录在电脑前时先问（服务自己也看着：问着的时候一帧都不批）；开发模式和工作进程一样不看

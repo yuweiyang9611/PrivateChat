@@ -507,6 +507,37 @@ public class CallTests
     }
 
     [PgFact]
+    public async Task Signaling_renews_a_slow_join_before_the_first_periodic_heartbeat()
+    {
+        await using var x = await SetupAsync();
+        var conv = await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id);
+        var call = await StartAsync(x.Admin, conv);
+        var sender = await JoinAsync(x.Admin, call.Id);
+        var receiver = await JoinAsync(x.BobClient, call.Id);
+        Task AgeAsync(Guid id) => x.App.WithDbAsync(db => db.CallParticipants.Where(p => p.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(p => p.LastSeenAt, DateTimeOffset.UtcNow.AddSeconds(-30))));
+
+        await AgeAsync(sender.ParticipantId);
+        var published = await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio));
+        Assert.Equal(0, await x.SweepAsync(TimeSpan.FromSeconds(9)));
+
+        await AgeAsync(receiver.ParticipantId);
+        var pull = new PullRequest([new PullTrackInput(sender.ParticipantId, published.Tracks.Single().TrackName)]);
+        (await x.BobClient.PostJsonAsync($"/api/calls/{call.Id}/pull?participantId={receiver.ParticipantId}", pull)).EnsureSuccessStatusCode();
+        Assert.Equal(0, await x.SweepAsync(TimeSpan.FromSeconds(9)));
+
+        await AgeAsync(receiver.ParticipantId);
+        (await x.BobClient.PostJsonAsync($"/api/calls/{call.Id}/renegotiate?participantId={receiver.ParticipantId}", new RenegotiateApiRequest(Answer))).EnsureSuccessStatusCode();
+        Assert.Equal(0, await x.SweepAsync(TimeSpan.FromSeconds(9)));
+        Assert.Null((await x.CallAsync(call.Id)).EndedAt);
+
+        Assert.Equal(1, await x.SweepAsync(TimeSpan.FromSeconds(40)));
+        Assert.Equal(CallEndReason.TimedOut, (await x.CallAsync(call.Id)).EndReason);
+        var message = Assert.Single(await MessagesAsync(x.Admin, conv));
+        Assert.Equal(CallEndReason.TimedOut, JsonSerializer.Deserialize<CallMessagePayload>(message.Payload!, ApiFactory.Json)!.Reason);
+    }
+
+    [PgFact]
     public async Task Participants_without_heartbeat_are_dropped_and_the_call_ends_when_nobody_is_left()
     {
         await using var x = await SetupAsync();
@@ -533,7 +564,7 @@ public class CallTests
 
         // 最后一个人也掉线：通话结束
         Assert.Equal(1, await x.SweepAsync(TimeSpan.FromSeconds(120)));
-        Assert.Equal(CallEndReason.Completed, (await GetAsync(x.Admin, call.Id)).EndReason);
+        Assert.Equal(CallEndReason.TimedOut, (await GetAsync(x.Admin, call.Id)).EndReason);
     }
 
     [PgFact]
@@ -1084,6 +1115,7 @@ public class CallTests
     [Theory]
     [InlineData(CallType.Video, CallEndReason.Completed, 75, "视频通话 01:15")]
     [InlineData(CallType.Audio, CallEndReason.Completed, 3725, "语音通话 1:02:05")]
+    [InlineData(CallType.Audio, CallEndReason.TimedOut, 75, "语音通话连接超时 01:15")]
     [InlineData(CallType.Audio, CallEndReason.Missed, 0, "未接听的语音通话")]
     [InlineData(CallType.Video, CallEndReason.Declined, 0, "已拒绝的视频通话")]
     [InlineData(CallType.Video, CallEndReason.Cancelled, 0, "已取消的视频通话")]

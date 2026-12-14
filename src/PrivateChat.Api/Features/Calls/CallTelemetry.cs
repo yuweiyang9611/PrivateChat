@@ -71,6 +71,7 @@ public static class CallTelemetrySanitizer
     private const double MaxPermille = 1000;
     private const double MaxFps = 1000;
     private const double MaxPixels = 16384;
+    private const double MaxKbps = 1_000_000;
 
     private static CallTelemetryEnv Env(CallTelemetryEnv e) => new(
         TextOrNull(e.Browser, MaxBrowser), TextOrNull(e.Platform, MaxBrowser), Build(e.Build), e.Standalone);
@@ -85,13 +86,16 @@ public static class CallTelemetrySanitizer
     private static CallStartupTelemetry Startup(CallStartupTelemetry s) => new(
         Code(s.Entry, CallTelemetryCodes.Entries),
         Ms(s.MicMs), Ms(s.JoinMs), Ms(s.PublishMs), Ms(s.PubConnectedMs), Ms(s.SubConnectedMs),
-        Ms(s.FirstRemoteTrackMs), Ms(s.FirstAudioPacketMs), Ms(s.FirstAudioPlayingMs), Ms(s.RingMs));
+        Ms(s.FirstRemoteTrackMs), Ms(s.FirstAudioPacketMs), Ms(s.FirstAudioPlayingMs), Ms(s.RingMs), Ms(s.FirstVideoFrameMs));
 
     private static CallPathTelemetry Path(CallPathTelemetry p) => new(
         p.Pub is { } pub ? Candidate(pub) : null,
         p.Sub is { } sub ? Candidate(sub) : null,
         Stat(p.RttMs, MaxMs),
-        p.Disconnects is { } d ? new CallDisconnectTelemetry(Count(d.Count), Count(d.Recovered), Count(d.WithMedia), Ms(d.LongestMs) ?? 0) : null);
+        Disconnects(p.Disconnects), Disconnects(p.PublishDisconnects), Disconnects(p.SubscribeDisconnects));
+
+    private static CallDisconnectTelemetry? Disconnects(CallDisconnectTelemetry? d)
+        => d is null ? null : new(Count(d.Count), Count(d.Recovered), Count(d.WithMedia), Ms(d.LongestMs) ?? 0);
 
     private static CallCandidateTelemetry Candidate(CallCandidateTelemetry c) => new(
         Code(c.LocalType, CallTelemetryCodes.CandidateTypes), Code(c.Protocol, CallTelemetryCodes.Protocols), Code(c.RelayProtocol, CallTelemetryCodes.RelayProtocols));
@@ -100,14 +104,17 @@ public static class CallTelemetrySanitizer
         Math.Clamp(a.Seconds, 0, MaxSeconds),
         Stat(a.LossPermille, MaxPermille), Stat(a.ConcealPermille, MaxPermille), Stat(a.JitterBufferMs, MaxMs),
         a.ConcealmentEvents is { } ce ? Count(ce) : null,
-        Count(a.Outages), Ms(a.OutageMsTotal) ?? 0, Ms(a.LongestOutageMs) ?? 0);
+        Count(a.Outages), Ms(a.OutageMsTotal) ?? 0, Ms(a.LongestOutageMs) ?? 0, Ms(a.RebuildGapMs));
 
     private static CallVideoTelemetry Video(CallVideoTelemetry v) => new(
         Math.Clamp(v.ReceiveSeconds, 0, MaxSeconds), Stat(v.Fps, MaxFps), Stat(v.Height, MaxPixels),
         v.Freezes is { } f ? Count(f) : null, Ms(v.FreezeMs),
         Math.Clamp(v.SendSeconds, 0, MaxSeconds), Stat(v.SentFps, MaxFps), Stat(v.SentHeight, MaxPixels),
         Seconds(v.LimitedByBandwidthSeconds), Seconds(v.LimitedByCpuSeconds),
-        v.ResolutionChanges is { } rc ? Count(rc) : null);
+        OptionalCount(v.ResolutionChanges),
+        Stat(v.ReceivedKbps, MaxKbps), Stat(v.SentKbps, MaxKbps), Stat(v.LossPermille, MaxPermille),
+        OptionalCount(v.NackCount), OptionalCount(v.PliCount), OptionalCount(v.FirCount),
+        OptionalCount(v.RetransmittedPacketsReceived), OptionalCount(v.RetransmittedPacketsSent));
 
     private static CallCaptureTelemetry Capture(CallCaptureTelemetry c) => new(
         c.MicEverHadEnergy, Ms(c.MicSilentLongestMs),
@@ -132,6 +139,7 @@ public static class CallTelemetrySanitizer
     private static string? Code(string? code, IReadOnlySet<string> allowed) => code is not null && allowed.Contains(code) ? code : null;
 
     private static int Count(int n) => Math.Clamp(n, 0, MaxCount);
+    private static int? OptionalCount(int? n) => n is { } value ? Count(value) : null;
 
     private static int? Seconds(int? s) => s is >= 0 ? Math.Min(s.Value, MaxSeconds) : null;
 
@@ -142,7 +150,7 @@ public static class CallTelemetrySanitizer
         e.Outcome,
         Math.Clamp(e.Attempts, 0, MaxAttempts),
         Ms(e.JoinMs), Ms(e.PublishMs), Ms(e.ReadyMs), Ms(e.FirstRemoteMs),
-        Math.Clamp(e.PullRetries, 0, MaxCount));
+        Math.Clamp(e.PullRetries, 0, MaxCount), Ms(e.PubConnectedMs), Ms(e.SubConnectedMs), Ms(e.FirstAudioPacketMs), Ms(e.FirstVideoFrameMs));
 
     private static string Reason(string? code)
         => code is not null && CallTelemetryCodes.Reasons.Contains(code) ? code : CallTelemetryCodes.OtherReason;

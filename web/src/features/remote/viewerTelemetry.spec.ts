@@ -366,7 +366,7 @@ describe('时长、线路、帧率上限、快速线路的问题', () => {
     const restored = ViewerTelemetry.restore(JSON.parse(JSON.stringify(t.save(52_000))))!
     restored.update(60_000, RELAY)
     restored.tick(63_000, RELAY)
-    expect(restored.snapshot(63_000, ENV, false)).toMatchObject({ visibleSeconds: 18 })
+    expect(restored.snapshot(63_000, ENV, false)).toMatchObject({ seconds: 55, visibleSeconds: 20 })
   })
 
   it('请对方少发：往下压的次数和压到的最低（放开、往上调不算）', () => {
@@ -407,6 +407,22 @@ describe('时长、线路、帧率上限、快速线路的问题', () => {
 })
 
 describe('刷新页面接着记', () => {
+  it('存档和上报算到同一时刻，最后一秒和未恢复的卡顿在刷新后不丢，原页面继续采集也不重复算', () => {
+    const t = started()
+    t.frame(0, 0)
+    t.keyFrameRequest(100)
+    const before = t.snapshot(900, ENV, false)
+    expect(before).toMatchObject({ seconds: 1, visibleSeconds: 1, relaySeconds: 1, freezes: 1, freezeMsTotal: 900 })
+    const restored = ViewerTelemetry.restore(t.save(900))!
+    expect(restored.snapshot(0, ENV, false)).toEqual({
+      ...before, pageLoads: 2, reloadReasons: { update: 0, staleChunk: 0, reauth: 0, other: 1 },
+    })
+    restored.update(0, FAST)
+    expect(restored.snapshot(800, ENV, true)).toMatchObject({ seconds: 2, visibleSeconds: 2, relaySeconds: 1, realtimeSeconds: 1 })
+    t.stop(2000)
+    expect(t.snapshot(2000, ENV, true)).toMatchObject({ seconds: 2, freezes: 1, freezeMsTotal: 2000 })
+  })
+
   it('存下来再读回来：汇总一样', () => {
     const t = started()
     play(t, 0, 5000)

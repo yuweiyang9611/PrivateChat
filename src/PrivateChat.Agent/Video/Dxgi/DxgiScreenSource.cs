@@ -128,13 +128,11 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     /// 复制被拒（E_ACCESSDENIED：锁屏、UAC 提示）。是 true 时采集循环一般不再调 Capture，所以这里每 0.5 秒自己再试一次建复制，
     /// 能建了就变回 false（下一次 Capture 拿到整幅新画面）。不抛异常；试的时候发现不能再用了就返回 false，让下一次 Capture 抛出来换 GDI。
     /// </summary>
-    private bool _following;
     internal bool Denied => _denied;
     internal bool HasDesktopImage => _hasImage && _cleanState == Clean.Image;
 
     internal void DesktopChanged()
     {
-        _following = true;
         _lostCount = _deviceLosses = 0;
         _lostSince = _reopenAt = 0;
         _notFoundSince = -1;
@@ -473,6 +471,9 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
                 _rotation = DxgiNative.GetDuplicationDesc(duplication).Rotation;
                 if (_denied) AgentLog.Info($"桌面复制：{DisplayLabel} 又能复制了");
                 _denied = false;
+                // 已经有复制权限。之后如果 Acquire/Release 连续 ACCESS_LOST，按普通设备故障计数；
+                // 否则 RetryDeniedOpen 会一直把它当作等待解锁。再次 E_ACCESSDENIED 仍立即暂停。
+                if (_reopen == ReopenKind.AfterDenial) _reopen = ReopenKind.AfterLoss;
                 Problem = null;
                 _allDirty = true;
                 _firstAcquire = true;
@@ -532,7 +533,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
     /// <summary>系统确认在未锁定的平常桌面却持续 E_ACCESSDENIED 时，完整释放设备并重新枚举输出重试（由调用方按退避节流）。</summary>
     internal void ReopenForDenial()
     {
-        if (!_denied || _broken is not null || _disposed) return;
+        if ((!_denied && _hasImage) || _broken is not null || _disposed) return;
         Reopen("平常桌面上持续被拒（E_ACCESSDENIED）", ReopenKind.AfterDenial);
     }
 
@@ -586,7 +587,7 @@ public sealed unsafe class DxgiScreenSource : IFrameSource, IAdapterAwareSource
             Problem = $"AcquireNextFrame：{HResults.Describe(hr)}";
             if (hr == DxgiNative.DXGI_ERROR_ACCESS_LOST) CountLost();
             else (_interrupted, _lostCount) = (true, 0); // 安全桌面：拿不到画面的原因清楚了
-            if ((_following || _reopen == ReopenKind.AfterDenial) && accessDenied) _denied = true;
+            if (accessDenied) _denied = true;
             return false;
         }
         CaptureErrors.Check(hr, "AcquireNextFrame");

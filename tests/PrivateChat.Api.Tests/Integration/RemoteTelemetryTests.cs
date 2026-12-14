@@ -405,6 +405,42 @@ public partial class RemoteTelemetryTests
     }
 
     [PgFact]
+    public async Task Shorter_viewer_reports_cannot_replace_a_longer_session_even_when_final()
+    {
+        await using var x = await SetupAsync();
+        var agent = await RegisterAsync(x, x.BobClient);
+        await using var hub = await OnlineAsync(x, agent);
+        var session = await ActiveSessionAsync(agent, x.Admin);
+        async Task PostAsync(ViewerSessionTelemetry report) =>
+            Assert.Equal(HttpStatusCode.NoContent, (await PostViewerAsync(x.Admin, session.Id, report)).StatusCode);
+        async Task<SessionTelemetryDto> RowAsync() => Assert.Single((await DiagnosticsAsync(x.Admin, agent.DeviceId)).Sessions);
+
+        var full = TelemetrySamples.Viewer(seconds: 2880) with
+        {
+            Startup = new(750, 250, "relay", []), VisibleSeconds = 2700, PageLoads = 2,
+        };
+        await PostAsync(full);
+        var checkpoint = await RowAsync();
+        await PostAsync(TelemetrySamples.Viewer(seconds: 247, browser: "旧窗口"));
+        Assert.Equal(Serialized(checkpoint), Serialized(await RowAsync()));
+        await EndAsync(x.Admin, session.Id);
+        await PostAsync(TelemetrySamples.Viewer(final: true, seconds: 4, browser: "接手窗口"));
+        var kept = await RowAsync();
+        Assert.Equal(checkpoint.UpdatedAt, kept.UpdatedAt);
+        Assert.Equal(Serialized(checkpoint.Viewer), Serialized(kept.Viewer));
+
+        // 在同一秒内结束也能写入最终态。迟到的短 final 和同秒的中途汇总均不改内容和更新时间。
+        await PostAsync(full with { Final = true, RelayReconnects = 3 });
+        var final = await RowAsync();
+        Assert.True(final.Viewer!.Final);
+        Assert.Equal(3, final.Viewer.RelayReconnects);
+        Assert.Equal(750, final.Viewer.Startup!.RequestToFirstFrameMs);
+        await PostAsync(TelemetrySamples.Viewer(final: true, seconds: 247, browser: "接手窗口"));
+        await PostAsync(full);
+        Assert.Equal(Serialized(final), Serialized(await RowAsync()));
+    }
+
+    [PgFact]
     public async Task Telemetry_bodies_are_size_limited_and_cleaned_before_storing()
     {
         await using var x = await SetupAsync();
@@ -456,6 +492,14 @@ public partial class RemoteTelemetryTests
         var stored = await x.App.WithDbAsync(db => db.DeviceTelemetry.Select(t => t.Data).SingleAsync());
         Assert.DoesNotContain("\\u0000", stored);
 
+        // 只带了几个字段的旧网页：第一份照收，缺的补空。没报秒数按 0 计，不能覆盖之后更长的累计。
+        const string partialJson = "{\"final\":true,\"browser\":\"Safari 18\",\"unknownField\":1}";
+        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.PostAsync(ViewerUrl(session.Id), Json(partialJson))).StatusCode);
+        var partial = Assert.Single((await DiagnosticsAsync(x.Admin, agent.DeviceId)).Sessions).Viewer!;
+        Assert.Equal((true, "Safari 18", "", 0), (partial.Final, partial.Browser, partial.Platform, partial.DecodedFps.Samples));
+        Assert.Empty(partial.Errors);
+        Assert.Null(partial.JitterBufferMs);
+
         // 会话里的两列也一样清理：整串 UA 截掉大半、负数当 0、Samples 为 0 的统计全是 0、不认识的档位当自动
         var ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
         var viewer = TelemetrySamples.Viewer() with
@@ -489,12 +533,8 @@ public partial class RemoteTelemetryTests
         Assert.NotNull(row.Agent.ReceivedKbps);
         Assert.Equal(TelemetrySanitizer.MaxText, Assert.Single(row.Agent.Errors).Length);
 
-        // 只带了几个字段的（以后的网页 / 被控端少报了几样）：照收，缺的补空
-        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.PostAsync(ViewerUrl(session.Id), Json("{\"final\":true,\"browser\":\"Safari 18\",\"unknownField\":1}"))).StatusCode);
-        var partial = Assert.Single((await DiagnosticsAsync(x.Admin, agent.DeviceId)).Sessions).Viewer!;
-        Assert.Equal((true, "Safari 18", "", 0), (partial.Final, partial.Browser, partial.Platform, partial.DecodedFps.Samples));
-        Assert.Empty(partial.Errors);
-        Assert.Null(partial.JitterBufferMs);
+        Assert.Equal(HttpStatusCode.NoContent, (await x.Admin.PostAsync(ViewerUrl(session.Id), Json(partialJson))).StatusCode);
+        Assert.Equal(Serialized(row), Serialized(Assert.Single((await DiagnosticsAsync(x.Admin, agent.DeviceId)).Sessions)));
     }
 
     [PgFact]

@@ -331,8 +331,8 @@ async function moveOnCanvas(page, fx, fy) {
   check('爸爸收到"正在被远程"的提醒', await reminded)
   if (REALTIME) {
     // 第一份画面配置里就带着"有快速线路"（被控端等问到了才发），不是先发一份没有的、之后再补发
-    const asked = agent.out.match(/服务器开了快速线路（问了 (\d+) ms）/)
-    check('被控端问清了服务器有快速线路才发第一份画面配置（没有补发）', !!asked && !agent.out.includes('补发一次画面配置'), asked?.[0])
+    const offered = agent.out.includes('服务器开了快速线路（会话请求已告知）')
+    check('被控端直接使用会话请求中的快速线路能力，首帧不等额外探测', offered && !agent.out.includes('补发一次画面配置'))
   }
   check('爸爸的设备卡片上显示谁在远程', await bobCard.locator('[data-testid=device-session]', { hasText: '控制' }).waitFor({ timeout: 10000 }).then(() => true, () => false))
   check('Agent 显示红条', agent.out.includes('红条：正在被 admin 远程控制'))
@@ -533,6 +533,12 @@ async function moveOnCanvas(page, fx, fy) {
     // 不先出标准线路的再换过去（中继上这期间有画面帧过来，不解不画）
     const freshCtx = await browser.newContext({ ...opts, storageState: { cookies: (await adminCtx.storageState()).cookies, origins: [] } })
     await freshCtx.addInitScript(() => {
+      // Chromium 的网络事件可能不带 sendBeacon 的 Blob 正文，保留实际交给浏览器的那份。
+      const beacon = navigator.sendBeacon.bind(navigator)
+      navigator.sendBeacon = (url, body) => {
+        if (String(url).endsWith('/viewer-telemetry') && body instanceof Blob) window.__viewerBody = body
+        return beacon(url, body)
+      }
       const original = CanvasRenderingContext2D.prototype.drawImage
       window.__draws = { relay: 0, fast: 0 }
       CanvasRenderingContext2D.prototype.drawImage = function (source, ...rest) {
@@ -565,12 +571,16 @@ async function moveOnCanvas(page, fx, fy) {
       !!freshFast && draws.fast > 0 && draws.relay === 0 && freshRelayFrames > 0 && stored === null,
       { line: await freshLine(), draws, relayFramesIgnored: freshRelayFrames, stored })
     // 回到原来的窗口（它选的也是快速线路）：按它的选择重新接上
+    // 短窗口不再覆盖原窗口的长汇总，直接从接手窗口的请求核对其首帧。
+    const freshReport = fresh.waitForResponse(res => res.request().method() === 'POST'
+      && res.url().endsWith('/sessions/' + sessionId + '/viewer-telemetry'), { timeout: 15000 }).catch(() => null)
     await admin.locator('[data-testid=remote-take-over]').click()
     await fresh.locator('[data-testid=remote-replaced]').waitFor({ timeout: 15000 })
-    freshViewer = await until(async () => {
-      const v = (await persistedSession())?.viewer
-      return v?.startup?.firstFrameLine === 'realtime' ? v : null
-    }, 12000, 500)
+    const response = await freshReport
+    freshViewer = await fresh.evaluate(async () => window.__viewerBody ? JSON.parse(await window.__viewerBody.text()) : null)
+    const retained = (await persistedSession())?.viewer
+    check('接手窗口的短汇总不会抹掉原窗口的首帧和播放时长',
+      response?.ok() && retained?.startup?.firstFrameLine === 'relay' && retained.seconds >= originalViewer?.seconds)
     await freshCtx.close()
     const backOnFast = await until(async () => (await lineNow()) === 'realtime', 30000)
     check('原来的窗口接手回来，按它选的快速线路重新接上', !!backOnFast && (await until(async () => (await fpsNow()) >= 5, 10000)) !== null, { line: await lineNow() })
@@ -1053,9 +1063,14 @@ async function moveOnCanvas(page, fx, fy) {
   check('只看模式下换画质也不会有键鼠到对方电脑', inputs(agent).length === before3, inputs(agent).slice(before3))
   // 没加钩子时这台电脑跟得上测试画面：自动画质在 1280×720 上一直动着跑 6 秒（比"连续 3 秒忙不过来就降"长一倍），
   // 不降分辨率、不标忙、不提示。不然下面"对方电脑忙不过来"那一段什么也证明不了（不加钩子也会降）
+  // 从 15 fps 换到 30 fps 后，第一份统计可能横跨两档并包含编码器初始化耗时。
+  // 第一份混合统计也可能已超过 15 fps，等它走完一轮（统计每秒刷新）再量完整的 6 秒。
+  // 切档期间真的降了分辨率仍由下面的日志断言捕获。
+  const automaticStarted = await until(async () => (await shownFps(admin)) > 15, 3000)
+  await sleep(1500)
   const calm = await watch(6000)
   const calmLog = autoLines(agent, viewFrom)
-  const calmOk = !calmLog.some((l) => l.includes('电脑忙不过来'))
+  const calmOk = !!automaticStarted && !calmLog.some((l) => l.includes('电脑忙不过来'))
     && calm.every((s) => s.size === '1280x720' && (s.flags & 6) === 0 && s.busy === 0)
     // 真的一直在出帧、统计也报上来了（不然上面几样是 0 只是因为没东西可看）
     && calm.some((s) => s.fps >= 5) && calm.at(-1).encode > 0

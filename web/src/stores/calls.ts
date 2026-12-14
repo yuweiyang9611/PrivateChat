@@ -5,6 +5,7 @@ import { callsApi, type CallConfigDto, type CallDto, type CallType, type Partici
 import { callFailureKey, createCallController, logCall, type CallNotice, type CurrentCall, type RemoteMedia } from '@/features/calls/CallController'
 import { callsSupported } from '@/features/calls/rtc/media'
 import type { TrackKind } from '@/features/calls/rtc/RealtimeSession'
+import { loadScreenQuality, type ScreenQuality } from '@/features/calls/rtc/screenQuality'
 import type { CallEntry } from '@/features/calls/telemetry'
 import { useConversationsStore } from './conversations'
 import { useDriveUploadsStore } from './driveUploads'
@@ -31,6 +32,8 @@ export const useCallsStore = defineStore('calls', () => {
   const remote = shallowRef<Record<string, RemoteMedia>>({})
   const localVideo = shallowRef<MediaStreamTrack | null>(null)
   const localScreen = shallowRef<MediaStreamTrack | null>(null)
+  /** 共享屏幕的画质档位：记在这个浏览器里 */
+  const screenQuality = ref<ScreenQuality>(loadScreenQuality())
   /** 刚才还在共享屏幕、连接被新的顶掉（重连）的人：userId → 等到什么时候（毫秒时间戳）。过了这个时间还没重新共享就不等了 */
   const sharerRejoining = ref<Record<string, number>>({})
   const notice = ref<CallNotice | null>(null)
@@ -74,7 +77,7 @@ export const useCallsStore = defineStore('calls', () => {
   })
 
   const controller = createCallController({
-    current, localVideo, localScreen, remote, camBusy, others, notify,
+    current, localVideo, localScreen, screenQuality, remote, camBusy, others, notify,
     userId: me,
     heartbeatMs: () => (config.value?.heartbeatSeconds ?? 10) * 1000,
     hasPendingUploads: () => useDriveUploadsStore().unfinished > 0,
@@ -246,7 +249,10 @@ export const useCallsStore = defineStore('calls', () => {
       if (cur?.callId === c.id) {
         const outgoing = cur.phase === 'outgoing'
         calls.value[c.id] = c
-        controller.finish(outgoing && c.endReason === 'Declined' ? 'calls.declinedByPeer' : outgoing && c.endReason === 'Missed' ? 'calls.noAnswer' : 'calls.ended')
+        const notice = c.endReason === 'TimedOut' ? 'calls.timedOut'
+          : outgoing && c.endReason === 'Declined' ? 'calls.declinedByPeer'
+          : outgoing && c.endReason === 'Missed' ? 'calls.noAnswer' : 'calls.ended'
+        controller.finish(notice)
       }
       applyChange(list => { delete list[c.id] })
       dismissed.delete(c.id)
@@ -477,11 +483,11 @@ export const useCallsStore = defineStore('calls', () => {
   }
 
   return {
-    config, enabled, calls, incoming, current, currentCall, others, rooms, ongoing, remote, localVideo, localScreen, sharerRejoining, notice, entering, busy, camBusy,
+    config, enabled, calls, incoming, current, currentCall, others, rooms, ongoing, remote, localVideo, localScreen, screenQuality, sharerRejoining, notice, entering, busy, camBusy,
     init, refresh, ongoingIn,
     onIncomingCall, onCallUpdated, onParticipantJoined, onParticipantLeft, onParticipantUpdated, onTrackPublished, onTrackUnpublished, onCallDeclined,
     startCall, callMember, accept, join, decline, openFromLink, hangup,
-    toggleMic: controller.toggleMic, toggleCam: controller.toggleCam, flipCamera: controller.flipCamera, toggleScreen: controller.toggleScreen, setMinimized,
+    toggleMic: controller.toggleMic, toggleCam: controller.toggleCam, flipCamera: controller.flipCamera, toggleScreen: controller.toggleScreen, setScreenQuality: controller.setScreenQuality, setMinimized,
     noteAudioPlaying: controller.audioPlaying, notePlaybackBlocked: controller.playbackBlocked,
   }
 })

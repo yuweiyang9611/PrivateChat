@@ -15,6 +15,8 @@ public enum CallEndReason
     Declined,
     /// <summary>接通前发起人自己挂断。</summary>
     Cancelled,
+    /// <summary>参与者的心跳超时，导致整通结束。</summary>
+    TimedOut,
 }
 
 /// <summary>一次通话或一个常驻会议室。Cloudflare Realtime 没有房间概念，房间状态由这三张表维护。</summary>

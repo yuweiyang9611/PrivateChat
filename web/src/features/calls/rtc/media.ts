@@ -106,6 +106,16 @@ export async function getScreenShare(): Promise<ScreenShare> {
   return { video: track, audio }
 }
 
+/**
+ * 换共享画质的档位时让采集也跟着降 / 升帧率，省 CPU；不认 maxFramerate 的旧浏览器靠它限帧。
+ * 选屏幕时一律按最高帧率要（getScreenShare），这里才能降下去再升回来。不支持或被拒绝就算了，发送端另有限制。
+ */
+export async function setScreenFrameRate(track: MediaStreamTrack, fps: number): Promise<void> {
+  try {
+    await track.applyConstraints({ frameRate: { ideal: fps, max: fps } })
+  } catch { /* 照原来的帧率采 */ }
+}
+
 /** 设备上是否有不止一个摄像头（决定显示不显示"翻转"按钮） */
 export async function hasMultipleCameras(): Promise<boolean> {
   try {

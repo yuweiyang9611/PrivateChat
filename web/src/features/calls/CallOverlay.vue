@@ -8,6 +8,7 @@ import ParticipantTile from './ParticipantTile.vue'
 import ScreenStage from './ScreenStage.vue'
 import FloatingCams from './FloatingCams.vue'
 import CallAudio from './CallAudio.vue'
+import ScreenQualitySelect from './ScreenQualitySelect.vue'
 import { hasMultipleCameras, screenShareSupported } from './rtc/media'
 import { formatDuration } from './format'
 import { fitStage } from './stageLayout'
@@ -370,6 +371,8 @@ const self = computed(() => session.user?.displayName ?? '')
           <div class="truncate text-lg font-semibold" data-testid="call-title">{{ title }}</div>
           <div class="text-sm tabular-nums opacity-70" data-testid="call-status">{{ status }}</div>
         </div>
+        <!-- 共享之前先选好画质（网络差时一开始就别发大画面）；共享起来以后挪到下面的提示条里 -->
+        <ScreenQualitySelect v-if="canShare && !cur.screenOn" class="hidden sm:block" />
         <button class="touch-target flex items-center justify-center rounded-full" style="background: rgba(255, 255, 255, 0.12)" type="button" :title="t('calls.minimize')" data-testid="call-minimize" @click="calls.setMinimized(true)">
           <el-icon :size="20"><Minus /></el-icon>
         </button>
@@ -379,14 +382,15 @@ const self = computed(() => session.user?.displayName ?? '')
         <!-- 我在共享：一直提示着，旁边就是停止按钮（白底上的橙色字看不清，用深色字） -->
         <div
           v-if="cur.screenOn"
-          class="flex shrink-0 items-center gap-3 rounded-xl px-4 py-2 text-base font-medium"
+          class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-2 text-base font-medium"
           style="background: var(--pc-primary); color: #2b211a"
           data-testid="call-sharing"
           :data-audio="cur.screenAudioOn"
           :inert="expanded"
         >
           <el-icon :size="20"><Monitor /></el-icon>
-          <span class="min-w-0 flex-1">{{ t(cur.screenAudioOn ? 'calls.sharingScreenAudio' : 'calls.sharingScreen') }}</span>
+          <span class="min-w-40 flex-1">{{ t(cur.screenAudioOn ? 'calls.sharingScreenAudio' : 'calls.sharingScreen') }}</span>
+          <ScreenQualitySelect />
           <button
             class="touch-target h-11 shrink-0 rounded-full px-5 font-semibold"
             style="background: #fff; color: #1b1714"

@@ -48,11 +48,12 @@ export interface CallStartupTelemetry {
   subConnectedMs: number | null
   firstRemoteTrackMs: number | null
   firstAudioPacketMs: number | null
+  firstVideoFrameMs: number | null
   firstAudioPlayingMs: number | null
   ringMs: number | null
 }
 export type StartupStage = 'micMs' | 'joinMs' | 'publishMs'
-export type StartupMark = 'pubConnectedMs' | 'subConnectedMs' | 'firstRemoteTrackMs' | 'firstAudioPacketMs' | 'firstAudioPlayingMs' | 'ringMs'
+export type StartupMark = 'pubConnectedMs' | 'subConnectedMs' | 'firstRemoteTrackMs' | 'firstAudioPacketMs' | 'firstVideoFrameMs' | 'firstAudioPlayingMs' | 'ringMs'
 
 export interface CallCaptureTelemetry {
   micEverHadEnergy: boolean | null
@@ -92,6 +93,11 @@ export interface RebuildEvent {
   readyMs: number | null
   /** 从开始重建到收到对方的第一条媒体轨道；对方没在发布时一直为 null */
   firstRemoteMs: number | null
+  /** 从本轮开始到新连接首次连通、收到话音包、解码视频帧。大报告省略没有观测值的媒体字段。 */
+  pubConnectedMs: number | null
+  subConnectedMs: number | null
+  firstAudioPacketMs?: number | null
+  firstVideoFrameMs?: number | null
   /** 这一轮到拿到对方媒体之前，订阅拉不到、重试了几次 */
   pullRetries: number
 }
@@ -161,7 +167,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
    * 还没等到对方媒体的那次重建。订阅和发布同时进行，对方的轨道可能在重新发布完成之前就到了，
    * 所以从重建一开始就等，不等 end('ok')
    */
-  let awaitingRemote: { event: RebuildEvent; startedAt: number } | null = null
+  let recovery: { event: RebuildEvent; startedAt: number } | null = null
 
   /** 第一次进入：从点下去开始计时；第一次重建一开始就封住，之后的事记在重建事件上，不往这里写 */
   let enteredAt = 0
@@ -179,7 +185,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
     if (!current) return
     current.event.outcome = outcome
     if (outcome === 'ok') current.event.readyMs = Math.max(0, Math.round(now() - current.startedAt))
-    else if (awaitingRemote === current) awaitingRemote = null
+    else recovery = null
     current = null
   }
 
@@ -191,7 +197,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       leave = null
       for (const k of Object.keys(reasons)) delete reasons[k as RebuildReason]
       events.length = 0
-      current = awaitingRemote = null
+      current = recovery = null
       // startup 不清：它从 entering() 起算，比加入早
       env = null
       stats = createCallStats()
@@ -206,7 +212,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       startupOpen = true
       startup = {
         entry, micMs: null, joinMs: null, publishMs: null, pubConnectedMs: null, subConnectedMs: null,
-        firstRemoteTrackMs: null, firstAudioPacketMs: null, firstAudioPlayingMs: null, ringMs: null,
+        firstRemoteTrackMs: null, firstAudioPacketMs: null, firstVideoFrameMs: null, firstAudioPlayingMs: null, ringMs: null,
       }
     },
 
@@ -216,8 +222,12 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
     },
 
     /** 第一次进入后某件事第一次发生：记从进入到现在 */
-    mark(name: StartupMark): void {
+    mark(name: StartupMark): boolean {
       if (startupOpen && startup && startup[name] === null) startup[name] = Math.max(0, Math.round(now() - enteredAt))
+      if (!recovery || name === 'firstRemoteTrackMs' || name === 'firstAudioPlayingMs' || name === 'ringMs') return false
+      if (recovery.event[name] !== null) return false
+      recovery.event[name] = Math.max(0, Math.round(now() - recovery.startedAt))
+      return current === null
     },
 
     /** 第一次进入已经收到对方声音的包 */
@@ -258,11 +268,13 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       }
     },
 
-    begin(reason: RebuildReason, connection: RebuildConnection | null = null): void {
+    begin(reason: RebuildReason, connection: RebuildConnection | null = null, expectingVoice = false): void {
       const t = now()
+      stats.beginRebuild(t, expectingVoice)
       const event: RebuildEvent = {
         reason, connection, atSec: joinedAt ? Math.max(0, Math.round((t - joinedAt) / 1000)) : 0, outcome: 'pending',
         attempts: 0, joinMs: null, publishMs: null, readyMs: null, firstRemoteMs: null, pullRetries: 0,
+        pubConnectedMs: null, subConnectedMs: null, firstAudioPacketMs: null, firstVideoFrameMs: null,
       }
       rebuilds++
       startupOpen = false
@@ -271,7 +283,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       if (events.length > MAX_REBUILD_EVENTS) events.splice(0, events.length - MAX_REBUILD_EVENTS)
       current = { event, startedAt: t }
       // 上一轮还没等到对方的媒体就又断了：那一条的 firstRemoteMs 就留空
-      awaitingRemote = current
+      recovery = current
     },
 
     attempt(): void {
@@ -279,7 +291,11 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
     },
 
     joined(ms: number): void {
-      if (current) current.event.joinMs = Math.max(0, Math.round(ms))
+      if (!current) return
+      // 一轮里若换过多对连接，不能把一次失败的连接时间算到最终的那对上。
+      current.event.joinMs = Math.max(0, Math.round(ms))
+      current.event.pubConnectedMs = current.event.subConnectedMs = null
+      current.event.firstRemoteMs = current.event.firstAudioPacketMs = current.event.firstVideoFrameMs = null
     },
 
     published(ms: number): void {
@@ -293,16 +309,14 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
      * 重建还没完成时补上的，随完成时那次一起报
      */
     remoteTrack(): boolean {
-      if (!awaitingRemote) return false
-      awaitingRemote.event.firstRemoteMs = Math.max(0, Math.round(now() - awaitingRemote.startedAt))
-      const done = awaitingRemote !== current
-      awaitingRemote = null
-      return done
+      if (!recovery || recovery.event.firstRemoteMs !== null) return false
+      recovery.event.firstRemoteMs = Math.max(0, Math.round(now() - recovery.startedAt))
+      return recovery !== current
     },
 
     pullRetry(): void {
       pullRetries++
-      if (awaitingRemote) awaitingRemote.event.pullRetries++
+      if (recovery && recovery.event.firstRemoteMs === null) recovery.event.pullRetries++
     },
 
     left(mode: LeaveMode | null): void {
@@ -318,7 +332,7 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       const t = now()
       let quality: ReturnType<typeof stats.report> | null = null
       try {
-        quality = stats.report()
+        quality = stats.report(t)
       } catch {
         // 汇总出错也不能让上报失败：质量那几块就空着
       }
@@ -370,6 +384,14 @@ function emptyCounters(): Record<CallCounter, number> {
 export function fitReport(report: CallTelemetryReport): CallTelemetryReport {
   // 按 UTF-8 字节算：系统名里可能有中文（“（手机）”）
   const bytes = (): number => new TextEncoder().encode(JSON.stringify(report)).length
+  if (bytes() <= MAX_REPORT_BYTES) return report
+  // 语音通话没有视频帧。先省去可选的空字段，服务端缺省仍为 null，再考虑裁剪整条记录。
+  report.events = report.events.map(event => {
+    const copy = { ...event }
+    if (copy.firstVideoFrameMs == null) delete copy.firstVideoFrameMs
+    if (copy.firstAudioPacketMs == null) delete copy.firstAudioPacketMs
+    return copy
+  })
   while (report.events.length > 0 && bytes() > MAX_REPORT_BYTES) report.events.shift()
   return report
 }

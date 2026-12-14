@@ -1,7 +1,10 @@
 import { SerialQueue } from './queue'
+import { DEFAULT_SCREEN_QUALITY, screenEncoding, type ScreenQuality } from './screenQuality'
 
 /** ScreenAudio：共享屏幕时带上的电脑声音，和麦克风（Audio）分开的一条轨道 */
 export type TrackKind = 'Audio' | 'Video' | 'Screen' | 'ScreenAudio'
+/** quality 只对共享的屏幕（Screen）有用，不写是默认档 */
+export interface PublishItem { kind: TrackKind; track: MediaStreamTrack; quality?: ScreenQuality }
 export interface SessionDescription { type: string; sdp: string }
 /** 一条远端轨道在应用里的名字：谁发布的、叫什么。Cloudflare 的会话 Id 只有服务端知道 */
 export interface RemoteTrackRef { participantId: string; trackName: string; kind: TrackKind }
@@ -87,12 +90,30 @@ const DISCONNECT_GRACE_MS = 5000
 /** 这些状态码说明服务器在转发给 Cloudflare 之前就拒绝了：本地回滚即可，连接还能用 */
 const REJECTED_BEFORE_FORWARD = new Set([400, 403, 409])
 
-function encodingsFor(kind: TrackKind): RTCRtpEncodingParameters[] | undefined {
+function encodingsFor({ kind, track, quality }: PublishItem): RTCRtpEncodingParameters[] | undefined {
+  // 说话的声音优先：上行不够分时先给它，再给画面
+  if (kind === 'Audio') return [{ priority: 'high' }]
   if (kind === 'Video') return [{ maxBitrate: 1_200_000 }]
-  if (kind === 'Screen') return [{ maxBitrate: 2_500_000 }]
+  if (kind === 'Screen') return [screenEncoding(quality ?? DEFAULT_SCREEN_QUALITY, sizeOf(track))]
   // 电脑的声音多半是音乐、视频：比人声（浏览器默认三十多 kbps）给得宽一些
   if (kind === 'ScreenAudio') return [{ maxBitrate: 96_000 }]
   return undefined
+}
+
+function sizeOf(track: MediaStreamTrack | null): { width?: number; height?: number } {
+  try { return track?.getSettings() ?? {} } catch { return {} }
+}
+
+/** 旧浏览器可能不认优先级、限帧、缩放这些写法：退回只限码率，照样能发布 */
+function addSender(pc: RTCPeerConnection, item: PublishItem): RTCRtpTransceiver {
+  const encodings = encodingsFor(item)
+  try {
+    return pc.addTransceiver(item.track, { direction: 'sendonly', sendEncodings: encodings })
+  } catch (e) {
+    if (item.kind !== 'Audio' && item.kind !== 'Screen') throw e
+    const maxBitrate = encodings?.[0]?.maxBitrate
+    return pc.addTransceiver(item.track, { direction: 'sendonly', sendEncodings: maxBitrate ? [{ maxBitrate }] : undefined })
+  }
 }
 
 function describe(d: RTCSessionDescription | null): SessionDescription {
@@ -176,12 +197,12 @@ export class RealtimeSession {
   // ---------------------------------------------------------------- 发布
 
   /** 发布本地轨道（已经在发布的种类跳过）。返回后对方即可订阅 */
-  publish(items: { kind: TrackKind; track: MediaStreamTrack }[]): Promise<void> {
+  publish(items: PublishItem[]): Promise<void> {
     return this.pubQueue.run(async () => {
       if (this.closed || this.lost) return
       const added = items
         .filter((i) => !this.published.has(i.kind))
-        .map((i) => ({ kind: i.kind, transceiver: this.pub.addTransceiver(i.track, { direction: 'sendonly', sendEncodings: encodingsFor(i.kind) }) }))
+        .map((i) => ({ kind: i.kind, transceiver: addSender(this.pub, i) }))
       if (!added.length) return
       try {
         await this.pub.setLocalDescription(await this.pub.createOffer())
@@ -217,6 +238,31 @@ export class RealtimeSession {
       const entry = this.published.get(kind)
       if (!entry || this.closed || this.lost) return false
       await entry.transceiver.sender.replaceTrack(track)
+      return true
+    })
+  }
+
+  /**
+   * 正在共享时换画质：只改发送参数，不重新协商、不换轨道，声音和摄像头不受影响。
+   * 排在发布队列里：首次发布还没完成时换的，等发布完再改。没在共享（或连接已经断了）返回 false；浏览器拒绝就抛错。
+   */
+  setScreenQuality(quality: ScreenQuality): Promise<boolean> {
+    return this.pubQueue.run(async () => {
+      const entry = this.published.get('Screen')
+      if (!entry || this.closed || this.lost) return false
+      const { sender } = entry.transceiver
+      const next = screenEncoding(quality, sizeOf(sender.track))
+      const apply = (encoding: RTCRtpEncodingParameters): Promise<void> => {
+        const params = sender.getParameters()
+        params.encodings = params.encodings?.length ? params.encodings.map((e) => ({ ...e, ...encoding })) : [encoding]
+        return sender.setParameters(params)
+      }
+      try {
+        await apply(next)
+      } catch {
+        // 旧浏览器不认限帧 / 缩放：至少把码率降下来
+        await apply({ maxBitrate: next.maxBitrate })
+      }
       return true
     })
   }

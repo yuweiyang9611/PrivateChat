@@ -5,6 +5,40 @@ namespace PrivateChat.Api.Tests
 {
     public class ScreenCaptureTests
     {
+        [Fact]
+        public void Denial_retry_uses_the_current_validated_output_when_the_old_one_disappears()
+        {
+            var old = new ScreenInfo(0, new(0, 0, 2, 2), true, @"\\.\DISPLAY1");
+            var next = new ScreenInfo(1, new(0, 0, 4, 4), true, @"\\.\DISPLAY2");
+            var unknown = next with { DeviceName = @"\\.\DISPLAY3" };
+            using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Auto, new HashSet<string> { old.DeviceName!, next.DeviceName! });
+            source.DesktopChanged(3, RemoteDesktopKind.Unknown);
+            Assert.Null(ScreenCaptures.SelectScreen([], 0));
+            Assert.Same(old, source.DenialTarget([], 0, old));
+            Assert.Same(next, source.DenialTarget([next], 0, old));
+            Assert.Same(old, source.DenialTarget([unknown], 0, old));
+        }
+
+        [Fact]
+        public void Reopening_duplication_without_an_image_does_not_resume_a_paused_desktop()
+        {
+            var screen = new ScreenInfo(0, new(0, 0, 2, 2), true, @"\\.\DISPLAY1");
+            var dxgi = new DxgiScreenSource();
+            using var source = new ScreenCapture(ScreenCaptures.CaptureMode.Dxgi, new HashSet<string>(), dxgi);
+            source.DesktopChanged(2, RemoteDesktopKind.Unknown);
+            source.Capture(screen, 2, 2);
+            Assert.False(ScreenCaptures.Recovered(source, 2));
+            dxgi.CaptureProblem = null;
+            dxgi.WaitingForImage = true;
+            source.Capture(screen, 2, 2);
+            Assert.False(source.SecureDesktop);
+            Assert.False(ScreenCaptures.Recovered(source, 2));
+            dxgi.WaitingForImage = false;
+            source.Capture(screen, 2, 2);
+            Assert.False(ScreenCaptures.Recovered(source, 3));
+            Assert.True(ScreenCaptures.Recovered(source, 2));
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -98,7 +132,8 @@ namespace PrivateChat.Agent.Video
     internal sealed class DxgiScreenSource : IDisposable
     {
         public string Name => "DXGI";
-        public bool HasDesktopImage => CaptureProblem is null;
+        public bool WaitingForImage { get; set; }
+        public bool HasDesktopImage => CaptureProblem is null && !WaitingForImage;
         public bool SecureDesktop => Denied;
         public bool Denied { get; private set; }
         public string? CaptureProblem { get; set; } = "DuplicateOutput1：E_ACCESSDENIED";

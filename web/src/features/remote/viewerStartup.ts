@@ -37,20 +37,27 @@ const elapsed = (start: number | null, end: number): number | null =>
   start !== null && end >= start ? Math.round(end - start) : null
 const duration = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null
 
-/** 把点击时刻随这一次站内导航交给控制页。刷新或直接打开链接时不能拿新文档的时钟和它相减。 */
+// history.state 在返回、组件重建后仍然存在。只有刚发起的那次导航能领取一次点击时刻。
+let pendingRequest: { id: string; at: number } | null = null
+// 留出输 PIN、等待同意（30 秒）和导航的时间，过久就不再归因给这次点击。
+const REQUEST_WINDOW_MS = 120_000
+
 export function requestedSessionRoute(id: string, requestedAt: number) {
+  pendingRequest = { id, at: requestedAt }
   return { path: `/remote/${id}`, state: { remoteRequestSession: id, remoteRequestAt: requestedAt, remoteRequestOrigin: performance.timeOrigin } }
 }
 
-export function requestTimeInDocument(state: { remoteRequestSession?: unknown; remoteRequestAt?: unknown; remoteRequestOrigin?: unknown } | null, id: string, origin: number): number | null {
+export function requestTimeInDocument(state: { remoteRequestSession?: unknown; remoteRequestAt?: unknown; remoteRequestOrigin?: unknown } | null, id: string, origin: number, now = performance.now()): number | null {
   const at = state?.remoteRequestAt
-  return state?.remoteRequestSession === id && state.remoteRequestOrigin === origin && typeof at === 'number' && Number.isFinite(at) && at >= 0 ? at : null
+  if (state?.remoteRequestSession !== id || state.remoteRequestOrigin !== origin || pendingRequest?.id !== id || pendingRequest.at !== at) return null
+  pendingRequest = null
+  return typeof at === 'number' && at >= 0 && at <= now && now - at <= REQUEST_WINDOW_MS ? at : null
 }
 
 /** 页面内用同一个单调时钟，向服务器和刷新前的快照只交付时长。 */
 export class ViewerStartup {
   private requestedAt: number | null = null
-  // undefined 表示还没连接，null 表示首次连接发生在刷新前的文档里。
+  // undefined 表示还没连接，null 表示首次连接所属的客户端已经关闭或页面已刷新。
   private connectedAt: number | null | undefined
   private firstLine: Line | null = null
   private requestMs: number | null = null
@@ -69,6 +76,13 @@ export class ViewerStartup {
     if (this.connectedAt !== undefined || this.firstLine !== null) return
     this.connectedAt = now
     this.changed()
+  }
+
+  /** 客户端被接手或销毁。保留已测得的首帧；没出图时，空档不能算进原来的等待。 */
+  stopped(now: number): void {
+    this.finish(now, 'cancelled')
+    this.requestedAt = null
+    if (this.connectedAt !== undefined) this.connectedAt = null
   }
 
   fastRequested(now: number): void { this.begin(now, true) }

@@ -82,9 +82,10 @@ const session = computed(() => remote.sessions[props.id])
 const state = computed(() => session.value?.state)
 const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
 
+let endingOnLeave = false
 const { telemetryFor, reportTelemetry, finishSession } = useViewerTelemetry({
   isReplaced: () => replaced.value,
-  isEnded: () => !session.value || !!session.value.endedAt,
+  isEnded: () => endingOnLeave || !session.value || !!session.value.endedAt,
 })
 const input = useRemoteInput({
   canvas, stage, textInput, session, replaced, secureDesktop, features, link,
@@ -270,7 +271,10 @@ onBeforeUnmount(() => {
 // 在应用里离开这个页面（返回、点导航）就结束远程，别让对方电脑上的红条再挂 30 秒；刷新页面则会接着连。
 // 已经在别的窗口 / 设备上接着用了的不结束
 onBeforeRouteLeave(() => {
-  if (session.value && !session.value.endedAt && !replaced.value) void remote.end(props.id).catch(() => undefined)
+  if (session.value && !session.value.endedAt && !replaced.value) {
+    endingOnLeave = true
+    void remote.end(props.id).catch(() => undefined)
+  }
 })
 
 // "再试一次"换成了新会话（同一个组件，参数变了）：清掉上一次的画面状态
@@ -278,6 +282,7 @@ watch(() => props.id, (id, old) => {
   if (id === old) return
   stopClient()
   finishSession()
+  endingOnLeave = false
   notFound.value = false
   replaced.value = false
   link.value = 'connecting'
@@ -305,7 +310,7 @@ watch([state, canvas], async ([s]) => {
     startClient()
   } else if (s === 'Ended') {
     stopClient()
-    reportTelemetry(true)
+    finishSession()
   }
 }, { immediate: true })
 
@@ -380,7 +385,7 @@ function startClient(): void {
       input.clearPendingInput()
       if (why === 'replaced') {
         // 在别的窗口 / 设备上接着用了：把这边看到的先报上去，之后由那边报
-        reportTelemetry(false)
+        reportTelemetry(false, true)
         replaced.value = true
       }
       void remote.get(props.id).catch(() => undefined)

@@ -165,7 +165,7 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
     {
         var video = VideoSettings.From(v);
         _videoSettingsSeen = true;
-        // 网页每次重连都把设置再发一遍：没变就什么都不动（自动档降过的分辨率、"一分钟不升"都留着）
+        // 网页每次重连都把设置再发一遍：没变就沿用电脑负载的判断，网络降档由采集线程按新连接重判。
         if (video == _settings)
         {
             AgentLog.Info($"画质没变：{video.Name}");
@@ -370,6 +370,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             if (peerChanged)
             {
                 _lastCheckedPeer = peer;
+                // 重连会复用中继的 NetworkEstimator；让 CanCapture 也按换线路处理，只退回网络造成的降档。
+                _lastNet = null;
                 _denialWarning.ResetInterval();
             }
 
@@ -463,10 +465,11 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
                 _lastDesktopCheck = now;
                 // 按最近一次采的那样再采（被拒的那一帧也算：第一帧就被拒时还没有要了的帧）；来源的缓冲区换成了这一次的
                 _lastFrameOverwritten = true;
-                Capture(_source, retry.Screen, retry.Width, retry.Height);
+                var target = RetryCapture(retry);
                 if (validatedOutputs is not null && _source.Name.StartsWith(DdaFallbackPrefix, StringComparison.Ordinal))
-                    NoteWorkerDdaFailure(retry.Screen);
-                if (!_source.SecureDesktop)
+                    NoteWorkerDdaFailure(target);
+                // DuplicateOutput 成功并不保证拿到了画面。未取到本段的真帧，或试采期间系统又锁上了，继续暂停。
+                if (ScreenCaptures.Recovered(_source, epoch) && desktop.CanRetryDeniedCapture(_videoDesktop!))
                     desktop.CaptureRecovered();
             }
             WarnIfSourceStaysDenied(deniedOnly && desktop.SourceDenied, now);
@@ -498,7 +501,7 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             if (_secure && decision.Denied && _lastTarget is { } retry)
             {
                 _lastFrameOverwritten = true;
-                Capture(_source, retry.Screen, retry.Width, retry.Height);
+                RetryCapture(retry);
                 decision = Evaluate(_source.SecureDesktop);
             }
             // 普通模式里读取 SecureDesktop 也可能触发一次 DuplicateOutput 重试。
@@ -630,7 +633,8 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
         {
             var (settings, line, _, net, now, frameInterval, _) = context;
             var screens = _source.Screens();
-            var screen = screens.FirstOrDefault(s => s.Index == controls._monitor) ?? screens.FirstOrDefault(s => s.IsPrimary) ?? screens[0];
+            var screen = ScreenCaptures.SelectScreen(screens, controls._monitor);
+            if (screen is null) return; // 拔插时可能短暂没有任何输出
             var (width, height) = CaptureSize(settings, screen, net, frameInterval, now);
             // 快速线路刚接通、控制端还没在上面出画面：先编小一点（见 LineStart）
             if (line is { Confirmed: false }) (width, height) = LineStart.Size((width, height), screen.Bounds.Width, screen.Bounds.Height);
@@ -956,6 +960,7 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             net.OnSent(ts, bytes, now);
             _lastSentAt = now;
             media.Counters.CountVideo(bytes);
+            media.Realtime.FrameSent();
         }
 
         private void ObserveCapture(IFrameSource current)
@@ -966,6 +971,16 @@ internal sealed class SessionVideoPipeline(SessionMediaContext media, IVideoDesk
             if (problem is not null && (problem != _lastProblem || count != _denials))
                 media.Telemetry.CaptureProblem(problem, count - _denials);
             (_lastProblem, _denials) = (problem, count);
+        }
+
+        private ScreenInfo RetryCapture((ScreenInfo Screen, int Width, int Height) retry)
+        {
+            var target = _source is ScreenCapture source
+                ? source.DenialTarget(source.Screens(), controls._monitor, retry.Screen)
+                : retry.Screen;
+            _lastTarget = (target, retry.Width, retry.Height);
+            Capture(_source, target, retry.Width, retry.Height);
+            return target;
         }
 
         private CapturedFrame Capture(IFrameSource current, ScreenInfo target, int width, int height)

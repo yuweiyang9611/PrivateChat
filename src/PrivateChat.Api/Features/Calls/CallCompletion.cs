@@ -79,7 +79,7 @@ public sealed class CallCompletion(AppDbContext db, MessageService messages, Cal
     {
         try
         {
-            if (reason is CallEndReason.Missed or CallEndReason.Cancelled)
+            if (reason is CallEndReason.Missed or CallEndReason.Cancelled || (reason == CallEndReason.TimedOut && call.AnsweredAt is null))
             {
                 var (conversation, callerName) = await messages.GetNotificationContextAsync(cid, call.StartedBy);
                 push.SendToUsersInBackground(rung, CallPush.Missed(call, conversation, callerName), PushSender.DefaultTtlSeconds);

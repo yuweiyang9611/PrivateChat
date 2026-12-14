@@ -3895,7 +3895,7 @@ export interface components {
             declinedUserIds: string[];
         };
         /** @enum {unknown} */
-        CallEndReason: "Completed" | "Missed" | "Declined" | "Cancelled" | null;
+        CallEndReason: "Completed" | "Missed" | "Declined" | "Cancelled" | "TimedOut" | null;
         /** @enum {unknown} */
         CallType: "Audio" | "Video" | "Meeting";
         CallUsageDto: {

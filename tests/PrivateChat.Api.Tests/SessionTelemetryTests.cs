@@ -9,7 +9,7 @@ namespace PrivateChat.Api.Tests;
 /// 被控端一次远程的遥测汇总：每秒样本的百分位（取第 ceil(p×n) 个）、两条线路各几秒、画质设置和编码大小各用了几秒、
 /// 各种计数、相同的问题只留一条、长会话的样本减半、Final。
 /// </summary>
-public class SessionTelemetryTests
+public partial class SessionTelemetryTests
 {
     /// <summary>和被控端的 ServerApi、服务器的 JSON 设置一样：camelCase、枚举写成字符串。</summary>
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };

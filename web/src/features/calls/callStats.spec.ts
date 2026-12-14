@@ -26,6 +26,17 @@ function input(at: number, extra: Partial<CallStatsInput> = {}): CallStatsInput 
   }
 }
 
+it('重建后首帧以实际解码为准，只收到视频包不算，摄像头和共享都能触发', () => {
+  const c = createCallStats()
+  const video = (mid: string, framesDecoded?: number) => report({
+    id: 'in', type: 'inbound-rtp', kind: 'video', mid, packetsReceived: 10, framesDecoded,
+  })
+  expect(c.sample(input(0, { sub: video('1') })).videoDecoded).toBe(false)
+  expect(c.sample(input(1000, { sub: video('1', 2), remoteCamOn: true })).videoDecoded).toBe(true)
+  expect(c.sample(input(2000, { session: 'new', sub: video('2', 0) })).videoDecoded).toBe(false)
+  expect(c.sample(input(3000, { session: 'new', sub: video('2', 1), remoteCamOn: false })).videoDecoded).toBe(true)
+})
+
 describe('收到的声音', () => {
   it('丢包‰、丢包补偿‰（不含静音补偿）、抖动缓冲按两次采样之间的增量算', () => {
     const c = createCallStats()
@@ -117,6 +128,29 @@ describe('收到的声音', () => {
       // 时长照加
       expect(a.seconds).toBe(40)
     })
+
+    it('断开和连续重建之间没有可比计数器，直到新连接收到语音包才算恢复', () => {
+      const c = createCallStats()
+      const voice = (n: number) => report(voiceIn({ packetsReceived: n }))
+      c.sample(input(0, { sub: voice(100) }))
+      c.sample(input(1000, { sub: voice(100), disconnected: { publish: false, subscribe: true } }))
+      c.beginRebuild(1000, true)
+      expect(c.report(3000).audio).toMatchObject({ outages: 1, longestOutageMs: 3000, rebuildGapMs: 2000 })
+      const missing = c.sample(input(4000, { session: 'B', sub: voice(0) }))
+      expect(missing.voicePackets).toBe(false)
+      c.beginRebuild(5000, true)
+      expect(c.sample(input(8000, { session: 'C', sub: voice(1) })).voicePackets).toBe(true)
+      expect(c.report(9000).audio).toMatchObject({ outages: 1, outageMsTotal: 8000, longestOutageMs: 8000, rebuildGapMs: 7000 })
+    })
+
+    it('首次出声前重试、远端已关麦都不算重建断流', () => {
+      const c = createCallStats()
+      c.beginRebuild(2000, true)
+      c.sample(input(4000, { sub: report(voiceIn({ packetsReceived: 20 })) }))
+      c.sample(input(6000, { sub: report(voiceIn({ packetsReceived: 30 })) }))
+      c.beginRebuild(7000, false)
+      expect(c.report(12000).audio).toMatchObject({ outages: 0, rebuildGapMs: 0 })
+    })
   })
 
   it('页面被冻结过的窗口不进比率类统计，累计类照加', () => {
@@ -146,6 +180,24 @@ describe('收到的声音', () => {
 })
 
 describe('视频', () => {
+  it('按共享轨道分别算收发码率、丢包和请求次数，重连跨窗口不混计', () => {
+    const c = createCallStats()
+    const frame = (at: number, session: string, n: number) => input(at, {
+      session,
+      sub: report({ id: 'rx', type: 'inbound-rtp', mid: '2', kind: 'video', bytesReceived: n * 100000, packetsReceived: n * 95, packetsLost: n * 5, nackCount: n * 3, pliCount: n * 2, firCount: n, retransmittedPacketsReceived: 4 * n }),
+      pub: report({ id: 'tx', type: 'outbound-rtp', mid: '2', kind: 'video', bytesSent: n * 250000, retransmittedPacketsSent: n * 10 }),
+    })
+    c.sample(frame(0, 'A', 1))
+    c.sample(frame(2000, 'A', 2))
+    c.sample(frame(6000, 'B', 1))
+    expect(c.report().screen).toMatchObject({
+      receivedKbps: { samples: 1, mean: 400 }, sentKbps: { samples: 1, mean: 1000 },
+      lossPermille: { samples: 1, mean: 50 }, nackCount: 9, pliCount: 6, firCount: 3,
+      retransmittedPacketsReceived: 12, retransmittedPacketsSent: 30,
+    })
+    expect(c.report().video).toBeNull()
+  })
+
   it('收：帧率、高度、冻结；对方关着摄像头（占位画面）不算；屏幕按 mid 分开', () => {
     const c = createCallStats()
     const cam = (v: S): S => ({ id: 'IT-cam', type: 'inbound-rtp', kind: 'video', mid: '1', freezeCount: 0, totalFreezesDuration: 0, ...v })
@@ -223,6 +275,29 @@ describe('线路', () => {
     c.sample(input(4000, { sub: sub(250), disconnected: off }))
     c.disconnectEnded({ connection: 'subscribe', recovered: false, durationMs: 5000 })
     expect(c.report().path!.disconnects).toEqual({ count: 2, recovered: 1, withMedia: 1, longestMs: 5000 })
+  })
+
+  it('发布连接断开只看发送增量，订阅连接断开只看接收增量', () => {
+    const c = createCallStats()
+    const bothOff = { publish: true, subscribe: true }
+    const sample = (time: number, sent: number, received: number) => c.sample(input(time, {
+      disconnected: bothOff,
+      pub: report({ id: 'send', type: 'outbound-rtp', kind: 'audio', mid: '0', packetsSent: sent }),
+      sub: report(voiceIn({ packetsReceived: received })),
+    }))
+    sample(0, 50, 20)
+    sample(1000, 50, 40)
+    c.disconnectEnded({ connection: 'publish', recovered: false, durationMs: 1100 })
+    c.disconnectEnded({ connection: 'subscribe', recovered: true, durationMs: 1200 })
+    expect(c.report().path).toMatchObject({
+      publishDisconnects: { count: 1, withMedia: 0 },
+      subscribeDisconnects: { count: 1, withMedia: 1, recovered: 1 },
+      disconnects: { count: 2, withMedia: 1 },
+    })
+    sample(2000, 60, 40)
+    sample(3000, 70, 40)
+    c.disconnectEnded({ connection: 'publish', recovered: true, durationMs: 1000 })
+    expect(c.report().path?.publishDisconnects.withMedia).toBe(1)
   })
 })
 

@@ -75,7 +75,7 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
     private bool _uploadWanted;
     private int _attempts;
     private bool _oldServerLogged;
-    private AgentTelemetrySnapshot? _snapshot;
+    private volatile AgentTelemetrySnapshot? _snapshot;
     /// <summary>_snapshot 是临时的（锁着屏时探的，没存盘）：什么时候探的。只在后台循环里读写。</summary>
     private long? _provisionalSince;
     /// <summary>后台循环整份换掉（不可变），远程的采集线程随时读：不用锁。<see cref="Recheck"/> 从别的线程把它换成 None（CompareExchange）。</summary>
@@ -153,7 +153,7 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
         string? now;
         try
         {
-            now = Fingerprint();
+            now = Fingerprint(_snapshot);
         }
         catch (Exception ex)
         {
@@ -278,8 +278,8 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
     /// </summary>
     private async Task<AgentTelemetrySnapshot?> CurrentAsync(CancellationToken ct)
     {
-        var fingerprint = Fingerprint();
         var known = _snapshot ?? LoadCache();
+        var fingerprint = Fingerprint(known);
         var reprobe = ReprobeDue();
         if (known is not null && known.Fingerprint == fingerprint && !reprobe)
         {
@@ -290,8 +290,20 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
         // 换了版本 / 驱动 / 显示器（或者从没探过）：上次验证过的不再算数，等这次探完
         if (known is not null && known.Fingerprint != fingerprint) _validated = Validated.None;
         if (sessionActive() || !await ReadyToProbeAsync(ct)) return null;
+        // 等升级检查和连接稳定期间，界面进程可能才刚报来真正的显示器。
+        fingerprint = Fingerprint(known);
         var probed = await ProbeAsync(fingerprint, ct);
         if (probed is null) return null;
+        if (HardwareProbePolicy.Interrupted(probed.Problems))
+        {
+            AgentLog.Info("系统中断了硬件探测，保留之前的缓存，等空闲时重试");
+            return null;
+        }
+        if (fingerprint != Fingerprint(known)) return null;
+        // 服务尚未收到界面进程的屏幕列表时，首次成功探测提供了可用的控制台拓扑。
+        if (_environment.ConsoleScreens is not null) probed = probed with { Fingerprint = Fingerprint(probed) };
+        lock (_gate)
+            if (_suspended || ct.IsCancellationRequested) return null;
         _snapshot = probed;
         var locked = _environment.ScreenLocked() || probed.Problems.Contains(HardwareProbe.LockedProblem);
         var denied = probed.Capture.Duplication.Any(d => d.Error?.Contains(AccessDenied, StringComparison.Ordinal) == true);
@@ -309,8 +321,14 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
     }
 
     /// <summary>这台电脑的指纹（<see cref="HardwareInfo.Fingerprint"/>）再加上探测做法的版本（<see cref="ProbeMethod"/>），还是 64 位十六进制。</summary>
-    private string Fingerprint()
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{_environment.Fingerprint()}\n{ProbeMethod}"))).ToLowerInvariant();
+    private string Fingerprint(AgentTelemetrySnapshot? previous)
+    {
+        var hardware = _environment.ConsoleScreens is { } screens
+            ? HardwareInfo.Fingerprint(HardwareProbePolicy.ConsoleDisplays(screens(), previous?.Displays ?? [])
+                .Select(d => (d.DeviceName, d.Primary)))
+            : HardwareInfo.Fingerprint();
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{hardware}\n{ProbeMethod}"))).ToLowerInvariant();
+    }
 
     /// <summary>
     /// 按最新的快照定远程能用哪些显示器的桌面复制、哪些硬件编码器（<see cref="ValidatedOutputs"/>、<see cref="ValidatedEncoders"/>）：
@@ -508,7 +526,7 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
     }
 
     /// <summary>子进程什么都没写出来：这边能便宜拿到的先报上（显卡、编码器、截屏都空着）。</summary>
-    private static AgentTelemetrySnapshot Minimal(string problem)
+    private AgentTelemetrySnapshot Minimal(string problem)
     {
         var problems = new List<string> { HResults.Clip(problem) };
         T Read<T>(Func<T> read, T fallback)
@@ -526,12 +544,18 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
         return new AgentTelemetrySnapshot(HardwareInfo.AgentVersion, DateTimeOffset.UtcNow, "",
             Read(HardwareInfo.Os, new TelemetryOs("", "", Environment.OSVersion.Version.Build, 0, "", Environment.Is64BitOperatingSystem)),
             Read(HardwareInfo.Cpu, new TelemetryCpu("", Environment.ProcessorCount, Environment.ProcessorCount, 0)),
-            Read(HardwareInfo.MemoryBytes, 0L), [], Read(() => HardwareInfo.Displays([]), []), [], new TelemetryCapture([], null, null, null),
+            Read(HardwareInfo.MemoryBytes, 0L), [], Read(() => CurrentDisplays(null), []), [], new TelemetryCapture([], null, null, null),
             HardwareInfo.RemoteDesktopSession(), problems);
     }
 
-    /// <summary>沿用上次的探测结果：系统（可能装了更新）、内存、显示器（分辨率、缩放、刷新率）、是不是远程桌面会话重新读。</summary>
-    private static AgentTelemetrySnapshot Refresh(AgentTelemetrySnapshot snapshot)
+    /// <summary>服务只能从控制台取得显示器资料，不能用会话 0 的虚拟屏覆盖真实探测结果。</summary>
+    private IReadOnlyList<TelemetryDisplay> CurrentDisplays(AgentTelemetrySnapshot? previous)
+        => _environment.ConsoleScreens is { } screens
+            ? HardwareProbePolicy.ConsoleDisplays(screens(), previous?.Displays ?? [])
+            : HardwareInfo.Displays(previous?.Gpus ?? []);
+
+    /// <summary>沿用上次的探测结果：刷新系统、内存与显示器。服务保留控制台子进程探测到的远程桌面标记。</summary>
+    private AgentTelemetrySnapshot Refresh(AgentTelemetrySnapshot snapshot)
     {
         try
         {
@@ -545,10 +569,10 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
         catch (Exception) { }
         try
         {
-            snapshot = snapshot with { Displays = HardwareInfo.Displays(snapshot.Gpus) };
+            snapshot = snapshot with { Displays = CurrentDisplays(snapshot) };
         }
         catch (Exception) { }
-        return snapshot with { RemoteDesktopSession = HardwareInfo.RemoteDesktopSession() };
+        return _environment.ConsoleScreens is null ? snapshot with { RemoteDesktopSession = HardwareInfo.RemoteDesktopSession() } : snapshot;
     }
 
     private async Task<bool> UploadAsync(AgentTelemetrySnapshot snapshot, CancellationToken ct)
@@ -604,7 +628,11 @@ internal sealed class HardwareTelemetry(string dataDir, Func<bool> sessionActive
         };
     }
 
-    private AgentTelemetrySnapshot? LoadCache() => ReadSnapshot(Path.Combine(dataDir, CacheFile));
+    private AgentTelemetrySnapshot? LoadCache()
+    {
+        var cached = ReadSnapshot(Path.Combine(dataDir, CacheFile));
+        return cached is not null && HardwareProbePolicy.Interrupted(cached.Problems) ? null : cached;
+    }
 
     private void SaveCache(AgentTelemetrySnapshot snapshot)
     {

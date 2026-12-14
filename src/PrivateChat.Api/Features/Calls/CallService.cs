@@ -412,6 +412,7 @@ public sealed class CallService(
             if (!current.Tracks.Contains(track)) current.Tracks.Add(track);
         }
         var camChanged = ok.Any(t => t.Input.Kind == TrackKind.Video) && !current.CamOn;
+        if (ok.Count > 0) current.LastSeenAt = now;
         if (camChanged) current.CamOn = true;
         await db.SaveChangesAsync(ct);
 
@@ -507,7 +508,16 @@ public sealed class CallService(
         // 记下拉到的 mid：离开时要让 Cloudflare 停止往这个订阅会话转发
         var mids = results.Where(r => r?.Mid is not null).Select(r => r!.Mid!).ToArray();
         if (mids.Length > 0)
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE call_participants SET pulled_mids = array_cat(pulled_mids, {mids}) WHERE id = {p.Id}", ct);
+        {
+            using var _ = await locks.AcquireAsync(callId, ct);
+            var updated = await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE call_participants SET pulled_mids = array_cat(pulled_mids, {mids}), last_seen_at = {DateTimeOffset.UtcNow} WHERE id = {p.Id} AND left_at IS NULL", ct);
+            if (updated == 0)
+            {
+                Cleanup([new CallCleanup(sessionId, [.. mids])]);
+                throw await NotInCallAsync(me, callId, p.Id, ct);
+            }
+        }
         return new PullResponse(cf.RequiresImmediateRenegotiation, cf.SessionDescription, results.Select(r => r!).ToList());
     }
 
@@ -518,6 +528,7 @@ public sealed class CallService(
         var p = await MyParticipantAsync(me, callId, participantId, ct);
         if (p.CfPullSessionId is not { } sessionId) throw ApiException.Conflict("还没有订阅会话");
         await CfAsync("协商", async () => { await realtime.RenegotiateAsync(sessionId, answer, ct); return true; });
+        await HeartbeatAsync(me, callId, ct, p.Id);
     }
 
     /// <summary>不再接收某些轨道（对方取消发布 / 离开后）：强制关闭，不需要协商。</summary>
@@ -544,11 +555,14 @@ public sealed class CallService(
 
     public async Task SetStateAsync(Guid me, Guid callId, ParticipantStateRequest req, CancellationToken ct, Guid? participantId = null)
     {
+        using var _ = await locks.AcquireAsync(callId, ct);
         var p = await MyParticipantAsync(me, callId, participantId, ct);
-        if (p.MicOn == req.MicOn && p.CamOn == req.CamOn) return;
+        var changed = p.MicOn != req.MicOn || p.CamOn != req.CamOn;
+        p.LastSeenAt = DateTimeOffset.UtcNow;
         p.MicOn = req.MicOn;
         p.CamOn = req.CamOn;
         await db.SaveChangesAsync(ct);
+        if (!changed) return;
         if (await CommittedAudienceAsync(callId) is { } audience)
             await events.SendCommittedAsync(audience, callId, ChatEvents.ParticipantUpdated, new ParticipantEventDto(callId, ParticipantDto.From(p)));
     }
@@ -559,6 +573,8 @@ public sealed class CallService(
     /// </summary>
     public async Task HeartbeatAsync(Guid me, Guid callId, CancellationToken ct, Guid? participantId = null)
     {
+        // 和清理时的复查串行，避免心跳已成功返回，清理仍按旧 LastSeenAt 结束通话。
+        using var _ = await locks.AcquireAsync(callId, ct);
         var now = DateTimeOffset.UtcNow;
         var rows = await db.CallParticipants
             .Where(p => p.CallId == callId && p.UserId == me && p.LeftAt == null && (participantId == null || p.Id == participantId))
@@ -765,7 +781,7 @@ public sealed class CallService(
             else if (await IsDirectAsync(call, ct) ? active < 2 : active == 0) end = CallEndReason.Completed;
             if (end is { } r)
             {
-                await completion.EndAsync(call, r, now, ct);
+                await completion.EndAsync(call, reason == "timeout" ? CallEndReason.TimedOut : r, now, ct);
                 return;
             }
         }
@@ -832,6 +848,7 @@ public static class CallPush
     public static string Summary(CallType type, CallEndReason reason, int durationSeconds) => reason switch
     {
         CallEndReason.Completed => $"{Kind(type)}通话 {Duration(durationSeconds)}",
+        CallEndReason.TimedOut => $"{Kind(type)}通话连接超时 {Duration(durationSeconds)}",
         CallEndReason.Missed => $"未接听的{Kind(type)}通话",
         CallEndReason.Declined => $"已拒绝的{Kind(type)}通话",
         _ => $"已取消的{Kind(type)}通话",

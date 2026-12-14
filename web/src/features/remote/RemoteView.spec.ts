@@ -6,6 +6,7 @@ import { DesktopKind, DesktopReason, Features, FrameType, StatusCode, type Deskt
 import type { RemoteClientEvents } from './RemoteClient'
 import { telemetryApi } from './telemetryApi'
 import { ViewerTelemetry } from './viewerTelemetry'
+import { requestedSessionRoute } from './viewerStartup'
 import RemoteView from './RemoteView.vue'
 
 let events: RemoteClientEvents
@@ -13,16 +14,17 @@ let clientTelemetry: ViewerTelemetry
 const send = vi.fn()
 const selectMonitor = vi.fn()
 const setAudio = vi.fn((on: boolean) => events.audio(on ? 'playing' : 'off'))
-const end = vi.fn()
+const end = vi.fn(async () => {})
+let leave: () => void
 const devices = ref<{ id: string; online: boolean; agentMode: string; agentFeatures: string[] | null }[]>([])
 const load = vi.fn(async () => {})
 vi.mock('@/stores/remote', () => ({ useRemoteStore: () => ({
   sessions: { demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' } },
-  get: vi.fn(), end, load,
+  get: vi.fn(async () => {}), end, load,
   get devices() { return devices.value },
 }) }))
 vi.mock('@/stores/family', () => ({ useFamilyStore: () => ({ load: vi.fn() }) }))
-vi.mock('vue-router', () => ({ useRouter: () => ({}), onBeforeRouteLeave: vi.fn() }))
+vi.mock('vue-router', () => ({ useRouter: () => ({}), onBeforeRouteLeave: (guard: () => void) => { leave = guard } }))
 vi.mock('./RemoteAudio', () => ({ audioSupported: () => true }))
 vi.mock('./RemoteClient', () => ({
   webCodecsSupported: () => true,
@@ -61,12 +63,15 @@ it('刷新后接着累计遥测，定时报中途汇总；关闭客户端后报�
     clientTelemetry.update(performance.now(), { visible: true, connected: true, line: 'relay' })
     clientTelemetry.keyFrameRequest(performance.now())
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, keyFrameRequests: 2 }), false)
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, keyFrameRequests: 2, pageLoads: 2 }), false)
 
     window.dispatchEvent(new Event('pagehide'))
     expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false }), true)
     expect(JSON.parse(sessionStorage.getItem(savedKey)!)).toMatchObject({ keyFrameRequests: 2 })
+    leave()
+    expect(end).toHaveBeenCalledWith('demo')
     app.unmount()
+    expect(sessionStorage.getItem(savedKey)).toBeNull()
     expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: true, keyFrameRequests: 2 }), true)
     expect(stopped.mock.invocationCallOrder[0]!).toBeLessThan(viewer.mock.invocationCallOrder.at(-1)!)
 
@@ -78,6 +83,79 @@ it('刷新后接着累计遥测，定时报中途汇总；关闭客户端后报�
     root.remove()
     sessionStorage.removeItem(savedKey)
     viewer.mockRestore()
+    end.mockClear()
+    vi.useRealTimers()
+  }
+})
+
+it('同页重建和被接手后再接回保留首帧与累计，空档不计时，真正切页才报 final', async () => {
+  vi.useFakeTimers()
+  const root = document.body.appendChild(document.createElement('div'))
+  const mount = () => createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const viewer = vi.spyOn(telemetryApi, 'viewer').mockResolvedValue(true)
+  const key = 'remote.telemetry.demo'
+  const state = { visible: true, connected: true, line: 'relay' } as const
+  const historyState = history.state
+  let app = mount()
+  try {
+    history.replaceState(requestedSessionRoute('demo', performance.now()).state, '')
+    app.mount(root)
+    await nextTick()
+    clientTelemetry.startup.connecting(performance.now())
+    clientTelemetry.update(performance.now(), state)
+    vi.advanceTimersByTime(150)
+    clientTelemetry.startup.painted(performance.now(), 'relay')
+    clientTelemetry.keyFrameRequest(performance.now())
+    vi.advanceTimersByTime(59_850)
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ totalMs: 60_000, pageLoads: 1 })
+    // 没有新增帧率样本，仍应按累计秒数上报。
+    clientTelemetry.tick(performance.now(), state)
+    vi.advanceTimersByTime(60_000)
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, seconds: 120 }), false)
+    clientTelemetry.tick(performance.now(), state)
+    vi.advanceTimersByTime(4000)
+    app.unmount()
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, seconds: 124 }), true)
+
+    sessionStorage.removeItem(key) // 即使读不到存档，同一文档也能继续。
+    app = mount()
+    app.mount(root)
+    await nextTick()
+    clientTelemetry.startup.connecting(performance.now())
+    clientTelemetry.update(performance.now(), state)
+    vi.advanceTimersByTime(1000)
+    clientTelemetry.stop(performance.now()) // RemoteClient 在发 replaced 事件前已关闭
+    events.ended('replaced')
+    await nextTick()
+    expect(viewer).toHaveBeenLastCalledWith('demo', expect.objectContaining({ final: false, seconds: 125 }), true)
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ totalMs: 125_000 })
+    viewer.mockClear()
+    window.dispatchEvent(new Event('pagehide'))
+    window.dispatchEvent(new Event('offline'))
+    vi.advanceTimersByTime(48 * 60_000)
+    expect(viewer).not.toHaveBeenCalled()
+    root.querySelector<HTMLButtonElement>('[data-testid=remote-take-over]')!.click()
+    await nextTick()
+    clientTelemetry.startup.connecting(performance.now())
+    clientTelemetry.update(performance.now(), state)
+    vi.advanceTimersByTime(4000)
+    clientTelemetry.startup.painted(performance.now(), 'realtime')
+    leave()
+    app.unmount()
+    expect(viewer).toHaveBeenCalledExactlyOnceWith('demo', expect.objectContaining({
+      final: true, seconds: 129, visibleSeconds: 129, pageLoads: 1, keyFrameRequests: 1,
+      network: expect.objectContaining({ offline: 0 }),
+      reloadReasons: { update: 0, staleChunk: 0, reauth: 0, other: 0 },
+      startup: expect.objectContaining({ firstFrameLine: 'relay', requestToFirstFrameMs: 150, connectToFirstFrameMs: 150 }),
+    }), true)
+    expect(sessionStorage.getItem(key)).toBeNull()
+  } finally {
+    if (root.childNodes.length) app.unmount()
+    root.remove()
+    history.replaceState(historyState, '')
+    sessionStorage.removeItem(key)
+    viewer.mockRestore()
+    end.mockClear()
     vi.useRealTimers()
   }
 })

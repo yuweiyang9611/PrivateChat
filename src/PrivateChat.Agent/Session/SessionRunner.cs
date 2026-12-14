@@ -102,7 +102,7 @@ public sealed partial class SessionRunner : ISessionHost
 
     public SessionRunner(AgentSessionRequest request, ServerInfo server,
         Func<IFrameSource> sourceFactory, Func<IReadOnlyList<ValidatedEncoder>> validatedEncoders, Func<IAudioSource> audioFactory,
-        InputController input, IAgentUi ui, ServiceSession? service = null)
+        InputController input, IAgentUi ui, ServiceSession? service = null, Action<Guid, AgentSessionTelemetry>? saveFinal = null)
     {
         _request = request;
         _desktop = new NormalDesktopGuard(request.Mode);
@@ -115,7 +115,7 @@ public sealed partial class SessionRunner : ISessionHost
         _input = input;
         _ui = ui;
         _service = service;
-        _telemetry = SessionTelemetry.Disabled ? null : new SessionTelemetry(AgentService.Version,
+        _telemetry = SessionTelemetry.Disabled || saveFinal is null ? null : new SessionTelemetry(AgentService.Version,
             agentMode: _service is null ? "user" : "service", tlsMode: _invoker is null ? "system" : "managed");
         if (service is not null)
         {
@@ -127,7 +127,7 @@ public sealed partial class SessionRunner : ISessionHost
             _gate.StaleDropped += OnStaleDropped;
         }
         if (_telemetry is not null)
-            _reporter = new SessionTelemetryReporter(_api, () => Id, _telemetry, BuildTelemetry, _cts.Token);
+            _reporter = new SessionTelemetryReporter(_api.PutSessionTelemetryAsync, Id, _telemetry, BuildTelemetry, saveFinal!, _cts.Token);
         _realtime = new SessionRealtimeCoordinator(_api, () => Id, _clock, _net, _telemetry, _cts.Token,
             () => _peer, (state, generation, detail) => Send(RemoteFrames.Transport(state, generation, detail)));
         var media = new SessionMediaContext(_clock, _cts.Token, _net, _realtime, _counters, _telemetry, MediaConnected, Send, CreateCaptureProbe);
@@ -194,8 +194,8 @@ public sealed partial class SessionRunner : ISessionHost
         var ct = _cts.Token;
         var lastUp = DateTime.UtcNow;
         var delay = 500;
-        // 一开始就问服务器这次能不能走快速线路，和连数据通道同时进行：采集线程要等这个结果才发第一份 VideoConfig
-        _ = _realtime.ProbeRealtimeAsync(ct);
+        // 新服务器在会话请求里带着线路能力，老服务器仍需要单独询问。
+        _ = _realtime.ProbeRealtimeAsync(_request, ct);
         if (_telemetry is { } telemetry) _ = MeasureKeyExchangeAsync(telemetry, ct);
         var connectedBefore = false;
         try
@@ -750,7 +750,7 @@ public sealed partial class SessionRunner : ISessionHost
                 AgentLog.Warn($"键鼠线程（{InputPump.ThreadName}）1 秒内没退出，不等它了");
         }
         else _input.ReleaseAll();
-        // 键鼠队列收尾丢掉的输入也进最后一份。上报和后面的清理并行，最多 3 秒。
+        // 键鼠队列收尾丢掉的输入也进最后一份。落盘和后面的清理并行，发送交给常驻进程。
         var telemetry = _reporter?.ReportFinalAsync() ?? Task.CompletedTask;
         if (_watch is { } watch)
         {
@@ -773,7 +773,7 @@ public sealed partial class SessionRunner : ISessionHost
         _audio?.Join(TimeSpan.FromSeconds(3));
         _mediaQueue?.Writer.TryComplete();
         if (_mediaTask is { } media) await Task.WhenAny(media, Task.Delay(3000));
-        // 它自己有 3 秒的期限、不抛异常；多半在上面等线程的时候就报完了
+        // 只等有时间上限的本地收尾，不等回网。
         await telemetry;
         _api.Dispose();
         Finish("stopped");

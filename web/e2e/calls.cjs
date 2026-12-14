@@ -187,13 +187,25 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
         '--autoplay-policy=no-user-gesture-required',
       ],
     })
-    const newUser = async (who, viewport) => {
+    const newUser = async (who, viewport, testNetwork = false) => {
       const ctx = await browser.newContext({ viewport, locale: 'zh-CN', permissions: ['camera', 'microphone'] })
       // headless 里没有真实屏幕可选：共享屏幕用一块会动的画布代替；页面要了声音就再配一路一直响的音（当作电脑在放的声音）
       await ctx.addInitScript(() => {
         if (!navigator.mediaDevices) return
         // 记下页面按什么约束要摄像头和屏幕（帧率上限是在这里定的）
         window.__mediaAsked = { camera: null, screen: null, screenAudio: null, systemAudio: null }
+        const setRemote = RTCPeerConnection.prototype.setRemoteDescription
+        RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
+          if (desc?.type === 'offer') window.__receiver = this
+          return setRemote.apply(this, arguments)
+        }
+        const addTransceiver = RTCPeerConnection.prototype.addTransceiver
+        RTCPeerConnection.prototype.addTransceiver = function (track, init) {
+          const transceiver = addTransceiver.call(this, track, init)
+          if (track === window.__screenTrack) window.__screenSender = transceiver.sender
+          if (track.kind === 'audio' && !window.__micSender) window.__micSender = transceiver.sender
+          return transceiver
+        }
         const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
         navigator.mediaDevices.getUserMedia = async (c) => {
           if (c && c.video) window.__mediaAsked.camera = c.video
@@ -213,6 +225,7 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
             g.fillStyle = '#fff'; g.font = '64px sans-serif'; g.fillText('SCREEN ' + n++, 60, 280)
           }, 100)
           const stream = c.captureStream(10)
+          window.__screenTrack = stream.getVideoTracks()[0]
           if (constraints && constraints.audio && !window.__noScreenAudio) {
             const audio = new AudioContext()
             const tone = audio.createOscillator()
@@ -227,12 +240,20 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
         }
       })
       const page = await ctx.newPage()
+      // Chromium 创建 WebRTC 套接字时就绑定网络模拟会话。建连之后才挂 CDP 会静默丢掉丢包配置。
+      const cdp = testNetwork ? await ctx.newCDPSession(page) : null
+      if (cdp) {
+        await cdp.send('Network.enable')
+        await cdp.send('Network.emulateNetworkConditionsByRule', { offline: false, matchedNetworkConditions: [
+          { urlPattern: '', latency: 0, downloadThroughput: -1, uploadThroughput: -1, packetLoss: 0 },
+        ] })
+      }
       page.on('pageerror', (e) => console.log(`  [pageerror ${who}]`, String(e).slice(0, 200)))
       await login(page, who)
-      return { ctx, page }
+      return { ctx, page, cdp }
     }
     const admin = await newUser('admin@example.com', { width: 1280, height: 860 })
-    const bob = await newUser('bob@example.com', { width: 420, height: 860 })
+    const bob = await newUser('bob@example.com', { width: 420, height: 860 }, !REAL_CF)
     const a = admin.page
     let b = bob.page
 
@@ -316,6 +337,62 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
     const fps30 = (v) => v?.frameRate?.ideal === 30 && v?.frameRate?.max === 30
     check('摄像头和共享屏幕都按最高 30 帧要（ideal、max 都是 30）', fps30(asked?.camera) && fps30(asked?.screen), asked)
 
+    // 真实 Chromium 的 RTP 参数和接收画面都要跟着改。4:3 的 960×720 信号在弱网档应缩到 720×540。
+    const quality = a.locator('[data-testid=call-screen-quality]')
+    // 先在正常网络上检查三个档位，最后才注入丢包。恢复网络后浏览器的带宽估计不会立刻回升。
+    for (const [profile, bitrate, fps, height] of [['smooth', 1000000, 15, 720], ['clear', 2500000, 30, 720], ['weak', 500000, 10, 540]]) {
+      await quality.selectOption(profile)
+      const configured = await a.waitForFunction(({ bitrate, fps }) => {
+        const sender = window.__screenSender
+        const encoding = sender?.getParameters().encodings[0]
+        return sender?.track === window.__screenTrack && encoding?.maxBitrate === bitrate && encoding.maxFramerate === fps
+      }, { bitrate, fps }, { timeout: 6000 }).then(() => true, () => false)
+      const resized = await b.waitForFunction(({ tile, height }) => {
+        const v = document.querySelector(tile + ' video')
+        return v?.videoHeight > 0 && v.videoHeight <= height && (height === 540 || v.videoHeight > 540)
+      }, { tile: tile(ADMIN_ID, 'screen'), height }, { timeout: 10000 }).then(() => true, () => false)
+      const size = await videoFlowing(b, tile(ADMIN_ID, 'screen'))
+      check('共享中切换画质 ' + profile, configured && resized && !!size, { configured, resized, size })
+      if (profile === 'weak') {
+        const priority = await a.evaluate(() => window.__micSender?.getParameters().encodings[0]?.priority)
+        check('弱网档麦克风优先，语音和电脑声音均可播放', priority === 'high' && await audioPeak(b) > 0.02
+          && await audioPeak(b, SCREEN_AUDIO) > 0.02, { priority })
+        if (bob.cdp) {
+          // 在接收端 Chromium 给 WebRTC 链路注入延迟和丢包。只测持续可用性，不把一次试验当作画质收益。
+          const cdp = bob.cdp
+          const inbound = () => b.evaluate(async () => {
+            const agg = { audio: 0, frames: 0, lost: 0 }
+            for (const stat of (await window.__receiver.getStats()).values()) {
+              if (stat.type !== 'inbound-rtp') continue
+              if (stat.kind === 'audio') agg.audio += stat.packetsReceived
+              else agg.frames += stat.framesDecoded ?? 0
+              agg.lost += stat.packetsLost ?? 0
+            }
+            return agg
+          })
+          try {
+            await cdp.send('Network.emulateNetworkConditionsByRule', { offline: false, matchedNetworkConditions: [
+              { urlPattern: '', latency: 150, downloadThroughput: 150000, uploadThroughput: -1, packetLoss: 4, packetQueueLength: 100 },
+            ] })
+            await sleep(2000)
+            const before = await inbound()
+            await sleep(6000)
+            const after = await inbound()
+            const voice = await audioPeak(b)
+            const computer = await audioPeak(b, SCREEN_AUDIO)
+            const screen = await videoFlowing(b, tile(ADMIN_ID, 'screen'))
+            check('接收端模拟弱网期间仍能收到语音、电脑声音和活动画面',
+              after.audio > before.audio && after.frames > before.frames && after.lost > before.lost &&
+              voice > 0.02 && computer > 0.02 && !!screen, { before, after, voice, computer, screen })
+          } finally {
+            await cdp.send('Network.emulateNetworkConditionsByRule', { offline: false, matchedNetworkConditions: [] })
+            await cdp.detach()
+          }
+        }
+      }
+    }
+
+    await quality.selectOption('clear')
     // 看的一方（窄屏 420×860）：画面按真实比例用满宽度，人像和自己的预览都不压着画面
     const geometry = (page) => page.evaluate((id) => {
       const rect = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height } }

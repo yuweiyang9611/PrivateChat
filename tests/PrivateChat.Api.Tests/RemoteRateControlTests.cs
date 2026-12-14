@@ -4,16 +4,17 @@ using PrivateChat.Agent.Session;
 namespace PrivateChat.Api.Tests;
 
 /// <summary>
-/// 被控端的码率控制（NetworkEstimator）、画质规划（QualityPlanner）、响度拉平（AudioLeveler）：纯计算，源文件直接编进测试项目。
+/// 被控端的码率控制（NetworkEstimator）、画质规划（QualityPlanner）、响度拉平（AudioLeveler）：Agent.Core 中的纯计算。
 /// 线路用一个最简单的模型：固定带宽、固定单程延迟，数据先进先出；确认在画面到达后原路返回。
 /// </summary>
 public class RemoteRateControlTests
 {
-    private sealed class Link(int kbps, int oneWayMs, int decodeMs = 0, Func<int>? decodeJitter = null)
+    private sealed class Link(int kbps, int oneWayMs, int decodeMs = 0, Func<int>? decodeJitter = null, Func<int>? ackDelay = null)
     {
         private double _free;
         private double _decoded;
-        private readonly PriorityQueue<(uint Ts, long At), long> _acks = new();
+        private long _nextAck;
+        private readonly Queue<(uint Ts, long At)> _acks = new();
         private readonly Queue<(long PongAt, long SentAt)> _pongs = new();
         public int Kbps { get; set; } = kbps;
         public List<int> Delays { get; } = [];
@@ -25,14 +26,16 @@ public class RemoteRateControlTests
             Delays.Add((int)(arrive - now));
             // 控制端解码要一会儿，一帧一帧排着解；解出来才确认
             _decoded = Math.Max(_decoded, arrive) + decodeMs + (decodeJitter?.Invoke() ?? 0);
-            _acks.Enqueue((ts, (long)_decoded + oneWayMs), (long)_decoded + oneWayMs);
+            // 回程单独抖动。WebSocket 保序，后面的确认最多和前面的同时到。
+            _nextAck = Math.Max(_nextAck, (long)_decoded + oneWayMs + (ackDelay?.Invoke() ?? 0));
+            _acks.Enqueue((ts, _nextAck));
         }
 
         public void Ping(long now) => _pongs.Enqueue(((long)Math.Max(_free, now) + 2 * oneWayMs, now));
 
         public void Deliver(NetworkEstimator net, long now)
         {
-            while (_acks.TryPeek(out var ack, out var at) && at <= now)
+            while (_acks.TryPeek(out var ack) && ack.At <= now)
             {
                 _acks.Dequeue();
                 net.OnAck(ack.Ts, ack.At);
@@ -264,6 +267,111 @@ public class RemoteRateControlTests
         Run(net, link, 0, 30_000, floorBytes: 3000);
         Assert.True(net.Decreases > 0, "画面在动、线路只有 1 Mbps：应该降过");
         Assert.True(net.TargetKbps < 2000, $"码率还在 {net.TargetKbps}");
+    }
+
+    [Fact]
+    public void Idle_ack_jitter_does_not_block_the_next_successful_probe()
+    {
+        var net = new NetworkEstimator(100, 2500, 600);
+        net.OnSent(1, 200, 0);
+        net.OnAck(1, 500);
+        net.OnSent(2, 200, 600);
+        net.OnSent(3, 200, 700);
+        net.OnAck(2, 1500);
+        net.OnAck(3, 1600);
+        Assert.Equal(1, net.IdleHolds);
+        // 画面刚开始动，8 KB 的这一帧只比 500 ms 的线路基准多花了 20 ms。
+        net.OnSent(4, 8000, 1650);
+        net.OnAck(4, 2170);
+        net.Tick(2200);
+        Assert.Equal(780, net.TargetKbps);
+    }
+
+    [Theory]
+    [InlineData(200, 480)] // 只确认了 400 字节，不足以据此估计带宽，保守地降两成
+    [InlineData(4000, 300)] // 确认了 8 KB，测到 160 kbps，第一次也最多降一半
+    public void Slow_start_limits_the_drop_when_a_burst_follows_delayed_acks(int frameBytes, int expected)
+    {
+        var net = new NetworkEstimator(100, 2500, 600);
+        net.OnSent(1, 200, 0);
+        net.OnAck(1, 500);
+        net.OnSent(2, frameBytes, 600);
+        net.OnSent(3, frameBytes, 700);
+        net.OnSent(4, 24_000, 800); // 让发送窗口忙起来，但这帧尚未确认
+        net.OnAck(2, 1500);
+        net.OnAck(3, 1600);
+        Assert.Equal(1, net.Decreases);
+        Assert.Equal(expected, net.TargetKbps);
+    }
+
+    [Fact]
+    public void Reconnecting_forgets_the_old_path_but_keeps_session_counters_and_video_limit()
+    {
+        var net = new NetworkEstimator(100, 2500, 600);
+        net.OnSent(1, 200, 0);
+        net.OnAck(1, 500);
+        net.OnSent(2, 4000, 600);
+        net.OnSent(3, 4000, 700);
+        net.OnSent(4, 24_000, 1000);
+        net.OnAck(2, 1500);
+        net.OnAck(3, 1600);
+        net.SetMax(500);
+        net.ResetPath();
+        Assert.Equal((500, 500, 0, 0, 0), (net.TargetKbps, net.MaxKbps, net.InFlight, net.LastRttMs, net.MinRttMs));
+        Assert.Equal(1, net.Decreases);
+
+        // 不到一秒前旧线路发过的大帧不能让这次空闲抖动算成拥塞。
+        net.OnSent(5, 100, 1600);
+        net.OnAck(5, 1610);
+        net.OnSent(6, 100, 1620);
+        net.OnSent(7, 100, 1640);
+        net.OnAck(6, 1710);
+        net.OnAck(7, 1810);
+        Assert.Equal((1, 1), (net.IdleHolds, net.Decreases));
+        net.SetMax(2500);
+        net.OnSent(8, 5000, 1850);
+        net.OnAck(8, 1870);
+        net.Tick(2900);
+        Assert.Equal(650, net.TargetKbps);
+    }
+
+    [Theory]
+    [InlineData(33)]
+    [InlineData(50)]
+    public void High_rtt_with_delayed_acks_still_responds_to_real_congestion_and_recovers(int frameMs)
+    {
+        var net = new NetworkEstimator(100, 2500, 600);
+        var random = new Random(14);
+        var link = new Link(300, 250, ackDelay: () => random.Next(100) < 8 ? random.Next(300, 600) : 0);
+        Run(net, link, 0, 10_000, floorBytes: 3000, frameMs: frameMs);
+        link.Delays.Clear();
+        Run(net, link, 10_000, 30_000, floorBytes: 3000, frameMs: frameMs);
+        Assert.InRange(net.TargetKbps, 100, 450);
+        Assert.True(link.Delays.Max() < 1500, $"排队加上单程延迟达到 {link.Delays.Max()} ms");
+        link.Kbps = 5000;
+        Run(net, link, 30_000, 65_000, floorBytes: 3000, frameMs: frameMs);
+        Assert.True(net.TargetKbps > 900, $"带宽恢复后只有 {net.TargetKbps} kbps");
+    }
+
+    [Fact]
+    public void Sustained_small_frames_let_auto_resolution_recover_after_a_slow_link()
+    {
+        var net = new NetworkEstimator(100, 2500, 600);
+        var link = new Link(300, 250);
+        var auto = new AutoResolution();
+        auto.Reset(1920, 1080, VideoSettings.Auto);
+        // 画面一直在动，编码器严格按 50 ms 的每帧预算出帧，没有任何一帧能单独触发 60 ms 探测。
+        for (var t = 0; t < 80_000; t += 1000)
+        {
+            if (t == 30_000)
+            {
+                Assert.Equal((960, 540), auto.Size);
+                link.Kbps = 5000;
+            }
+            Run(net, link, t, t + 1000, floorBytes: 0);
+            auto.OnNetwork(net.TargetKbps, moving: true, frameIntervalMs: 50, nowMs: t + 1000);
+        }
+        Assert.Equal((1920, 1080), auto.Size);
     }
 
     [Fact]

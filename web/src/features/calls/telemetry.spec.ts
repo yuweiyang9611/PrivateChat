@@ -41,6 +41,7 @@ describe('createCallTelemetry', () => {
     expect(t.report().events[0]).toEqual({
       reason: 'ice-disconnected', connection: 'subscribe', atSec: 65, outcome: 'ok', attempts: 1,
       joinMs: 220, publishMs: 480, readyMs: 2300, firstRemoteMs: null, pullRetries: 1,
+      pubConnectedMs: null, subConnectedMs: null, firstAudioPacketMs: null, firstVideoFrameMs: null,
     })
     c.advance(700)
     t.pullRetry()
@@ -50,6 +51,36 @@ describe('createCallTelemetry', () => {
     expect(t.remoteTrack()).toBe(false)
     expect(t.report()).toMatchObject({ seconds: 69, rebuilds: 1, pullRetries: 2, reasons: { 'ice-disconnected': 1 }, leave: null })
     expect(t.report().events[0]).toMatchObject({ firstRemoteMs: 3300, pullRetries: 2 })
+  })
+
+  it('发布完成与媒体真正连通分开记，重试只使用成功那对连接，上一轮的时间不再改', () => {
+    const c = clock()
+    const t = createCallTelemetry(c.now)
+    t.entering('dialog')
+    t.reset()
+    t.begin('ice-failed', 'publish')
+    t.joined(50)
+    t.mark('pubConnectedMs')
+    t.remoteTrack()
+    c.advance(500)
+    t.joined(150)
+    c.advance(500)
+    t.end('ok')
+    c.advance(100)
+    t.mark('pubConnectedMs')
+    c.advance(200)
+    t.mark('subConnectedMs')
+    expect(t.report().events[0]).toMatchObject({ firstRemoteMs: null, firstAudioPacketMs: null })
+    c.advance(300)
+    expect(t.mark('firstAudioPacketMs')).toBe(true)
+    c.advance(300)
+    expect(t.mark('firstAudioPacketMs')).toBe(false)
+    expect(t.mark('firstVideoFrameMs')).toBe(true)
+    expect(t.report().events[0]?.firstVideoFrameMs).toBe(1900)
+    t.begin('ice-disconnected')
+    t.mark('pubConnectedMs')
+    expect(t.report().events[0]).toMatchObject({ readyMs: 1000, pubConnectedMs: 1100, subConnectedMs: 1300, firstAudioPacketMs: 1600 })
+    expect(t.report().startup?.firstAudioPacketMs).toBeNull()
   })
 
   it('对方的媒体在重新发布完成之前就到了：记在这次重建上，不额外要求上报', () => {
@@ -139,7 +170,7 @@ describe('createCallTelemetry', () => {
     t.mark('ringMs')
     expect(t.report().startup).toEqual({
       entry: 'notification-answer', micMs: 300, joinMs: 120, publishMs: 410, pubConnectedMs: 1000, subConnectedMs: 1100,
-      firstRemoteTrackMs: 1100, firstAudioPacketMs: 1300, firstAudioPlayingMs: null, ringMs: null,
+      firstRemoteTrackMs: 1100, firstAudioPacketMs: 1300, firstVideoFrameMs: null, firstAudioPlayingMs: null, ringMs: null,
     })
     expect(t.sinceEntered()).toBe(6300)
     // 下一通重新进入：从头来
@@ -207,6 +238,10 @@ describe('报告大小', () => {
       t.end('ok')
       c.advance(123_456)
       t.remoteTrack()
+      t.mark('pubConnectedMs')
+      t.mark('subConnectedMs')
+      t.mark('firstAudioPacketMs')
+      t.mark('firstVideoFrameMs')
     }
     const cand = (side: string, type: string): Record<string, unknown>[] => [
       { id: `${side}T`, type: 'transport', selectedCandidatePairId: `${side}P` },
@@ -221,12 +256,14 @@ describe('报告大小', () => {
       for (const s of [
         { id: 'a', type: 'inbound-rtp', kind: 'audio', mid: '0', packetsReceived: n(50), packetsLost: n(9), concealedSamples: n(9000), silentConcealedSamples: 0, totalSamplesReceived: n(96_000), jitterBufferDelay: n(5000), jitterBufferEmittedCount: n(96_000), concealmentEvents: n(99) },
         { id: 'v', type: 'inbound-rtp', kind: 'video', mid: '1', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), freezeCount: n(9), totalFreezesDuration: n(99) },
-        { id: 's', type: 'inbound-rtp', kind: 'video', mid: '2', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), freezeCount: n(9), totalFreezesDuration: n(99) },
+        { id: 's', type: 'inbound-rtp', kind: 'video', mid: '2', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), freezeCount: n(9), totalFreezesDuration: n(99),
+          bytesReceived: i * 200000, packetsReceived: i * 200, packetsLost: i * 7, nackCount: i * 12, pliCount: i * 11, firCount: i, retransmittedPacketsReceived: i * 33 },
         ...cand('sub', 'relay'),
       ]) sub.set(String(s.id), s)
       for (const s of [
         { id: 'ov', type: 'outbound-rtp', kind: 'video', mid: '1', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), qualityLimitationResolutionChanges: n(9), qualityLimitationDurations: { bandwidth: n(9), cpu: n(9) } },
-        { id: 'os', type: 'outbound-rtp', kind: 'video', mid: '2', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), qualityLimitationResolutionChanges: n(9), qualityLimitationDurations: { bandwidth: n(9), cpu: n(9) } },
+        { id: 'os', type: 'outbound-rtp', kind: 'video', mid: '2', framesPerSecond: 29.97 * Math.random(), frameHeight: 1079.5 * Math.random(), qualityLimitationResolutionChanges: n(9), qualityLimitationDurations: { bandwidth: n(9), cpu: n(9) },
+          bytesSent: i * 400000, retransmittedPacketsSent: i * 40 },
         ...cand('pub', 'relay'),
       ]) pub.set(String(s.id), s)
       const input: CallStatsInput = {

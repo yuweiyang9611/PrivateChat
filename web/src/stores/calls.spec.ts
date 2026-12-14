@@ -15,7 +15,8 @@ interface TelemetryUpload { pid: string; report: CallTelemetryReport; keepalive:
 interface FakeSession {
   ice: unknown
   handlers: Handlers
-  published: { kind: string; track: FakeTrack }[]
+  published: { kind: string; track: FakeTrack; quality?: string }[]
+  qualities: string[]
   replaced: { kind: string; track: FakeTrack | null }[]
   replaceTrack(kind: string, track: FakeTrack | null): Promise<boolean>
   unpublished: string[]
@@ -54,6 +55,11 @@ const ctl = vi.hoisted(() => ({
   camError: null as string | null,
   /** 共享屏幕时浏览器给不给电脑的声音（默认不给：Firefox、Safari，或者用户在选择窗口里取消了） */
   screenAudio: false,
+  /** 换共享画质：浏览器拒绝 / 一直等到放行 */
+  qualityError: false,
+  qualityHold: null as Promise<void> | null,
+  /** 每次让采集改成多少帧 */
+  screenFps: [] as number[],
   tracks: [] as unknown[],
   ringtone: [] as string[],
   participantSeq: 0,
@@ -107,7 +113,8 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
   class RealtimeSession {
     ice: unknown
     handlers: Handlers
-    published: { kind: string; track: FakeTrack }[] = []
+    published: { kind: string; track: FakeTrack; quality?: string }[] = []
+    qualities: string[] = []
     replaced: { kind: string; track: FakeTrack | null }[] = []
     unpublished: string[] = []
     subscriptions: Ref[] = []
@@ -130,6 +137,13 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
     async replaceTrack(kind: string, track: FakeTrack | null): Promise<boolean> {
       if (!this.published.some((p) => p.kind === kind)) return false
       this.replaced.push({ kind, track })
+      return true
+    }
+    async setScreenQuality(quality: string): Promise<boolean> {
+      await ctl.qualityHold
+      if (ctl.qualityError) throw new TypeError('setParameters failed')
+      if (this.closed || !this.isPublished('Screen')) return false
+      this.qualities.push(quality)
       return true
     }
     isPublished(kind: string): boolean { return this.published.some((p) => p.kind === kind) }
@@ -175,6 +189,7 @@ vi.mock('@/features/calls/rtc/media', () => {
       const track = make('video', 'placeholder')
       return { track, stop: () => track.stop() }
     },
+    setScreenFrameRate: async (_t: FakeTrack, fps: number) => { ctl.screenFps.push(fps) },
     stopTrack: (t?: FakeTrack | null) => t?.stop(),
   }
 })
@@ -297,7 +312,7 @@ beforeEach(() => {
     config: { enabled: true, ringSeconds: 60, heartbeatSeconds: 10 },
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
-    starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, tracks: [], ringtone: [], participantSeq: 0, supported: true,
+    starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, qualityError: false, qualityHold: null, screenFps: [], tracks: [], ringtone: [], participantSeq: 0, supported: true,
     createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null, voicePackets: 0, clientEvents: [],
   })
   localStorage.clear()
@@ -1044,6 +1059,96 @@ describe('开关', () => {
   })
 })
 
+describe('共享屏幕的画质', () => {
+  const screenItem = (s = lastSession()) => s.published.find((p) => p.kind === 'Screen')
+
+  it('默认清晰，采集照旧不动；共享之前选好的档位一开始就用上，下次打开网页还在', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    expect(store.screenQuality).toBe('clear')
+    await store.toggleScreen()
+    expect(screenItem()?.quality).toBe('clear')
+    expect(ctl.screenFps).toEqual([])
+    await store.toggleScreen()
+
+    await store.setScreenQuality('weak')
+    expect(lastSession().qualities).toEqual([])
+    await store.toggleScreen()
+    expect(screenItem()?.quality).toBe('weak')
+    expect(ctl.screenFps).toEqual([10])
+    expect((await boot()).store.screenQuality).toBe('weak')
+  })
+
+  it('共享当中切换：同一条画面轨道接着用，电脑声音、静音、摄像头都不动', async () => {
+    ctl.screenAudio = true
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    store.toggleMic()
+    const s = lastSession()
+    const before = [...s.published]
+    await store.setScreenQuality('weak')
+    await store.setScreenQuality('weak')
+    await store.setScreenQuality('smooth')
+    expect(s.qualities).toEqual(['weak', 'smooth'])
+    expect(ctl.screenFps).toEqual([10, 15])
+    expect(s.published).toEqual(before)
+    expect(s.unpublished).toEqual([])
+    expect(s.replaced).toEqual([])
+    expect(tracks().filter((t) => t.label.startsWith('screen')).map((t) => t.stopped)).toEqual([false, false])
+    expect(tracks().find((t) => t.label === 'mic')!.enabled).toBe(false)
+    expect(store.current).toMatchObject({ micOn: false, camOn: true, screenOn: true, screenAudioOn: true })
+    expect(sessions()).toHaveLength(1)
+  })
+
+  it('弱网断线：重连后沿用选的档位，电脑声音和静音也还在', async () => {
+    ctl.screenAudio = true
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    store.toggleMic()
+    await store.setScreenQuality('weak')
+    lastSession().handlers.onConnectionLost('ice-failed')
+    await settle(5)
+    expect(sessions()).toHaveLength(2)
+    expect(screenItem()?.quality).toBe('weak')
+    expect(lastSession().published.map((p) => p.kind)).toEqual(['Audio', 'Video', 'Screen', 'ScreenAudio'])
+    expect(store.current).toMatchObject({ micOn: false, screenOn: true, screenAudioOn: true })
+  })
+
+  it('切换还没完成就断线：不提示失败、不退回，重连按新选的发布', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    let release!: () => void
+    ctl.qualityHold = new Promise((r) => { release = r })
+    ctl.qualityError = true
+    const switching = store.setScreenQuality('weak')
+    lastSession().handlers.onConnectionLost('ice-failed')
+    release()
+    await switching
+    await settle(5)
+    expect(store.screenQuality).toBe('weak')
+    expect(store.notice).toBeNull()
+    expect(screenItem()?.quality).toBe('weak')
+  })
+
+  it('浏览器换不了：退回真正在用的档位并提示，共享和通话照旧', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    await store.setScreenQuality('smooth')
+    ctl.qualityError = true
+    await store.setScreenQuality('weak')
+    expect(store.screenQuality).toBe('smooth')
+    expect(localStorage.getItem('calls.screenQuality')).toBe('smooth')
+    expect(store.notice).toMatchObject({ key: 'calls.screenQuality.failed', type: 'warning' })
+    expect(ctl.screenFps).toEqual([15])
+    expect(store.current?.screenOn).toBe(true)
+    expect(sessions()).toHaveLength(1)
+  })
+})
+
 describe('断线与重连', () => {
   it('媒体连接断了：重新加入换新连接，本地轨道接着用，状态照旧', async () => {
     const { store } = await boot()
@@ -1124,13 +1229,36 @@ describe('断线与重连', () => {
     expect(ctl.joins).toEqual(['call-1'])
   })
 
+  it('加入响应晚到 30 秒，拿到席位立即发心跳，超时结束有独立提示', async () => {
+    vi.useFakeTimers()
+    const { store } = await boot()
+    const { callsApi } = await import('@/features/calls/api')
+    const join = callsApi.join
+    vi.spyOn(callsApi, 'join').mockImplementationOnce(async (...args) => {
+      const joined = await join(...args)
+      await new Promise(resolve => setTimeout(resolve, 30_000))
+      return joined
+    })
+    const call = incomingFromDad()
+    store.onIncomingCall(call)
+    const accepted = store.accept()
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(ctl.heartbeats).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await accepted).toBe(true)
+    expect(ctl.heartbeatPids).toEqual(['p-me-1'])
+    store.onCallUpdated({ ...call, endedAt: new Date().toISOString(), endReason: 'TimedOut' })
+    expect(store.notice?.key).toBe('calls.timedOut')
+    expect(store.current).toBeNull()
+  })
+
   it('被服务器按掉线清理（心跳 410）：对账后重新加入', async () => {
     vi.useFakeTimers()
     const { store } = await boot()
     store.onIncomingCall(incomingFromDad())
     await store.accept()
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(ctl.heartbeats).toBe(1)
+    expect(ctl.heartbeats).toBe(2)
     expect(sessions()).toHaveLength(1)
 
     // 服务器已经把我清掉了
@@ -1142,6 +1270,7 @@ describe('断线与重连', () => {
     await vi.advanceTimersByTimeAsync(50)
     expect(ctl.joins).toEqual(['call-1', 'call-1'])
     expect(store.current).toMatchObject({ participantId: 'p-me-2', phase: 'active' })
+    expect(ctl.heartbeatPids.at(-1)).toBe('p-me-2')
   })
 
   it('被别的设备顶掉而没收到通知：心跳带上自己的身份，410 replaced 时就地收场，不重新加入', async () => {
@@ -1150,7 +1279,7 @@ describe('断线与重连', () => {
     store.onIncomingCall(incomingFromDad())
     await store.accept()
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(ctl.heartbeatPids).toEqual(['p-me-1'])
+    expect(ctl.heartbeatPids).toEqual(['p-me-1', 'p-me-1'])
 
     ctl.heartbeatError = 410
     ctl.heartbeatDetail = 'replaced'

@@ -7,6 +7,7 @@ using PrivateChat.Agent.Audio;
 using PrivateChat.Agent.Input;
 using PrivateChat.Agent.Platform;
 using PrivateChat.Agent.Session;
+using PrivateChat.Agent.Telemetry;
 using PrivateChat.Agent.Ui;
 using PrivateChat.Agent.Video;
 using PrivateChat.Contracts.Remote;
@@ -36,7 +37,8 @@ internal sealed record WorkerStart(
     string? TestElevatedRegion = null,
     SecureDesktopGrant? Grant = null,
     string? TestDesktopPath = null, int TestHoldFreshMs = 0, long LockGeneration = 0, bool LockHeld = false, bool SecureSuspended = false,
-    long AuthoritySeq = 0, long GrantRevision = 0, long LeaseExpiresAt = long.MaxValue, string? Owner = null, ConsoleLogin? Approved = null);
+    long AuthoritySeq = 0, long GrantRevision = 0, long LeaseExpiresAt = long.MaxValue, string? Owner = null, ConsoleLogin? Approved = null,
+    SessionFinalTarget? FinalTarget = null);
 
 /// <summary>
 /// 工作进程（PrivateChat.Agent.exe --session-worker 管道名 服务进程号）：服务每次远程以 SYSTEM 在控制台会话里起一个，
@@ -88,7 +90,8 @@ internal static class SessionWorker
                             if (pendingLimit is { } limit) start = start with { Grant = (start.Grant ?? SecureDesktopGrant.None).Restrict(limit) };
                             var startRevision = Math.Max(pendingRevision, start.GrantRevision);
                             var ui = new WorkerUi(peer!);
-                            runner = Create(start, ui, peer!, systemWorker, stop.Token, () => runner!.Finish(LoginRefused));
+                            runner = Create(start, ui, peer!, systemWorker, systemWorker ? ServicePaths.DataDir : logDir,
+                                stop.Token, () => runner!.Finish(LoginRefused));
                             ui.DesktopSequence = () => runner?.DesktopSequence ?? -1;
                             runner.HoldLock(start.LockGeneration, start.LockHeld);
                             if (lockHold is { } hold) runner.HoldLock(hold.Generation, hold.Held);
@@ -215,7 +218,7 @@ internal static class SessionWorker
         AgentLog.Warn($"查不到工作进程令牌的特权数（{Marshal.GetLastWin32Error()}）");
     }
 
-    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer, bool systemWorker, CancellationToken stop, Action refuse)
+    private static SessionRunner Create(WorkerStart start, IAgentUi ui, PipePeer peer, bool systemWorker, string dataDir, CancellationToken stop, Action refuse)
     {
         var test = TestSeamsAllowed();
         var pattern = test && (start.UsePattern || start.BusyPattern);
@@ -270,7 +273,8 @@ internal static class SessionWorker
                 (at, ct) => AnnounceLockOperation(peer, at, ct))
             {
                 FullTokenValidatedOutputs = systemWorker ? outputs : null,
-            });
+            }, saveFinal: start.FinalTarget is { } target
+                ? (id, report) => new SessionFinalJournal(dataDir).Save(target, id, report) : null);
     }
 
     /// <summary>Ctrl+Alt+Del 的请求多久之后服务就不认了（等不到回音的话，过了这个时间也不会再按下去）。</summary>
