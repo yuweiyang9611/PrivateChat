@@ -92,6 +92,7 @@ export function bindRealtimeStores(): void {
     onHubEvent('ParticipantUpdated', (e: ParticipantEvent) => useCallsStore().onParticipantUpdated(e)),
     onHubEvent('TrackPublished', (e: TrackEvent) => useCallsStore().onTrackPublished(e)),
     onHubEvent('TrackUnpublished', (e: TrackEvent) => useCallsStore().onTrackUnpublished(e)),
+    onHubEvent('ScreenReceptionPoor', (e: Pick<TrackEvent, 'callId' | 'participantId' | 'trackName'>) => useCallsStore().onScreenReceptionPoor(e)),
     onHubEvent('Notification', () => { /* M1：站内通知 */ }),
     onReconnected(30, () => useDriveStore().resync()),
     onReconnected(40, () => useMomentsStore().resync()),

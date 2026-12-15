@@ -459,4 +459,26 @@ describe('快速线路：出第一帧之前的经过（遥测）', () => {
     pause.mockRestore()
     vi.useRealTimers()
   })
+
+  it('report 返回包量、丢包增量、吐帧数和采样间隔，供快速线路质量建议判断数据是否充分', async () => {
+    const realtime = new RemoteRealtime('session', vi.fn(), { first: vi.fn(), failed: vi.fn(), audio: vi.fn(), stuck: vi.fn() })
+    const video = { type: 'inbound-rtp', kind: 'video', packetsReceived: 100, packetsLost: 2, bytesReceived: 100_000, jitterBufferDelay: 1.0, jitterBufferEmittedCount: 50 }
+    const getStats = vi.fn(async () => new Map<string, object>([['v', video]]))
+    const now = vi.spyOn(performance, 'now')
+    Object.assign(realtime, { pc: { getStats }, started: true })
+    try {
+      now.mockReturnValue(10_000)
+      const first = await realtime.report()
+      expect(first).toMatchObject({ measured: false, intervalMs: 0, packetsLost: 0, packetsReceived: 0, emittedFrames: 0 })
+
+      Object.assign(video, { packetsReceived: 136, packetsLost: 6, bytesReceived: 220_000, jitterBufferDelay: 6.0, jitterBufferEmittedCount: 70 })
+      now.mockReturnValue(11_000)
+      const second = await realtime.report()
+      expect(second).toMatchObject({ measured: true, intervalMs: 1000, packetsLost: 4, packetsReceived: 36, emittedFrames: 20 })
+      expect(second?.lossPermille).toBeCloseTo(100, 1)
+      expect(second?.jitterBufferMs).toBeCloseTo(250, 1)
+    } finally {
+      now.mockRestore()
+    }
+  })
 })

@@ -10,6 +10,9 @@ const { chromium } = require('playwright')
 const { execSync, execFileSync } = require('child_process')
 
 const REAL_CF = process.env.E2E_REAL_CF === '1'
+// 两项均为隔离栈专用。前者要求服务端打开 CALL_SUBSCRIPTION_REPAIR，后者多跑约 4 分钟。
+const REPAIR = !REAL_CF && process.env.E2E_PULL_REPAIR === '1'
+const MATRIX = !REAL_CF && process.env.E2E_CALL_MATRIX === '1'
 const BASE = process.env.E2E_BASE || 'http://localhost:8080'
 const SFU_PORT = Number(process.env.E2E_SFU_PORT || 8788)
 const COMPOSE_FILE = path.resolve(__dirname, '../../deploy/docker-compose.yml')
@@ -318,6 +321,7 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
     else check('开关摄像头只是换源，没有向 SFU 重新协商', sfu.requests.length === beforeToggle, sfu.requests.slice(beforeToggle))
 
     // ---------- 3. 共享屏幕 ----------
+    const measure = MATRIX ? require('./call-network.cjs').makeMeasurement(b, bob.cdp, VOICE, tile(ADMIN_ID, 'screen'), check) : null
     await a.click('[data-testid=call-screen]')
     check('共享的人看到"正在共享屏幕"', await a.waitForSelector('[data-testid=call-sharing]', { timeout: 8000 }).then(() => true).catch(() => false))
     const screenSeen = await videoFlowing(b, tile(ADMIN_ID, 'screen'))
@@ -384,6 +388,18 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
             check('接收端模拟弱网期间仍能收到语音、电脑声音和活动画面',
               after.audio > before.audio && after.frames > before.frames && after.lost > before.lost &&
               voice > 0.02 && computer > 0.02 && !!screen, { before, after, voice, computer, screen })
+            if (measure) {
+              // 先完成正常网络下的分辨率断言，再按同一条连接测无共享基线与三档。
+              await a.click('[data-testid=call-sharing-stop]')
+              if (!await waitGone(b, tile(ADMIN_ID, 'screen'), 10000)) throw new Error('无共享基线仍有画面')
+              await measure('off')
+              await a.click('[data-testid=call-screen]')
+              if (!await videoFlowing(b, tile(ADMIN_ID, 'screen'))) throw new Error('重新开启共享未收到画面')
+              for (const q of ['weak', 'smooth', 'clear']) {
+                await quality.selectOption(q)
+                await measure(q)
+              }
+            }
           } finally {
             await cdp.send('Network.emulateNetworkConditionsByRule', { offline: false, matchedNetworkConditions: [] })
             await cdp.detach()
@@ -609,6 +625,52 @@ const toast = (page, text, timeout = 8000) => page.locator('.el-message', { hasT
         new MutationObserver(mark).observe(o, { attributes: true, attributeFilter: ['data-expanded'] })
         document.addEventListener('fullscreenchange', mark)
       })
+      if (REPAIR) {
+        const identity = () => sql(`select p.id, p.cf_session_id, p.cf_pull_session_id, p.pull_generation
+          from call_participants p join call_sessions c on c.id = p.call_id
+          where c.room_slug is not null and p.left_at is null and p.user_id = '${ADMIN_ID}'`.replace(/\s+/g, ' ')).split('|')
+        const before = identity()
+        const reset = a.waitForResponse(res => res.url().includes('/pull/reset?') && res.request().method() === 'POST', { timeout: 45000 })
+        // 留下对方正在播放的轨道引用，逐秒确认没有换轨或长时间断流。
+        await b.evaluate(selector => {
+          const track = document.querySelector(selector).srcObject.getAudioTracks()[0]
+          const receiver = window.__receiver
+          const state = window.__continuity = { checks: 0, stopped: false, stalls: 0 }
+          let packets = null
+          window.__continuityTimer = setInterval(async () => {
+            const current = document.querySelector(selector)?.srcObject?.getAudioTracks()[0]
+            if (current !== track || track.readyState === 'ended') state.stopped = true
+            const audio = [...(await receiver.getStats()).values()].find(s => s.type === 'inbound-rtp' && s.trackIdentifier === track.id)
+            if (!audio) return
+            if (packets === audio.packetsReceived) state.stalls++
+            packets = audio.packetsReceived
+            state.checks++
+          }, 1000)
+        }, VOICE)
+        const disconnected = await sfu.drop(before[2])
+        const accepted = (await reset)?.ok()
+        const sound = await audioPeak(a)
+        const restored = await videoFlowing(a, tile(BOB_ID), 15000)
+        const after = identity()
+        const continuity = await b.evaluate(() => { clearInterval(window.__continuityTimer); return window.__continuity })
+        check('仅断订阅时重建接收端，原席位和发布会话不变', disconnected && accepted && before[0] === after[0]
+          && before[1] === after[1] && after[2] && before[2] !== after[2] && after[3] === '1', { accepted, generation: after[3] })
+        check('单侧重建后本端恢复声音和画面', sound > 0.02 && !!restored, { sound, restored })
+        check('对方未换语音轨、没有整秒收包停顿，共享仍在播放', !continuity.stopped && continuity.stalls === 0
+          && continuity.checks > 0 && !!(await videoFlowing(b, tile(ADMIN_ID, 'screen'))) && await audioPeak(b, SCREEN_AUDIO) > 0.02, continuity)
+        // 核对实际落库的数据。仅看这一轮的原席位，新连接上的首包、解码帧可在接通后下一拍才上报。
+        const persisted = () => sql(`select exists (
+          select 1 from call_participants p, lateral jsonb_array_elements(p.telemetry->'client'->'events') event
+          where p.id = '${before[0]}' and event->>'repair' = 'ok' and event->>'pubState' = 'connected'
+          and event->>'subConnectedMs' is not null and event->>'firstAudioPacketMs' is not null
+          and event->>'firstVideoFrameMs' is not null)`.replace(/\s+/g, ' ')) === 't'
+        let reported = persisted()
+        for (let n = 0; n < 4 && !reported; n++) {
+          await sleep(1000)
+          reported = persisted()
+        }
+        check('接收侧单独重建的连通、语音包和解码帧耗时已写入原席位', reported)
+      }
       const dropped = await sfu.drop(adminSession)
       // ICE 要过几秒才发现对端没了（consent 超时），再加 5 秒宽限才重连；重连本身很快，看"重新加入"的日志而不是抓那一瞬间的状态
       const reconnectLogged = await new Promise((resolve) => {

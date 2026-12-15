@@ -58,7 +58,12 @@ public sealed record CallStartupTelemetry(
 /// <param name="PublishDisconnects">发布连接断开时的统计，WithMedia 只看本地发送包。</param>
 /// <param name="SubscribeDisconnects">订阅连接断开时的统计，WithMedia 只看本地收到的包。</param>
 public sealed record CallPathTelemetry(CallCandidateTelemetry? Pub, CallCandidateTelemetry? Sub, TelemetryStat? RttMs, CallDisconnectTelemetry? Disconnects,
-    CallDisconnectTelemetry? PublishDisconnects = null, CallDisconnectTelemetry? SubscribeDisconnects = null);
+    CallDisconnectTelemetry? PublishDisconnects = null, CallDisconnectTelemetry? SubscribeDisconnects = null,
+    IReadOnlyList<CallPathSegment>? Segments = null);
+
+/// <summary>按时间排列的最近八段路径，时长只含连续观测窗口。</summary>
+public sealed record CallPathSegment(CallCandidateTelemetry? Pub, CallCandidateTelemetry? Sub, int Seconds);
+public sealed record CallPacketSnapshot(bool? Sent, bool? Received, int AgeMs);
 
 /// <param name="LocalType">host / srflx / prflx / relay（relay = 经 TURN 中转）。</param>
 /// <param name="Protocol">udp / tcp。</param>
@@ -121,7 +126,9 @@ public sealed record CallRebuildEvent(
     int? ReadyMs,
     int? FirstRemoteMs,
     int PullRetries,
-    int? PubConnectedMs = null, int? SubConnectedMs = null, int? FirstAudioPacketMs = null, int? FirstVideoFrameMs = null);
+    int? PubConnectedMs = null, int? SubConnectedMs = null, int? FirstAudioPacketMs = null, int? FirstVideoFrameMs = null,
+    string? Repair = null, string? PubState = null, string? SubState = null,
+    CallPacketSnapshot? Before = null, CallPacketSnapshot? After = null);
 
 public static class CallTelemetryCodes
 {

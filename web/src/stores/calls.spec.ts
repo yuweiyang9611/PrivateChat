@@ -10,11 +10,15 @@ const CONV = 'conv-1'
 
 interface FakeTrack { kind: string; label: string; enabled: boolean; stopped: boolean; stop(): void; addEventListener(type: string, cb: () => void): void; end(): void }
 interface Ref { participantId: string; trackName: string; kind: string }
-interface Handlers { onRemoteTrack(r: Ref, t: unknown): void; onRemoteTrackGone(r: Ref): void; onConnectionLost(reason: string, connection?: string): void; onState?(s: string): void; onPullRetry?(attempts: number): void }
+interface Handlers {
+  onRemoteTrack(r: Ref, t: unknown): void; onRemoteTrackGone(r: Ref): void; onConnectionLost(reason: string, connection?: string): void; onState?(s: string): void; onPullRetry?(attempts: number): void
+  onFirstConnected?(c: string): void; onSubscriberRepairStart?(reason: string): void; onSubscriberRepairEnd?(outcome: string): void
+}
 interface TelemetryUpload { pid: string; report: CallTelemetryReport; keepalive: boolean }
 interface FakeSession {
   ice: unknown
   handlers: Handlers
+  options: { pullGeneration?: number | null }
   published: { kind: string; track: FakeTrack; quality?: string }[]
   qualities: string[]
   replaced: { kind: string; track: FakeTrack | null }[]
@@ -74,6 +78,8 @@ const ctl = vi.hoisted(() => ({
   voicePackets: 0,
   /** 报到页面事件里的 [kind, detail] */
   clientEvents: [] as [string, string | undefined][],
+  /** JoinResponse.pullGeneration：undefined = 服务器没给（老版本） */
+  pullGeneration: undefined as number | null | undefined,
   /** 每个用例建的 store：用例结束时挂断，免得它们还挂在 document / 定时器上影响后面的用例 */
   stores: [] as { current: unknown; hangup(): Promise<void>; $dispose(): void }[],
 }))
@@ -113,16 +119,18 @@ vi.mock('@/features/calls/rtc/RealtimeSession', () => {
   class RealtimeSession {
     ice: unknown
     handlers: Handlers
+    options: { pullGeneration?: number | null }
     published: { kind: string; track: FakeTrack; quality?: string }[] = []
     qualities: string[] = []
     replaced: { kind: string; track: FakeTrack | null }[] = []
     unpublished: string[] = []
     subscriptions: Ref[] = []
     closed = false
-    constructor(ice: unknown, _signaling: unknown, handlers: Handlers) {
+    constructor(ice: unknown, _signaling: unknown, handlers: Handlers, options: { pullGeneration?: number | null } = {}) {
       if (ctl.sessionError) throw new Error('RTCPeerConnection failed')
       this.ice = ice
       this.handlers = handlers
+      this.options = options
       ctl.sessions.push(this)
     }
     async publish(items: { kind: string; track: FakeTrack }[]): Promise<void> {
@@ -229,7 +237,7 @@ vi.mock('@/features/calls/api', async () => {
         const participantId = `p-me-${++ctl.participantSeq}`
         c.participants = [...c.participants.filter((p) => p.userId !== ME), participant(participantId, ME)]
         if (!c.roomSlug && !c.answeredAt && c.participants.length >= 2) c.answeredAt = new Date().toISOString()
-        return { participantId, iceServers: [{ urls: ['stun:stun.example:3478'] }], call: clone(c) }
+        return { participantId, iceServers: [{ urls: ['stun:stun.example:3478'] }], call: clone(c), ...(ctl.pullGeneration === undefined ? {} : { pullGeneration: ctl.pullGeneration }) }
       },
       decline: async (id: string) => { ctl.declines.push(id) },
       end: async (id: string, ifUnanswered?: boolean) => { ctl.ends.push(ifUnanswered ? `${id}?ifUnanswered` : id) },
@@ -313,7 +321,7 @@ beforeEach(() => {
     active: [], rooms: [], server: {}, joins: [], joinErrors: [], joinErrorDetails: [], joinReplacing: [], ends: [], created: true,
     leaves: [], declines: [], states: [], heartbeats: 0, heartbeatError: 0, heartbeatDetail: undefined, heartbeatPids: [],
     starts: [], sessions: [], publishErrors: [], sessionError: false, micError: null, camError: null, screenAudio: false, qualityError: false, qualityHold: null, screenFps: [], tracks: [], ringtone: [], participantSeq: 0, supported: true,
-    createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null, voicePackets: 0, clientEvents: [],
+    createdConversations: [], uploadsUnfinished: 0, telemetry: [], telemetryError: null, voicePackets: 0, clientEvents: [], pullGeneration: undefined,
   })
   localStorage.clear()
 })
@@ -1060,6 +1068,23 @@ describe('开关', () => {
 })
 
 describe('共享屏幕的画质', () => {
+  it('持续丢包提示只对当前发布者和当前共享生效，一次共享只提示一次，不改变画质', async () => {
+    const { store } = await boot()
+    await store.startCall(CONV, 'Video')
+    await store.toggleScreen()
+    const hint = { callId: store.current!.callId, participantId: store.current!.participantId, trackName: 'screen-now' }
+    store.onTrackPublished({ ...hint, kind: 'Screen' })
+    store.onScreenReceptionPoor({ ...hint, participantId: 'other-device' })
+    store.onScreenReceptionPoor({ ...hint, trackName: 'old' })
+    expect(store.notice?.key).not.toBe('calls.screenQuality.poorReception')
+    store.onScreenReceptionPoor(hint)
+    expect(store.notice?.key).toBe('calls.screenQuality.poorReception')
+    const id = store.notice?.id
+    store.onScreenReceptionPoor(hint)
+    expect(store.notice?.id).toBe(id)
+    expect(store.screenQuality).toBe('clear')
+  })
+
   const screenItem = (s = lastSession()) => s.published.find((p) => p.kind === 'Screen')
 
   it('默认清晰，采集照旧不动；共享之前选好的档位一开始就用上，下次打开网页还在', async () => {
@@ -1704,5 +1729,104 @@ describe('通话报告', () => {
     expect(await store.accept()).toBe(false)
     expect(ctl.clientEvents).toEqual([['call-prejoin', 'denied'], ['call-prejoin', 'http503']])
     expect(ctl.telemetry).toEqual([])
+  })
+})
+
+describe('订阅侧单独重建', () => {
+  const AUDIO = { participantId: 'p-dad', trackName: 'audio-dad', kind: 'Audio' }
+  const lastUpload = () => ctl.telemetry.at(-1)!
+
+  async function inCall() {
+    ctl.pullGeneration = 0
+    const app = await boot()
+    app.store.onIncomingCall(incomingFromDad())
+    await app.store.accept()
+    const s = lastSession()
+    s.handlers.onRemoteTrack(AUDIO, 'OLD-AUDIO')
+    return { ...app, s }
+  }
+
+  it('加入时服务器给的代号交给会话；重连后的新会话也带上', async () => {
+    const { s } = await inCall()
+    expect(s.options).toEqual({ pullGeneration: 0 })
+    s.handlers.onConnectionLost('ice-failed', 'publish')
+    await settle(5)
+    expect(lastSession().options).toEqual({ pullGeneration: 0 })
+  })
+
+  it('服务器没给代号（老版本 / 没开）：会话照旧不带', async () => {
+    const { store } = await boot()
+    store.onIncomingCall(incomingFromDad())
+    await store.accept()
+    expect(lastSession().options).toEqual({ pullGeneration: undefined })
+  })
+
+  it('成功：同一个身份、同一个会话，不重新加入、不重新发布；麦克风、心跳照旧，对方的声音换成新连接上的；报一次遥测', async () => {
+    const { store, s } = await inCall()
+    store.toggleMic()
+    const published = s.published.map((p) => p.track)
+    const telemetryBefore = ctl.telemetry.length
+
+    s.handlers.onSubscriberRepairStart?.('ice-failed')
+    s.handlers.onRemoteTrackGone(AUDIO)
+    expect(store.remote['p-dad']?.audio).toBeUndefined()
+    expect(store.current).toMatchObject({ participantId: 'p-me-1', phase: 'active', micOn: false })
+
+    s.handlers.onRemoteTrack(AUDIO, 'NEW-AUDIO')
+    s.handlers.onFirstConnected?.('subscribe')
+    s.handlers.onSubscriberRepairEnd?.('ok')
+    await settle(5)
+
+    expect(store.remote['p-dad']?.audio).toBe('NEW-AUDIO')
+    expect(sessions()).toEqual([s])
+    expect(s.closed).toBe(false)
+    expect(ctl.joins).toEqual(['call-1'])
+    expect(s.published.map((p) => p.track)).toEqual(published)
+    expect(store.current).toMatchObject({ participantId: 'p-me-1', phase: 'active', micOn: false })
+    expect(ctl.heartbeatPids.every((pid) => pid === 'p-me-1')).toBe(true)
+    expect(ctl.telemetry).toHaveLength(telemetryBefore + 1)
+    expect(lastUpload().pid).toBe('p-me-1')
+    expect(lastUpload().report.events).toHaveLength(1)
+    expect(lastUpload().report.events[0]).toMatchObject({ reason: 'ice-failed', connection: 'subscribe', outcome: 'ok', repair: 'ok' })
+  })
+
+  it('没成：这一次记成 fallback，接着照旧整体重连（重新加入、新会话、新身份）', async () => {
+    const { store, s } = await inCall()
+    s.handlers.onSubscriberRepairStart?.('ice-disconnected')
+    s.handlers.onSubscriberRepairEnd?.('fallback')
+    s.handlers.onConnectionLost('ice-disconnected', 'subscribe')
+    await settle(5)
+    expect(s.closed).toBe(true)
+    expect(ctl.joins).toEqual(['call-1', 'call-1'])
+    expect(store.current).toMatchObject({ participantId: 'p-me-2', phase: 'active' })
+    const events = lastUpload().report.events
+    expect(events).toHaveLength(2)
+    expect(events[0]).toMatchObject({ reason: 'ice-disconnected', connection: 'subscribe', outcome: 'failed', repair: 'fallback' })
+    expect(events[1]).toMatchObject({ reason: 'ice-disconnected', connection: 'subscribe', outcome: 'ok' })
+    expect(events[1]!.repair).toBeUndefined()
+  })
+
+  it('重建当中挂断：这一次记成取消，离开方式照旧', async () => {
+    const { store, s } = await inCall()
+    s.handlers.onSubscriberRepairStart?.('transport-closed')
+    await store.hangup()
+    expect(s.closed).toBe(true)
+    expect(lastUpload()).toMatchObject({ keepalive: true, report: { leave: 'hangup' } })
+    expect(lastUpload().report.events[0]).toMatchObject({ reason: 'transport-closed', outcome: 'aborted', repair: 'cancelled' })
+    // 关掉之后会话迟到的回调不再记账
+    s.handlers.onSubscriberRepairEnd?.('ok')
+    expect(lastUpload().report.events[0]).toMatchObject({ repair: 'cancelled' })
+  })
+
+  it('重建当中别的原因要整体重建（被服务器清理）：这一次记成取消，再记那次整体重建', async () => {
+    const { store, s } = await inCall()
+    s.handlers.onSubscriberRepairStart?.('ice-failed')
+    store.onParticipantLeft({ callId: 'call-1', participantId: 'p-me-1', userId: ME, reason: 'timeout' })
+    await settle(5)
+    expect(ctl.joins).toEqual(['call-1', 'call-1'])
+    const events = lastUpload().report.events
+    expect(events[0]).toMatchObject({ reason: 'ice-failed', repair: 'cancelled' })
+    expect(events[1]).toMatchObject({ outcome: 'ok' })
+    expect(events[1]!.repair).toBeUndefined()
   })
 })

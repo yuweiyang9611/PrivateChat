@@ -329,7 +329,14 @@ export function pageVisible(): boolean {
 interface Sample { at: number; lost: number; received: number; bytes: number; delay: number; emitted: number }
 
 /** 每秒的接收回报；measured = false：这是第一份，还没有上一份可比，丢包、码率、缓冲都是 0（只为告诉被控端接上了） */
-export type MeasuredReport = ReceiverReport & { measured: boolean; playback: FastPlaybackDelta[] }
+export type MeasuredReport = ReceiverReport & {
+  measured: boolean
+  playback: FastPlaybackDelta[]
+  intervalMs: number
+  packetsLost: number
+  packetsReceived: number
+  emittedFrames: number
+}
 
 /**
  * 快速线路的接收端：画面和声音经 Cloudflare Realtime（WebRTC）过来，不经我们的服务器中继。
@@ -690,19 +697,29 @@ export class RemoteRealtime {
     const frames = this.framesSinceReport
     this.framesSinceReport = 0
     // 帧率至少报 1：画面在这条线路上（屏幕不动时一秒里可能一帧都没有），被控端靠它知道这边接上了
-    if (!before) return { lossPermille: 0, receivedKbps: 0, jitterBufferMs: 0, fps: Math.max(1, frames), rttMs, measured: false, playback }
-    const seconds = Math.max(0.2, (now - before.at) / 1000)
+    if (!before) {
+      return {
+        lossPermille: 0, receivedKbps: 0, jitterBufferMs: 0, fps: Math.max(1, frames), rttMs,
+        measured: false, playback, intervalMs: 0, packetsLost: 0, packetsReceived: 0, emittedFrames: 0,
+      }
+    }
+    const intervalMs = Math.max(0, now - before.at)
+    const seconds = Math.max(0.2, intervalMs / 1000)
     const lostNow = Math.max(0, lost - before.lost)
     const receivedNow = Math.max(0, received - before.received)
-    const emittedNow = emitted - before.emitted
+    const emittedNow = Math.max(0, emitted - before.emitted)
     return {
       lossPermille: lostNow + receivedNow > 0 ? (1000 * lostNow) / (lostNow + receivedNow) : 0,
       receivedKbps: (Math.max(0, bytes - before.bytes) * 8) / 1000 / seconds,
-      jitterBufferMs: emittedNow > 0 ? (1000 * (delay - before.delay)) / emittedNow : 0,
+      jitterBufferMs: emittedNow > 0 ? (1000 * Math.max(0, delay - before.delay)) / emittedNow : 0,
       fps: Math.max(1, frames / seconds),
       rttMs,
       measured: true,
       playback,
+      intervalMs,
+      packetsLost: lostNow,
+      packetsReceived: receivedNow,
+      emittedFrames: emittedNow,
     }
   }
 

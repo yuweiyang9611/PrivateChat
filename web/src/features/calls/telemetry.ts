@@ -76,7 +76,13 @@ export interface CallPageTelemetry {
 export type CallCounter = 'micEnded' | 'micRecovered' | 'micRecoverFailed' | 'camEnded' | 'camFailed' | 'blocked'
   | 'frozenCount' | 'mutedWhileHiddenCount' | 'heartbeatFailed'
 
+type PacketSnapshot = { sent: boolean | null; received: boolean | null; ageMs: number }
 export interface RebuildEvent {
+  repair?: 'pending' | 'ok' | 'fallback' | 'cancelled'
+  pubState?: RTCPeerConnectionState
+  subState?: RTCPeerConnectionState
+  before?: PacketSnapshot
+  after?: PacketSnapshot
   reason: RebuildReason
   /** 哪条连接先出的问题；从服务器、后台恢复等来源触发的不知道，为 null */
   connection: RebuildConnection | null
@@ -181,8 +187,29 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
   let hiddenCount = 0
   let hiddenSince: number | null = null
 
+  function begin(reason: RebuildReason, connection: RebuildConnection | null = null, expectingVoice = false): void {
+    const t = now()
+    stats.beginRebuild(t, expectingVoice)
+    const event: RebuildEvent = {
+      reason, connection, atSec: joinedAt ? Math.max(0, Math.round((t - joinedAt) / 1000)) : 0, outcome: 'pending',
+      attempts: 0, joinMs: null, publishMs: null, readyMs: null, firstRemoteMs: null, pullRetries: 0,
+      pubConnectedMs: null, subConnectedMs: null, firstAudioPacketMs: null, firstVideoFrameMs: null,
+    }
+    const packets = stats.packetSnapshot(t)
+    if (packets) event.before = packets
+    rebuilds++
+    startupOpen = false
+    reasons[reason] = (reasons[reason] ?? 0) + 1
+    events.push(event)
+    if (events.length > MAX_REBUILD_EVENTS) events.splice(0, events.length - MAX_REBUILD_EVENTS)
+    current = { event, startedAt: t }
+    // 上一轮还没等到对方的媒体就又断了：那一条的 firstRemoteMs 就留空
+    recovery = current
+  }
+
   function end(outcome: Exclude<RebuildOutcome, 'pending'>): void {
     if (!current) return
+    if (current.event.repair === 'pending') current.event.repair = 'cancelled'
     current.event.outcome = outcome
     if (outcome === 'ok') current.event.readyMs = Math.max(0, Math.round(now() - current.startedAt))
     else recovery = null
@@ -268,22 +295,33 @@ export function createCallTelemetry(now: () => number = () => Date.now()) {
       }
     },
 
-    begin(reason: RebuildReason, connection: RebuildConnection | null = null, expectingVoice = false): void {
-      const t = now()
-      stats.beginRebuild(t, expectingVoice)
-      const event: RebuildEvent = {
-        reason, connection, atSec: joinedAt ? Math.max(0, Math.round((t - joinedAt) / 1000)) : 0, outcome: 'pending',
-        attempts: 0, joinMs: null, publishMs: null, readyMs: null, firstRemoteMs: null, pullRetries: 0,
-        pubConnectedMs: null, subConnectedMs: null, firstAudioPacketMs: null, firstVideoFrameMs: null,
+    begin,
+
+    beginSubscriptionRepair(reason: RebuildReason, expectingVoice: boolean): void {
+      begin(reason, 'subscribe', expectingVoice)
+      if (current) {
+        current.event.repair = 'pending'
+        current.event.attempts = 1
       }
-      rebuilds++
-      startupOpen = false
-      reasons[reason] = (reasons[reason] ?? 0) + 1
-      events.push(event)
-      if (events.length > MAX_REBUILD_EVENTS) events.splice(0, events.length - MAX_REBUILD_EVENTS)
-      current = { event, startedAt: t }
-      // 上一轮还没等到对方的媒体就又断了：那一条的 firstRemoteMs 就留空
-      recovery = current
+    },
+
+    endSubscriptionRepair(outcome: 'ok' | 'fallback' | 'cancelled'): void {
+      if (current?.event.repair !== 'pending') return
+      current.event.repair = outcome
+      end(outcome === 'ok' ? 'ok' : outcome === 'fallback' ? 'failed' : 'aborted')
+    },
+
+    /** 故障瞬间的浏览器状态，与前一拍收发包增量区分。 */
+    failureState(pub: RTCPeerConnectionState, sub: RTCPeerConnectionState): void {
+      if (!current) return
+      current.event.pubState = pub
+      current.event.subState = sub
+    },
+
+    sampled(): void {
+      if (!recovery || recovery.event.after) return
+      const snapshot = stats.packetSnapshot(now())
+      if (snapshot && snapshot.received !== null) recovery.event.after = snapshot
     },
 
     attempt(): void {
@@ -392,6 +430,9 @@ export function fitReport(report: CallTelemetryReport): CallTelemetryReport {
     if (copy.firstAudioPacketMs == null) delete copy.firstAudioPacketMs
     return copy
   })
+  // 保留最新一条重建及首包数据。分段是补充信息，过大时先保留最后两段。
+  if (report.path?.segments && report.path.segments.length > 2 && bytes() > MAX_REPORT_BYTES)
+    report.path = { ...report.path, segments: report.path.segments.slice(-2) }
   while (report.events.length > 0 && bytes() > MAX_REPORT_BYTES) report.events.shift()
   return report
 }

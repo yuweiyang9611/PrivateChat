@@ -31,7 +31,8 @@ public sealed record CallDto(
         c.DeclinedUserIds);
 }
 
-public sealed record JoinResponse(Guid ParticipantId, List<IceServer> IceServers, CallDto Call);
+public sealed record JoinResponse(Guid ParticipantId, List<IceServer> IceServers, CallDto Call, int? PullGeneration = null);
+public sealed record PullResetResponse(int PullGeneration, List<IceServer> IceServers);
 
 public sealed record PublishTrackInput(string Mid, TrackKind Kind);
 public sealed record PublishRequest(SessionDescription Offer, List<PublishTrackInput> Tracks);

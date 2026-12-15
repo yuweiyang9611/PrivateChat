@@ -59,7 +59,7 @@ it('建连前可注册，重复绑定只订阅一次，解绑后可在同一连�
     'MessageReceived', 'MessageUpdated', 'MessageDeleted', 'ReactionChanged', 'ReadReceipt', 'Typing', 'Presence',
     'ConversationUpdated', 'DriveChanged', 'PostChanged', 'AlbumChanged', 'RemoteSessionChanged', 'DeviceChanged',
     'IncomingCall', 'CallUpdated', 'CallDeclined', 'ParticipantJoined', 'ParticipantLeft', 'ParticipantUpdated',
-    'TrackPublished', 'TrackUnpublished', 'Notification',
+    'TrackPublished', 'TrackUnpublished', 'ScreenReceptionPoor', 'Notification',
   ].sort())
   bindRealtimeStores()
   expect(server.on.mock.calls).toEqual(listeners)

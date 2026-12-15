@@ -211,3 +211,7 @@ export async function notifyTyping(conversationId: string): Promise<void> {
 }
 
 export { notifyTyping as sendTyping }
+
+export async function reportScreenReception(callId: string, participantId: string, trackName: string): Promise<void> {
+  if (isConnected()) await getConnection().send('ReportScreenReception', callId, participantId, trackName)
+}

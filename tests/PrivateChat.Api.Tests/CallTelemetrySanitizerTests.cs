@@ -170,6 +170,32 @@ public class CallTelemetrySanitizerTests
     }
 
     [Fact]
+    public void Subscription_diagnostics_only_keep_bounded_safe_codes()
+    {
+        var input = Full();
+        var clean = CallTelemetrySanitizer.Report(input with
+        {
+            Events = [Event() with
+            {
+                Repair = "fallback", PubState = "connected", SubState = "address to discard",
+                Before = new(true, false, 200), After = new(true, true, 16_000),
+            }, Event() with { Repair = "unknown" }],
+            Path = input.Path! with { Segments = Enumerable.Range(1, 10).Select(i =>
+                new CallPathSegment(null, new("relay", "udp", "secret"), i)).ToArray() },
+        });
+        var first = clean.Events![0];
+        Assert.Equal("fallback", first.Repair);
+        Assert.Equal("connected", first.PubState);
+        Assert.Null(first.SubState);
+        Assert.Equal(new CallPacketSnapshot(true, false, 200), first.Before);
+        Assert.Null(first.After);
+        Assert.Null(clean.Events[1].Repair);
+        Assert.Equal(8, clean.Path!.Segments!.Count);
+        Assert.Equal(3, clean.Path.Segments[0].Seconds);
+        Assert.Null(clean.Path.Segments[0].Sub!.RelayProtocol);
+    }
+
+    [Fact]
     public void Recovery_and_screen_quality_have_independent_bounds_and_null_for_old_clients()
     {
         var input = Full();

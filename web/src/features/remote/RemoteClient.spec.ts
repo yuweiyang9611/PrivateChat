@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RemoteClient } from './RemoteClient'
+import type { MeasuredReport } from './RemoteRealtime'
 import { ViewerTelemetry } from './viewerTelemetry'
-import { DesktopKind, DesktopReason, Features, FrameType, Transport, TransportState, ViewerFeatures } from './protocol'
+import { DesktopKind, DesktopReason, Features, FrameType, StatusCode, Transport, TransportState, ViewerFeatures } from './protocol'
 
 let paintFast: (video: HTMLVideoElement, mediaMs: number | null, received?: number, rtt?: number) => void
-type RealtimeEvents = { first?: () => void; connected?: () => void; failed?: (reason: string, diagnostic?: string, kind?: { code: string; seconds?: number }) => void }
+type RealtimeEvents = { first?: () => void; connected?: () => void; stuck?: () => void; failed?: (reason: string, diagnostic?: string, kind?: { code: string; seconds?: number }) => void }
 let lastRealtimeEvents: RealtimeEvents | undefined
 let realtimeStarts = 0
+let nextRealtimeReport: MeasuredReport | null = null
 vi.mock('./RemoteRealtime', async (load) => ({
   ...await load<typeof import('./RemoteRealtime')>(),
   RemoteRealtime: class {
@@ -17,7 +19,7 @@ vi.mock('./RemoteRealtime', async (load) => ({
     }
     async start() { realtimeStarts++ }
     setAudio() {}
-    async report() { return null }
+    async report() { return nextRealtimeReport }
     close() {}
   },
 }))
@@ -53,11 +55,12 @@ const desktop = vi.fn()
 const desktopSeen = vi.fn()
 const cursor = vi.fn()
 const quiet = vi.fn()
+const lineSuggestion = vi.fn()
 function connectBeforeVideoConfig(): void {
   const canvas = document.createElement('canvas')
   Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage: vi.fn() }) })
   telemetry = new ViewerTelemetry()
-  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen, cursor, quiet }, telemetry)
+  client = new RemoteClient('demo', canvas, { line, desktop, desktopSeen, cursor, quiet, lineSuggestion }, telemetry)
   client.setTransport(true)
   client.connect()
   agent = AgentSocket.current
@@ -84,8 +87,10 @@ afterEach(() => {
   desktopSeen.mockClear()
   cursor.mockClear()
   quiet.mockClear()
+  lineSuggestion.mockClear()
   realtimeStarts = 0
   lastRealtimeEvents = undefined
+  nextRealtimeReport = null
 })
 
 it('收到视频配置或排队解码都不算出图，手动切回中继后实际绘制才记录首帧', () => {
@@ -508,4 +513,102 @@ it('标准线路上也一样算；关掉客户端时正静着的那一段也记�
   vi.advanceTimersByTime(500)
   client.close()
   expect(telemetry.snapshot(performance.now(), quietEnv, false).quiet).toEqual({ count: 1, longestMs: 8500 })
+})
+
+const fastReport = (patch: Partial<MeasuredReport> = {}): MeasuredReport => ({
+  lossPermille: 0, receivedKbps: 1500, jitterBufferMs: 20, fps: 30, rttMs: 20,
+  measured: true, playback: [], intervalMs: 1000, packetsLost: 0, packetsReceived: 40, emittedFrames: 25,
+  ...patch,
+})
+
+it('快速线路持续实际高丢包时只给出一次切线建议且不自动换线，恢复后自动收起', async () => {
+  published()
+  nextRealtimeReport = fastReport({ measured: false })
+  lastRealtimeEvents?.first?.()
+  await Promise.resolve()
+  expect(lineSuggestion).not.toHaveBeenCalled()
+
+  // 连续 5 秒高丢包（充足包量）：触发一次 loss 建议，不自动切标准线路
+  nextRealtimeReport = fastReport({ packetsLost: 4, packetsReceived: 36, lossPermille: 100 })
+  for (let i = 0; i < 4; i++) {
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(lineSuggestion).not.toHaveBeenCalled()
+  }
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(lineSuggestion).toHaveBeenCalledExactlyOnceWith('loss')
+  expect(agent.transports).toEqual([Transport.Realtime])
+
+  // 连续 5 秒恢复正常：自动收起（传 null）
+  nextRealtimeReport = fastReport()
+  for (let i = 0; i < 4; i++) {
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(lineSuggestion).toHaveBeenCalledTimes(1)
+  }
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(lineSuggestion.mock.calls).toEqual([['loss'], [null]])
+
+  // 恢复后再次持续高丢包：克制只提示一次，不再重复触发
+  nextRealtimeReport = fastReport({ packetsLost: 8, packetsReceived: 32, lossPermille: 200 })
+  for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(1000)
+  expect(lineSuggestion).toHaveBeenCalledTimes(2)
+})
+
+it('快速线路反复实际卡顿触发建议；权限暂停、后台、静止低包量或失败重连时不误报不干扰', async () => {
+  published()
+  lastRealtimeEvents?.first?.()
+  await Promise.resolve()
+
+  // 权限暂停（安全桌面）期间卡顿不计入
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Status, StatusCode.SecureDesktop).buffer })
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  expect(lineSuggestion).not.toHaveBeenCalled()
+
+  // 恢复后过宽限期，后台期间也不计入
+  agent.onmessage?.({ data: Uint8Array.of(FrameType.Status, StatusCode.Ok).buffer })
+  vi.advanceTimersByTime(2500)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  document.dispatchEvent(new Event('visibilitychange'))
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  expect(lineSuggestion).not.toHaveBeenCalled()
+  visibility.mockReturnValue('visible')
+  document.dispatchEvent(new Event('visibilitychange'))
+  vi.advanceTimersByTime(2500)
+
+  // 前台连续 3 次卡顿（跨度 ≥ 4 秒）：触发 stutter 建议，且不自动切换线路
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  expect(lineSuggestion).toHaveBeenCalledExactlyOnceWith('stutter')
+  expect(agent.transports).toEqual([Transport.Realtime])
+
+  // 快速线路断开进入重试等待：建议收起，不干扰已有失败重试提示
+  lastRealtimeEvents?.failed?.('连接断开', undefined, { code: 'disconnected' })
+  expect(lineSuggestion.mock.calls).toEqual([['stutter'], [null]])
+})
+
+it('手动忽略快速线路建议后立即收起，本连接不再弹出', () => {
+  published()
+  lastRealtimeEvents?.first?.()
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  expect(lineSuggestion).toHaveBeenCalledExactlyOnceWith('stutter')
+
+  client.dismissLineSuggestion()
+  expect(lineSuggestion.mock.calls).toEqual([['stutter'], [null]])
+  vi.advanceTimersByTime(2500)
+  lastRealtimeEvents?.stuck?.()
+  expect(lineSuggestion).toHaveBeenCalledTimes(2)
 })

@@ -92,7 +92,10 @@ public static class CallTelemetrySanitizer
         p.Pub is { } pub ? Candidate(pub) : null,
         p.Sub is { } sub ? Candidate(sub) : null,
         Stat(p.RttMs, MaxMs),
-        Disconnects(p.Disconnects), Disconnects(p.PublishDisconnects), Disconnects(p.SubscribeDisconnects));
+        Disconnects(p.Disconnects), Disconnects(p.PublishDisconnects), Disconnects(p.SubscribeDisconnects),
+        p.Segments?.Where(s => s is not null).TakeLast(8).Select(s => new CallPathSegment(
+            s.Pub is null ? null : Candidate(s.Pub), s.Sub is null ? null : Candidate(s.Sub),
+            Math.Clamp(s.Seconds, 0, MaxSeconds))).ToArray());
 
     private static CallDisconnectTelemetry? Disconnects(CallDisconnectTelemetry? d)
         => d is null ? null : new(Count(d.Count), Count(d.Recovered), Count(d.WithMedia), Ms(d.LongestMs) ?? 0);
@@ -150,7 +153,15 @@ public static class CallTelemetrySanitizer
         e.Outcome,
         Math.Clamp(e.Attempts, 0, MaxAttempts),
         Ms(e.JoinMs), Ms(e.PublishMs), Ms(e.ReadyMs), Ms(e.FirstRemoteMs),
-        Math.Clamp(e.PullRetries, 0, MaxCount), Ms(e.PubConnectedMs), Ms(e.SubConnectedMs), Ms(e.FirstAudioPacketMs), Ms(e.FirstVideoFrameMs));
+        Math.Clamp(e.PullRetries, 0, MaxCount), Ms(e.PubConnectedMs), Ms(e.SubConnectedMs), Ms(e.FirstAudioPacketMs), Ms(e.FirstVideoFrameMs),
+        e.Repair is "pending" or "ok" or "fallback" or "cancelled" ? e.Repair : null,
+        State(e.PubState), State(e.SubState), Packets(e.Before), Packets(e.After));
+
+    private static string? State(string? state) =>
+        state is "new" or "connecting" or "connected" or "disconnected" or "failed" or "closed" ? state : null;
+
+    private static CallPacketSnapshot? Packets(CallPacketSnapshot? p) =>
+        p is { AgeMs: >= 0 and <= 15_000 } ? p : null;
 
     private static string Reason(string? code)
         => code is not null && CallTelemetryCodes.Reasons.Contains(code) ? code : CallTelemetryCodes.OtherReason;

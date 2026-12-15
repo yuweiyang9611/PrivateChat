@@ -1,8 +1,9 @@
 import {
-  codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, Transport, TransportState, ViewerFeatures,
+  codecFromAnnexB, encode, Features, legacyQualityOf, parseAgentFrame, StatusCode, Transport, TransportState, ViewerFeatures,
   type CursorFrame, type DesktopState, type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
 import { DesktopSeenTracker } from './desktopSeen'
+import { FastLineAdvisor, type FastLineSuggestionReason } from './fastLineAdvisor'
 import { RemoteAudio } from './RemoteAudio'
 import { diagnosticNote } from './viewerStartup'
 import { RemoteRealtime, pageVisible, realtimeSupported, type LineReasonKind, type RealtimeInfo } from './RemoteRealtime'
@@ -89,6 +90,8 @@ export interface RemoteClientEvents {
    * 只是提示：不重连、不换线路、不结束会话
    */
   quiet: (seconds: number) => void
+  /** 快速线路持续实际高丢包或卡顿时给出一次性的手动切线建议；恢复、切线或暂停时传 null 收起 */
+  lineSuggestion: (reason: FastLineSuggestionReason | null) => void
 }
 
 /**
@@ -154,6 +157,10 @@ export class RemoteClient {
   private quietWatching = false
   /** 正在提示"对方暂时没响应"：从哪一刻（最后收到帧）静下来的；没在提示是 null */
   private quietSince: number | null = null
+  private readonly fastAdvisor = new FastLineAdvisor()
+  private lastLineSuggestion: FastLineSuggestionReason | null = null
+  private statusPaused = false
+  private desktopPaused = false
   width = 0
   height = 0
   peer = false
@@ -191,10 +198,31 @@ export class RemoteClient {
   private readonly onVisibility = (): void => {
     this.noteState()
     // 后台时定时器被浏览器压着、帧也可能攒着没处理：回来重新给足 5 秒，不拿后台那段算静默
-    this.restartQuiet(performance.now())
+    const now = performance.now()
+    this.restartQuiet(now)
+    this.syncLineSuggestion(this.fastAdvisor.onVisibilityChange(now, pageVisible()))
     if (!pageVisible()) return
-    this.governor.hold(performance.now(), 2000)
+    this.governor.hold(now, 2000)
     this.requestRealtime()
+  }
+
+  private get isPaused(): boolean {
+    return this.statusPaused || this.desktopPaused
+  }
+
+  private get fastAdvisorEligible(): boolean {
+    return !this.closed && this.peer && this.line === 'realtime' && pageVisible() && !this.isPaused
+  }
+
+  private syncLineSuggestion(next: FastLineSuggestionReason | null): void {
+    if (next === this.lastLineSuggestion) return
+    this.lastLineSuggestion = next
+    this.on.lineSuggestion?.(next)
+  }
+
+  /** 用户手动忽略快速线路的切线建议：本连接不再提示 */
+  dismissLineSuggestion(): void {
+    this.syncLineSuggestion(this.fastAdvisor.dismiss())
   }
 
   connect(): void {
@@ -225,7 +253,10 @@ export class RemoteClient {
       this.telemetry?.startup.finish(performance.now(), 'cancelled')
       this.ws = null
       this.peer = false
+      this.statusPaused = false
+      this.desktopPaused = false
       this.restartQuiet(performance.now())
+      this.syncLineSuggestion(this.fastAdvisor.onLineInactive())
       if (e.code === 4001 || e.code === 4000) {
         this.close()
         this.on.state?.('closed')
@@ -323,6 +354,9 @@ export class RemoteClient {
     }
     this.closed = true
     this.peer = false
+    this.statusPaused = false
+    this.desktopPaused = false
+    this.syncLineSuggestion(this.fastAdvisor.onLineInactive())
     document.removeEventListener('visibilitychange', this.onVisibility)
     window.clearTimeout(this.retryTimer)
     window.clearInterval(this.statsTimer)
@@ -581,7 +615,10 @@ export class RemoteClient {
       },
       stuck: () => {
         // 有个包怎么要都补不回来：浏览器自己要等满 3 秒才向对方要关键帧，这里经控制通道直接要
-        if (this.realtime === realtime) this.requestKey()
+        if (this.realtime === realtime) {
+          this.requestKey()
+          this.syncLineSuggestion(this.fastAdvisor.onStuck(performance.now(), this.fastAdvisorEligible))
+        }
       },
       connected: () => {
         // WebRTC 刚连上还没出首帧：直接经 WS 要一帧 IDR，不等浏览器 PLI 或 2 秒保活帧
@@ -599,6 +636,7 @@ export class RemoteClient {
       for (const delta of report.playback) this.telemetry?.fastPlayback(delta)
       // 第一份还没有可比的，丢包、缓冲都是 0：不算进遥测
       if (report.measured) this.telemetry?.realtimeReport(report)
+      this.syncLineSuggestion(this.fastAdvisor.onReport(performance.now(), report, this.fastAdvisorEligible))
     })
   }
 
@@ -655,7 +693,10 @@ export class RemoteClient {
     const fastChanged = (this.line === 'realtime') !== (line === 'realtime')
     if (fastChanged) this.telemetry?.fastShowing(performance.now(), line === 'realtime')
     this.line = line
-    if (fastChanged) this.restartQuiet(performance.now())
+    if (fastChanged) {
+      this.restartQuiet(performance.now())
+      if (line !== 'realtime') this.syncLineSuggestion(this.fastAdvisor.onLineInactive())
+    }
     this.noteState()
     this.on.line?.(line, problem)
   }
@@ -669,9 +710,11 @@ export class RemoteClient {
     }
     this.ctx?.drawImage(video, 0, 0, this.canvas.width, this.canvas.height)
     if (this.ctx) this.seen.fastPaint(received, rtt)
-    if (this.ctx) this.telemetry?.startup.painted(performance.now(), 'realtime')
+    const now = performance.now()
+    if (this.ctx) this.telemetry?.startup.painted(now, 'realtime')
     this.decodedThisSecond++
-    this.telemetry?.frame(performance.now(), mediaMs)
+    this.telemetry?.frame(now, mediaMs)
+    this.syncLineSuggestion(this.fastAdvisor.onFrame(now, mediaMs, this.fastAdvisorEligible))
   }
 
   private onNotice(text: string): void {
@@ -697,8 +740,11 @@ export class RemoteClient {
       if (this.line === 'realtime') this.telemetry?.fastShowing(performance.now(), false)
       this.line = next
       this.problem = null
+      this.statusPaused = false
+      this.desktopPaused = false
       // 对方重新连上（或走了）：之前算的静默作废，重新给足 5 秒
       this.restartQuiet(performance.now())
+      this.syncLineSuggestion(this.fastAdvisor.onLineInactive())
       this.noteState()
       this.on.line?.(this.line) // 之前提示过的问题也一并清掉
       if (this.peer) {
@@ -780,13 +826,21 @@ export class RemoteClient {
         // 选的是快速线路：声音只从那边来，中继上的不放
         if (!this.onFastLine) this.audio?.push(f.codec, f.channels, f.timestamp, f.data)
         return
-      case 'status':
+      case 'status': {
+        const wasPaused = this.isPaused
+        if (f.code === StatusCode.SecureDesktop || f.code === StatusCode.CaptureFailed) this.statusPaused = true
+        else if (f.code === StatusCode.Ok) this.statusPaused = false
+        if (this.isPaused !== wasPaused) this.syncLineSuggestion(this.fastAdvisor.onPaused(performance.now(), this.isPaused))
         this.on.status?.(f.code, f.message)
         return
+      }
       case 'clipboard':
         this.on.clipboard?.(f.text)
         return
-      case 'desktop':
+      case 'desktop': {
+        const wasPaused = this.isPaused
+        this.desktopPaused = !f.see
+        if (this.isPaused !== wasPaused) this.syncLineSuggestion(this.fastAdvisor.onPaused(performance.now(), this.isPaused))
         this.on.desktop?.({
           epoch: f.epoch, kind: f.kind, see: f.see, operate: f.operate, sas: f.sas, fresh: f.fresh, reason: f.reason, fromTimestamp: f.fromTimestamp,
           // 一样一样抄过去：以前漏了这一位，UAC 提示的标签一直写成"Ctrl+Alt+Del 等"（2026-11-27 虚拟机第三轮）
@@ -794,6 +848,7 @@ export class RemoteClient {
         })
         this.seen.desktop(f, performance.now())
         return
+      }
       case 'cursorShape':
       case 'cursorPosition':
         // 走中继的控制通道（画面在快速线路上时也是）

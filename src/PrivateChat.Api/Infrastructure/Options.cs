@@ -39,6 +39,7 @@ public sealed class CloudflareRealtimeOptions
     public string TurnKeyId { get; set; } = "";
     public string TurnApiToken { get; set; } = "";
     public int TurnCredentialTtlSeconds { get; set; } = 86400;
+    public bool SubscriptionRepairEnabled { get; set; }
 }
 
 /// <summary>

@@ -310,6 +310,17 @@ export const useCallsStore = defineStore('calls', () => {
     if (current.value?.callId === e.callId) controller.syncSubscriptions()
   }
 
+  let hintedScreen: string | undefined
+  function onScreenReceptionPoor(e: Pick<TrackEvent, 'callId' | 'participantId' | 'trackName'>): void {
+    const cur = current.value
+    if (!cur || cur.callId !== e.callId || cur.participantId !== e.participantId || !localScreen.value ||
+      screenQuality.value === 'weak' || hintedScreen === e.trackName) return
+    const self = currentCall.value?.participants.find(p => p.id === cur.participantId)
+    if (!self?.tracks.some(t => t.kind === 'Screen' && t.trackName === e.trackName)) return
+    hintedScreen = e.trackName
+    notify('calls.screenQuality.poorReception', 'warning')
+  }
+
   function onTrackUnpublished(e: TrackEvent): void {
     applyChange(list => {
       const p = list[e.callId]?.participants.find(x => x.id === e.participantId)
@@ -485,7 +496,7 @@ export const useCallsStore = defineStore('calls', () => {
   return {
     config, enabled, calls, incoming, current, currentCall, others, rooms, ongoing, remote, localVideo, localScreen, screenQuality, sharerRejoining, notice, entering, busy, camBusy,
     init, refresh, ongoingIn,
-    onIncomingCall, onCallUpdated, onParticipantJoined, onParticipantLeft, onParticipantUpdated, onTrackPublished, onTrackUnpublished, onCallDeclined,
+    onIncomingCall, onCallUpdated, onParticipantJoined, onParticipantLeft, onParticipantUpdated, onTrackPublished, onTrackUnpublished, onScreenReceptionPoor, onCallDeclined,
     startCall, callMember, accept, join, decline, openFromLink, hangup,
     toggleMic: controller.toggleMic, toggleCam: controller.toggleCam, flipCamera: controller.flipCamera, toggleScreen: controller.toggleScreen, setScreenQuality: controller.setScreenQuality, setMinimized,
     noteAudioPlaying: controller.audioPlaying, notePlaybackBlocked: controller.playbackBlocked,

@@ -16,6 +16,7 @@ export type CandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
 export interface CallPathEnd { localType: CandidateType; protocol: 'udp' | 'tcp' | null; relayProtocol: 'udp' | 'tcp' | 'tls' | null }
 export interface CallDisconnects { count: number; recovered: number; withMedia: number; longestMs: number }
 export interface CallPathTelemetry {
+  segments?: { pub: CallPathEnd | null; sub: CallPathEnd | null; seconds: number }[]
   pub: CallPathEnd | null
   sub: CallPathEnd | null
   rttMs: TelemetryStat | null
@@ -79,6 +80,8 @@ export interface CallStatsInput {
   at: number
   /** 这次采样来自哪一对连接：重连换了连接就是另一个值，计数器从新连接重新起算 */
   session: unknown
+  /** 只换接收连接时，发送侧的 RTP 计数器仍然连续。 */
+  subGeneration?: number
   pub: StatsReportLike | null
   sub: StatsReportLike | null
   /** 发布连接：mid → 种类 */
@@ -98,6 +101,8 @@ export interface CallStatsInput {
 }
 
 export interface CallStatsSampleResult {
+  /** 仅在本地交给提示信令作轨道匹配；mid 不进遥测。 */
+  screenStruggling?: string
   /** 已经收到过对方说话声音的包 */
   voicePackets: boolean
   /** 对方的摄像头或共享屏幕已有成功解码的帧。 */
@@ -235,6 +240,13 @@ export function createCallStats() {
   let prev = new Map<string, Stats>()
   let lastAt: number | null = null
   let lastSession: unknown = undefined
+  let lastGeneration = 0
+  let poorScreenMs = 0
+  let nextHintAt = 0
+  let previousScreen: string | null = null
+  let pathObserved = false
+  let lastPackets: { sent: boolean | null; received: boolean | null } | null = null
+  const segments: { pub: CallPathEnd | null; sub: CallPathEnd | null; ms: number }[] = []
   let sampled = false
 
   let audioMs = 0
@@ -288,13 +300,23 @@ export function createCallStats() {
   }
 
   function sample(input: CallStatsInput): CallStatsSampleResult {
-    if (input.session !== lastSession) {
+    const newSession = input.session !== lastSession
+    const newSub = newSession || (input.subGeneration ?? 0) !== lastGeneration
+    lastGeneration = input.subGeneration ?? 0
+    if (newSub) {
+      previousScreen = null
+      poorScreenMs = 0
+      if (!newSession) for (const k of prev.keys()) if (k.startsWith('sub:')) prev.delete(k)
+      voicePackets = false
+      prevDisconnected.subscribe = mediaDuring.subscribe = false
+      path.sub = null
+    }
+    if (newSession) {
+      path.pub = null
       prev = new Map()
       lastAt = null
       lastSession = input.session
-      prevDisconnected.publish = prevDisconnected.subscribe = false
-      mediaDuring.publish = mediaDuring.subscribe = false
-      voicePackets = false
+      prevDisconnected.publish = mediaDuring.publish = false
       if (gapSince === null) outageRun = 0
       micSilentRun = 0
     }
@@ -309,6 +331,7 @@ export function createCallStats() {
     // ---- 收：订阅连接
     let voice = false
     let videoDecoded = false
+    let poorMid: string | null = null
     let recv = 0
     let lost = 0
     let concealed: number | null = null
@@ -318,6 +341,8 @@ export function createCallStats() {
     let outage = false
     let receivedPackets = 0
     let sentPackets = 0
+    let comparableSent = false
+    let comparableReceived = false
     if (input.sub) {
       for (const s of list(input.sub)) {
         if (s.type !== 'inbound-rtp' || typeof s.id !== 'string') continue
@@ -325,6 +350,7 @@ export function createCallStats() {
         const p = prev.get(key)
         next.set(key, s)
         const dRecv = delta(s, p, 'packetsReceived')
+        if (p && dRecv !== null && num(p.packetsReceived) !== null) comparableReceived = true
         if (p) receivedPackets += dRecv ?? 0
         const kind = kindOf(input.subKinds, s)
         if (s.kind === 'audio' && kind === 'Audio') {
@@ -355,9 +381,16 @@ export function createCallStats() {
         } else if (s.kind === 'video' && (kind === 'Video' || kind === 'Screen')) {
           if (kind === 'Video' && !input.remoteCamOn) continue
           if ((num(s.framesDecoded) ?? 0) > 0) videoDecoded = true
+          if (kind === 'Screen' && p && rated && dt > 0 && dt <= 3500 && !input.disconnected.subscribe &&
+            dRecv !== null && num(p.packetsReceived) !== null && num(p.packetsLost) !== null) {
+            const missed = delta(s, p, 'packetsLost')
+            // 静止画面可能长期无包。只对有足够样本的连续高丢包发建议，不使用浏览器的冻结计数。
+            if (missed !== null && dRecv > 0 && dRecv + missed >= 20 && missed >= (dRecv + missed) * 0.05)
+              poorMid = str(s.mid)
+          }
           const agg = kind === 'Video' ? video : screen
-          agg.receive(s, p, rated ? dt : 0)
-          if (dt !== null) agg.receiveMs += dt
+          agg.receive(s, p, rated && !newSub ? dt : 0)
+          if (!newSub && dt !== null) agg.receiveMs += dt
           agg.freezes = add(agg.freezes, delta(s, p, 'freezeCount'))
           const dFreeze = delta(s, p, 'totalFreezesDuration')
           agg.freezeMs = add(agg.freezeMs, dFreeze === null ? null : dFreeze * 1000)
@@ -371,7 +404,7 @@ export function createCallStats() {
       }
     }
     if (voice) {
-      if (dt !== null) audioMs += dt
+      if (!newSub && dt !== null) audioMs += dt
       if (rated) {
         if (recv + lost > 0) loss.add((lost / (recv + lost)) * 1000)
         if (concealed !== null && samples !== null && samples > 0) conceal.add((concealed / samples) * 1000)
@@ -406,7 +439,11 @@ export function createCallStats() {
         const key = `pub:${s.id}`
         const p = prev.get(key)
         next.set(key, s)
-        if (p) sentPackets += delta(s, p, 'packetsSent') ?? 0
+        const dSent = delta(s, p, 'packetsSent')
+        if (p && dSent !== null && num(p.packetsSent) !== null) {
+          comparableSent = true
+          sentPackets += dSent
+        }
         const kind = kindOf(input.pubKinds, s)
         if (s.kind === 'audio' && kind === 'Audio') {
           micSource = str(s.mediaSourceId) ?? micSource
@@ -460,6 +497,24 @@ export function createCallStats() {
     const subPath = input.sub ? selectedPath(input.sub, subList) : null
     if (pubPath?.end) path.pub = pubPath.end
     if (subPath?.end) path.sub = subPath.end
+    // 只计两次采样都看见同一路径的时间，跨换代、冻结、未选出候选的窗口不补猜。
+    const pub = pubPath?.end ?? null
+    const sub = subPath?.end ?? null
+    const previous = segments.at(-1)
+    const same = (a: CallPathEnd | null, b: CallPathEnd | null) =>
+      a?.localType === b?.localType && a?.protocol === b?.protocol && a?.relayProtocol === b?.relayProtocol
+    if (pub || sub) {
+      if (previous && pathObserved && !newSub && rated && same(previous.pub, pub) && same(previous.sub, sub)) previous.ms += dt
+      else {
+        segments.push({ pub, sub, ms: 0 })
+        if (segments.length > 8) segments.shift()
+      }
+    }
+    pathObserved = !!(pub || sub)
+    lastPackets = {
+      sent: rated && comparableSent ? sentPackets > 0 : null,
+      received: rated && comparableReceived ? receivedPackets > 0 : null,
+    }
     if (!frozen) {
       // 两条连到的是同一台 SFU：取大的那个，宁可报得悲观
       const rtts = [pubPath?.rttMs, subPath?.rttMs].filter((v): v is number => typeof v === 'number')
@@ -474,6 +529,15 @@ export function createCallStats() {
     }
 
     prev = next
+    if (poorMid === null || previousScreen !== poorMid) poorScreenMs = 0
+    previousScreen = poorMid
+    if (poorMid && dt !== null) {
+      poorScreenMs += dt
+      if (poorScreenMs >= 16_000 && input.at >= nextHintAt) {
+        nextHintAt = input.at + 60_000
+        return { voicePackets, videoDecoded, screenStruggling: poorMid }
+      }
+    }
     return { voicePackets, videoDecoded }
   }
 
@@ -497,6 +561,7 @@ export function createCallStats() {
       path: sampled || disconnects.count
         ? {
             pub: path.pub ? { ...path.pub } : null, sub: path.sub ? { ...path.sub } : null, rttMs: stat(rtt),
+            ...(segments.length ? { segments: segments.map(({ pub, sub, ms }) => ({ pub, sub, seconds: Math.round(ms / 1000) })) } : {}),
             disconnects: { ...disconnects }, publishDisconnects: { ...byDirection.publish }, subscribeDisconnects: { ...byDirection.subscribe },
           }
         : null,
@@ -520,7 +585,12 @@ export function createCallStats() {
     }
   }
 
-  return { sample, beginRebuild, disconnectEnded, report }
+  function packetSnapshot(at: number) {
+    if (lastAt === null || !lastPackets || at < lastAt || at - lastAt > FROZEN_WINDOW_MS) return undefined
+    return { ...lastPackets, ageMs: Math.round(at - lastAt) }
+  }
+
+  return { sample, beginRebuild, disconnectEnded, report, packetSnapshot }
 }
 
 export type CallStats = ReturnType<typeof createCallStats>

@@ -159,6 +159,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         });
         b.Entity<CallParticipant>(e =>
         {
+            e.Property(x => x.PullGeneration).HasDefaultValue(0);
             e.HasIndex(x => new { x.CallId, x.UserId });
             e.HasMany(x => x.Tracks).WithOne().HasForeignKey(x => x.ParticipantId);
             e.Property(x => x.Telemetry).HasColumnType("jsonb");

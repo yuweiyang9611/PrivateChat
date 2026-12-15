@@ -27,6 +27,7 @@ public static class ChatEvents
     public const string ParticipantUpdated = "ParticipantUpdated";
     public const string CallDeclined = "CallDeclined";
     public const string TrackPublished = "TrackPublished";
+    public const string ScreenReceptionPoor = "ScreenReceptionPoor";
     public const string TrackUnpublished = "TrackUnpublished";
     public const string DriveChanged = "DriveChanged";
     public const string PostChanged = "PostChanged";
@@ -173,6 +174,25 @@ public sealed class ChatHub(AppDbContext db, MessageService messages, PresenceTr
             await push.QueueMessageAsync(message, Context.ConnectionAborted);
         }
         return dto;
+    }
+
+    /// <summary>只转发给当前屏幕发布者。没有自定义消息、接收者标识或质量数值，不保存。</summary>
+    public async Task ReportScreenReception(Guid callId, Guid participantId, string trackName)
+    {
+        if (string.IsNullOrWhiteSpace(trackName) || trackName.Length > 128) return;
+        var me = Context.User!.UserId();
+        const string key = "privatechat.screenHint";
+        if (Context.Items.TryGetValue(key, out var value) && value is long last && Stopwatch.GetElapsedTime(last) < TimeSpan.FromMinutes(1)) return;
+        Context.Items[key] = Stopwatch.GetTimestamp();
+        var target = await db.CallParticipants.AsNoTracking()
+            .Where(p => p.CallId == callId && p.UserId != me && p.LeftAt == null &&
+                p.Tracks.Any(t => t.TrackName == trackName && t.Kind == Domain.TrackKind.Screen && t.UnpublishedAt == null) &&
+                db.CallParticipants.Any(r => r.Id == participantId && r.UserId == me && r.CallId == callId &&
+                    r.LeftAt == null && r.CfPullSessionId != null))
+            .Select(p => new { p.Id, p.UserId }).FirstOrDefaultAsync(Context.ConnectionAborted);
+        if (target is null) return;
+        await Clients.Group(ChatEvents.UserGroup(target.UserId)).SendAsync(ChatEvents.ScreenReceptionPoor,
+            new { callId, participantId = target.Id, trackName }, Context.ConnectionAborted);
     }
 
     public async Task Typing(Guid conversationId)

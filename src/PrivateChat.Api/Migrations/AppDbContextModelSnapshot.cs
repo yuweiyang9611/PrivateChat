@@ -217,6 +217,12 @@ namespace PrivateChat.Api.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("mic_on");
 
+                    b.Property<int>("PullGeneration")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("pull_generation");
+
                     b.PrimitiveCollection<List<string>>("PulledMids")
                         .IsRequired()
                         .HasColumnType("text[]")

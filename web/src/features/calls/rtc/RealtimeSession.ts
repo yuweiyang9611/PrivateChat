@@ -11,13 +11,19 @@ export interface RemoteTrackRef { participantId: string; trackName: string; kind
 export interface PulledTrack { participantId: string; trackName: string; kind: TrackKind; mid: string | null; errorCode: string | null }
 export interface IceServerConfig { urls: string[]; username?: string | null; credential?: string | null }
 
-/** 信令：每个方法对应一个 /api/calls/{id}/… 接口，由 api 转发给 Cloudflare Realtime */
+/**
+ * 信令：每个方法对应一个 /api/calls/{id}/… 接口，由 api 转发给 Cloudflare Realtime。
+ * 订阅那几个（pull / renegotiate / closePulled / resetPull）带订阅代号 pullGeneration：服务器开了"订阅侧单独重建"才有（JoinResponse.pullGeneration），
+ * 没开是 null，不带。每次请求带的是发出那一刻的代号：旧代迟到的请求服务器按代号拒绝，不会落到新的订阅连接上。
+ */
 export interface Signaling {
   publish(offer: SessionDescription, tracks: { mid: string; kind: TrackKind }[]): Promise<{ answer: SessionDescription; tracks: { mid: string; trackName: string; kind: TrackKind }[] }>
   unpublish(trackNames: string[], offer?: SessionDescription): Promise<{ answer: SessionDescription | null }>
-  pull(tracks: { participantId: string; trackName: string }[]): Promise<{ requiresImmediateRenegotiation: boolean; offer: SessionDescription | null; tracks: PulledTrack[] }>
-  renegotiate(answer: SessionDescription): Promise<void>
-  closePulled(mids: string[]): Promise<void>
+  pull(tracks: { participantId: string; trackName: string }[], pullGeneration?: number | null): Promise<{ requiresImmediateRenegotiation: boolean; offer: SessionDescription | null; tracks: PulledTrack[] }>
+  renegotiate(answer: SessionDescription, pullGeneration?: number | null): Promise<void>
+  closePulled(mids: string[], pullGeneration?: number | null): Promise<void>
+  /** 订阅侧单独重建：服务器换一个新的订阅会话，返回新代号和新的 ICE 服务器。发布那一侧不动 */
+  resetPull?(pullGeneration: number): Promise<{ pullGeneration: number; iceServers: IceServerConfig[] }>
 }
 
 /**
@@ -37,6 +43,14 @@ export class SignalingError extends Error {
 }
 
 export type MediaState = 'connecting' | 'connected' | 'unstable'
+/** 订阅侧单独重建的起因：订阅连接连通过之后 ICE 失败 / 断开超过宽限 / 对端关了传输 */
+export type SubscriberRepairReason = 'ice-failed' | 'ice-disconnected' | 'transport-closed'
+/** ok：新的订阅连接连通了；fallback：没成，紧接着会报 onConnectionLost 整体重连；cancelled：重建中已经不想收任何轨道了，不再等 */
+export type SubscriberRepairOutcome = 'ok' | 'fallback' | 'cancelled'
+export interface SessionOptions {
+  /** JoinResponse.pullGeneration：0 起的整数 = 服务器允许订阅侧单独重建；null / 不给 = 不允许（订阅断了照旧整体重连） */
+  pullGeneration?: number | null
+}
 
 export interface SessionHandlers {
   onRemoteTrack(ref: RemoteTrackRef, track: MediaStreamTrack): void
@@ -56,6 +70,13 @@ export interface SessionHandlers {
    * 只是记账，不影响重连的判断
    */
   onDisconnectEpisode?(episode: DisconnectEpisode): void
+  /**
+   * 订阅连接断了、发布连接还好：只重建订阅那一条（发布、身份、心跳都不动）。之后一定跟一次 onSubscriberRepairEnd，
+   * 除非这期间 close() 了（关掉的会话不再回调，调用方自己收尾）
+   */
+  onSubscriberRepairStart?(reason: SubscriberRepairReason, pub: RTCPeerConnectionState, sub: RTCPeerConnectionState): void
+  /** fallback 之后紧跟着 onConnectionLost；ok 之前先报新订阅连接的 onFirstConnected('subscribe') */
+  onSubscriberRepairEnd?(outcome: SubscriberRepairOutcome): void
 }
 
 export interface DisconnectEpisode { connection: 'publish' | 'subscribe'; recovered: boolean; durationMs: number }
@@ -67,6 +88,11 @@ export interface SessionStats {
   pubKinds: Map<string, TrackKind>
   subKinds: Map<string, TrackKind>
   disconnected: { publish: boolean; subscribe: boolean }
+  /**
+   * sub / subKinds 属于哪一代订阅连接（服务器开了单独重建才有）。采样期间开始了重建或换了连接的，sub 是 null、subKinds 是空的，
+   * 不会把旧连接的数字当成新连接的
+   */
+  subGeneration?: number
 }
 
 const keyOf = (r: { participantId: string; trackName: string }): string => `${r.participantId}/${r.trackName}`
@@ -87,6 +113,8 @@ export function pullRetryDelayMs(attempts: number): number {
 }
 /** ICE 断开后等这么久还没恢复就整体重连 */
 const DISCONNECT_GRACE_MS = 5000
+/** 订阅侧单独重建最多等这么久（从开始到新的订阅连接连通），没好就整体重连 */
+export const SUBSCRIBER_REPAIR_TIMEOUT_MS = 6000
 /** 这些状态码说明服务器在转发给 Cloudflare 之前就拒绝了：本地回滚即可，连接还能用 */
 const REJECTED_BEFORE_FORWARD = new Set([400, 403, 409])
 
@@ -113,6 +141,17 @@ function addSender(pc: RTCPeerConnection, item: PublishItem): RTCRtpTransceiver 
     if (item.kind !== 'Audio' && item.kind !== 'Screen') throw e
     const maxBitrate = encodings?.[0]?.maxBitrate
     return pc.addTransceiver(item.track, { direction: 'sendonly', sendEncodings: maxBitrate ? [{ maxBitrate }] : undefined })
+  }
+}
+
+function rtcConfig(iceServers: IceServerConfig[]): RTCConfiguration {
+  return {
+    bundlePolicy: 'max-bundle',
+    iceServers: iceServers.map((s) => ({
+      urls: s.urls,
+      ...(s.username ? { username: s.username } : {}),
+      ...(s.credential ? { credential: s.credential } : {}),
+    })),
   }
 }
 
@@ -144,9 +183,20 @@ export function gathered(pc: RTCPeerConnection, timeoutMs = 1000): Promise<void>
  */
 export class RealtimeSession {
   private readonly pub: RTCPeerConnection
-  private readonly sub: RTCPeerConnection
+  /** 订阅连接：单独重建时整条换掉 */
+  private sub: RTCPeerConnection
   private readonly pubQueue = new SerialQueue()
-  private readonly subQueue = new SerialQueue()
+  /** 订阅的串行队列：单独重建时连同旧连接一起作废、换新的，旧连接上卡住的请求不挡新连接 */
+  private subQueue = new SerialQueue()
+  /** 当前订阅连接的代号；null = 服务器没开单独重建 */
+  private subGen: number | null
+  /** 订阅连接每换一次（开始重建、新连接建好）+1：异步步骤回来发现变了就作废，不报错、不重连 */
+  private subEpoch = 0
+  /** 正在进行的订阅侧重建：resetting = 等服务器换会话；connecting = 新连接已建、等连通 */
+  private repair: { token: number; reason: SubscriberRepairReason; phase: 'resetting' | 'connecting'; timer: ReturnType<typeof setTimeout> } | null = null
+  private repairSeq = 0
+  /** 一个会话只单独重建一次：再坏就整体重连（新会话又可以重建一次） */
+  private repairUsed = false
   private readonly published = new Map<TrackKind, { transceiver: RTCRtpTransceiver; trackName: string }>()
   private wanted = new Map<string, RemoteTrackRef>()
   private readonly pulled = new Map<string, { ref: RemoteTrackRef; mid: string }>()
@@ -165,17 +215,12 @@ export class RealtimeSession {
   private readonly signaling: Signaling
   private readonly handlers: SessionHandlers
 
-  constructor(iceServers: IceServerConfig[], signaling: Signaling, handlers: SessionHandlers) {
+  constructor(iceServers: IceServerConfig[], signaling: Signaling, handlers: SessionHandlers, options: SessionOptions = {}) {
     this.signaling = signaling
     this.handlers = handlers
-    const config: RTCConfiguration = {
-      bundlePolicy: 'max-bundle',
-      iceServers: iceServers.map((s) => ({
-        urls: s.urls,
-        ...(s.username ? { username: s.username } : {}),
-        ...(s.credential ? { credential: s.credential } : {}),
-      })),
-    }
+    const g = options.pullGeneration
+    this.subGen = typeof g === 'number' && Number.isInteger(g) && g >= 0 ? g : null
+    const config = rtcConfig(iceServers)
     this.pub = new RTCPeerConnection(config)
     try {
       this.sub = new RTCPeerConnection(config)
@@ -184,14 +229,24 @@ export class RealtimeSession {
       this.pub.close()
       throw e
     }
+    this.pub.addEventListener('connectionstatechange', () => this.onConnectionState(this.pub))
+    this.watchSubscriber(this.sub)
+  }
 
-    this.sub.addEventListener('track', (event) => {
-      if (this.closed) return
+  private watchSubscriber(pc: RTCPeerConnection): void {
+    pc.addEventListener('track', (event) => {
+      // 换下来的旧订阅连接迟到的事件不算
+      if (this.closed || pc !== this.sub) return
       const mid = event.transceiver.mid
       const ref = mid ? this.byMid.get(mid) : undefined
       if (ref) this.handlers.onRemoteTrack(ref, event.track)
     })
-    for (const pc of [this.pub, this.sub]) pc.addEventListener('connectionstatechange', () => this.onConnectionState(pc))
+    pc.addEventListener('connectionstatechange', () => this.onConnectionState(pc))
+  }
+
+  /** 当前订阅连接的代号（服务器没开单独重建是 null） */
+  get subGeneration(): number | null {
+    return this.subGen
   }
 
   // ---------------------------------------------------------------- 发布
@@ -319,22 +374,32 @@ export class RealtimeSession {
   setSubscriptions(refs: RemoteTrackRef[]): void {
     this.wanted = new Map(refs.map((r) => [keyOf(r), r]))
     for (const k of [...this.retries.keys()]) if (!this.wanted.has(k)) this.retries.delete(k)
+    // 新的订阅连接已经建好、对方却都走了 / 不发了：没有东西可收，永远连不通，别等到超时去整体重连。
+    // 还在等服务器换会话的，等换好再说（onReset 里同样判断），不能留在已经关掉的旧连接上
+    if (this.repair?.phase === 'connecting' && !this.wanted.size) this.endRepair('cancelled')
     this.scheduleSync()
   }
 
   private scheduleSync(): void {
-    if (this.closed || this.lost || this.syncQueued) return
+    // 等服务器换订阅会话期间没有可用的订阅连接：换好后按那时最新的 wanted 拉
+    if (this.closed || this.lost || this.syncQueued || this.repair?.phase === 'resetting') return
     this.syncQueued = true
-    this.subQueue
+    const queue = this.subQueue
+    queue
       .run(() => {
-        this.syncQueued = false
+        if (queue === this.subQueue) this.syncQueued = false
         return this.sync()
       })
       .catch(() => undefined)
   }
 
   private async sync(): Promise<void> {
-    if (this.closed || this.lost) return
+    if (this.closed || this.lost || this.repair?.phase === 'resetting') return
+    // 这一轮对账属于哪条订阅连接、哪一代：中途换了连接就悄悄作废（不算失败，不重连）
+    const pc = this.sub
+    const gen = this.subGen
+    const epoch = this.subEpoch
+    const stale = (): boolean => this.closed || epoch !== this.subEpoch
 
     const removed = [...this.pulled.values()].filter((p) => !this.wanted.has(keyOf(p.ref)))
     if (removed.length) {
@@ -344,7 +409,8 @@ export class RealtimeSession {
         this.handlers.onRemoteTrackGone(p.ref)
       }
       // 让 Cloudflare 停止转发；失败无妨（对方已经不发了）
-      await this.signaling.closePulled(removed.map((p) => p.mid)).catch(() => undefined)
+      await this.signaling.closePulled(removed.map((p) => p.mid), gen).catch(() => undefined)
+      if (stale()) return
     }
 
     const missing = [...this.wanted.values()].filter((r) => !this.pulled.has(keyOf(r)))
@@ -352,8 +418,8 @@ export class RealtimeSession {
 
     let retry = false
     try {
-      const res = await this.signaling.pull(missing.map((r) => ({ participantId: r.participantId, trackName: r.trackName })))
-      if (this.closed) return
+      const res = await this.signaling.pull(missing.map((r) => ({ participantId: r.participantId, trackName: r.trackName })), gen)
+      if (stale()) return
       for (const t of res.tracks) {
         const k = keyOf(t)
         const ref = this.wanted.get(k) ?? missing.find((m) => keyOf(m) === k)
@@ -369,17 +435,22 @@ export class RealtimeSession {
         }
       }
       if (res.requiresImmediateRenegotiation && res.offer) {
-        await this.sub.setRemoteDescription(res.offer as RTCSessionDescriptionInit)
-        await this.sub.setLocalDescription(await this.sub.createAnswer())
-        await gathered(this.sub)
+        await pc.setRemoteDescription(res.offer as RTCSessionDescriptionInit)
+        if (stale()) return
+        await pc.setLocalDescription(await pc.createAnswer())
+        await gathered(pc)
+        if (stale()) return
         // Cloudflare 收下 answer 才算这次订阅完成，之后才能做下一个变更
-        await this.signaling.renegotiate(describe(this.sub.localDescription))
+        await this.signaling.renegotiate(describe(pc.localDescription), gen)
+        if (stale()) return
       }
     } catch (e) {
-      if (!this.closed) this.fail('subscribe', 'subscribe')
+      // 已经换下来的旧连接上的请求失败（服务器按代号拒绝的正是它）：不算
+      if (stale()) return
+      this.fail('subscribe', 'subscribe')
       throw e
     }
-    if (retry && !this.closed) {
+    if (retry && !stale()) {
       const attempts = Math.min(...missing.filter((r) => !this.pulled.has(keyOf(r))).map((r) => this.retries.get(keyOf(r)) ?? 0))
       clearTimeout(this.retryTimer)
       this.retryTimer = setTimeout(() => this.scheduleSync(), pullRetryDelayMs(attempts))
@@ -393,19 +464,38 @@ export class RealtimeSession {
   async stats(): Promise<SessionStats> {
     const pubKinds = new Map<string, TrackKind>()
     for (const [kind, entry] of this.published) if (entry.transceiver.mid) pubKinds.set(entry.transceiver.mid, kind)
-    const subKinds = new Map<string, TrackKind>()
+    let subKinds = new Map<string, TrackKind>()
     for (const [mid, ref] of this.byMid) subKinds.set(mid, ref.kind)
     const disconnected = this.disconnected()
-    const read = async (pc: RTCPeerConnection): Promise<RTCStatsReport | null> => {
-      if (this.closed) return null
+    const epoch = this.subEpoch
+    const gen = this.subGen
+    // 等服务器换订阅会话期间，手上的是已经关掉的旧连接：不读
+    const subPc = this.repair?.phase === 'resetting' ? null : this.sub
+    const read = async (pc: RTCPeerConnection | null): Promise<RTCStatsReport | null> => {
+      if (this.closed || !pc) return null
       try {
         return await pc.getStats()
       } catch {
         return null
       }
     }
-    const [pub, sub] = await Promise.all([read(this.pub), read(this.sub)])
-    return { pub, sub, pubKinds, subKinds, disconnected }
+    const [pub, subRead] = await Promise.all([read(this.pub), read(subPc)])
+    let sub = subRead
+    // 采样期间换了订阅连接：这份订阅统计和 mid 对照都是旧连接的，扔掉
+    if (epoch !== this.subEpoch) {
+      sub = null
+      subKinds = new Map()
+    }
+    return { pub, sub, pubKinds, subKinds, disconnected, ...(gen === null ? {} : { subGeneration: gen }) }
+  }
+
+  receivingScreen(mid: string, trackName: string): boolean {
+    const ref = this.byMid.get(mid)
+    return ref?.kind === 'Screen' && ref.trackName === trackName
+  }
+
+  connectionStates() {
+    return { pub: this.pub.connectionState, sub: this.sub.connectionState }
   }
 
   /** 两条连接此刻各自是否处于 disconnected */
@@ -433,7 +523,8 @@ export class RealtimeSession {
   // ---------------------------------------------------------------- 连接状态
 
   private onConnectionState(pc: RTCPeerConnection): void {
-    if (this.closed) return
+    // 换下来的旧订阅连接的事件不算
+    if (this.closed || (pc !== this.pub && (pc !== this.sub || this.repair?.phase === 'resetting'))) return
     const timer = this.disconnectTimers.get(pc)
     const which = pc === this.pub ? 'publish' : 'subscribe'
     if (pc.connectionState === 'connected' && !this.everConnected.has(pc)) this.notify(() => this.handlers.onFirstConnected?.(which))
@@ -444,30 +535,143 @@ export class RealtimeSession {
     } else {
       this.endDisconnect(pc, pc.connectionState === 'connected' || pc.connectionState === 'connecting')
     }
+    if (this.repair && this.repairInterrupted(pc)) return
     if (pc.connectionState === 'failed') {
-      this.fail('ice-failed', which)
+      this.lose('ice-failed', which)
     } else if (this.everConnected.has(pc) && (pc.connectionState === 'closed' || pc.connectionState === 'new')) {
       // 对端关闭了传输（Cloudflare 回收了会话）：按规范聚合状态会回到 new / closed，而不是 failed
-      this.fail('transport-closed', which)
+      this.lose('transport-closed', which)
     } else if (pc.connectionState === 'disconnected') {
-      // 换网络、信号抖动时会短暂断开，多半自己能恢复；过了宽限期再整体重连
+      // 换网络、信号抖动时会短暂断开，多半自己能恢复；过了宽限期再处理（订阅那条单独重建，否则整体重连）
       if (timer === undefined) {
         this.disconnectTimers.set(pc, setTimeout(() => {
+          this.disconnectTimers.delete(pc)
           this.endDisconnect(pc, false)
-          this.fail('ice-disconnected', which)
+          this.lose('ice-disconnected', which)
         }, DISCONNECT_GRACE_MS))
       }
     } else if (timer !== undefined) {
       clearTimeout(timer)
       this.disconnectTimers.delete(pc)
     }
+    if (this.repair?.phase === 'connecting' && pc === this.sub && pc.connectionState === 'connected') this.endRepair('ok')
     this.reportState()
+  }
+
+  /** 重建当中又出问题：发布那条不再是 connected，或者新的订阅连接断开 / 失败 / 被关——不再等，直接整体重连。返回 true 表示已处理 */
+  private repairInterrupted(pc: RTCPeerConnection): boolean {
+    const state = pc.connectionState
+    if (pc === this.pub) {
+      if (state === 'connected') return false
+      this.fail(state === 'failed' ? 'ice-failed' : state === 'closed' || state === 'new' ? 'transport-closed' : 'ice-disconnected', 'publish')
+      return true
+    }
+    if (this.repair?.phase !== 'connecting') return false
+    if (state !== 'disconnected' && state !== 'failed' && state !== 'closed') return false
+    this.fail(state === 'failed' ? 'ice-failed' : state === 'disconnected' ? 'ice-disconnected' : 'transport-closed', 'subscribe')
+    return true
+  }
+
+  /** 连接层的故障：订阅那条能单独重建就重建，否则整体重连 */
+  private lose(reason: SubscriberRepairReason, connection: 'publish' | 'subscribe'): void {
+    if (connection === 'subscribe' && this.canRepair()) this.startRepair(reason)
+    else this.fail(reason, connection)
+  }
+
+  /** 只在：服务器开了、这个会话还没单独重建过、订阅那条连通过、发布那条此刻 connected、确实有想收的轨道 */
+  private canRepair(): boolean {
+    return !this.closed && !this.lost && !this.repair && !this.repairUsed && this.subGen !== null
+      && typeof this.signaling.resetPull === 'function'
+      && this.everConnected.has(this.sub) && this.pub.connectionState === 'connected' && this.wanted.size > 0
+  }
+
+  private startRepair(reason: SubscriberRepairReason): void {
+    const gen = this.subGen
+    const resetPull = this.signaling.resetPull
+    if (gen === null || !resetPull) return
+    this.repairUsed = true
+    const token = ++this.repairSeq
+    const old = this.sub
+    const failure = this.connectionStates()
+    // 作废旧订阅连接上的一切：排着的对账、重试、宽限计时、还在路上的请求（回来时 epoch 对不上）
+    this.subEpoch++
+    this.subQueue.close()
+    this.subQueue = new SerialQueue()
+    this.syncQueued = false
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    const timer = this.disconnectTimers.get(old)
+    if (timer !== undefined) clearTimeout(timer)
+    this.disconnectTimers.delete(old)
+    this.endDisconnect(old, false)
+    this.everConnected.delete(old)
+    const gone = [...this.pulled.values()].map((p) => p.ref)
+    this.pulled.clear()
+    this.byMid.clear()
+    this.retries.clear()
+    try { old.close() } catch { /* 已经关了 */ }
+    this.repair = { token, reason, phase: 'resetting', timer: setTimeout(() => this.repairTimedOut(token), SUBSCRIBER_REPAIR_TIMEOUT_MS) }
+    this.notify(() => this.handlers.onSubscriberRepairStart?.(reason, failure.pub, failure.sub))
+    // 旧连接上的远端轨道已经停了：先交回去，新连接上拉到再交新的（同一路不会两条一起播）
+    for (const ref of gone) this.handlers.onRemoteTrackGone(ref)
+    this.reportState()
+
+    let reset: Promise<{ pullGeneration: number; iceServers: IceServerConfig[] }>
+    try {
+      reset = resetPull.call(this.signaling, gen)
+    } catch (e) {
+      reset = Promise.reject(e)
+    }
+    reset.then(
+      (res) => this.onReset(token, res),
+      () => { if (this.repair?.token === token) this.fail(reason, 'subscribe') },
+    )
+  }
+
+  private onReset(token: number, res: { pullGeneration: number; iceServers: IceServerConfig[] }): void {
+    const repair = this.repair
+    if (this.closed || this.lost || repair?.token !== token || repair.phase !== 'resetting') return
+    const g = res?.pullGeneration
+    if (this.subGen === null || !Number.isSafeInteger(g) || g !== this.subGen + 1 || !Array.isArray(res.iceServers)) {
+      this.fail(repair.reason, 'subscribe')
+      return
+    }
+    let pc: RTCPeerConnection
+    try {
+      pc = new RTCPeerConnection(rtcConfig(res.iceServers))
+    } catch {
+      this.fail(repair.reason, 'subscribe')
+      return
+    }
+    this.sub = pc
+    this.subGen = g
+    this.subEpoch++
+    repair.phase = 'connecting'
+    this.watchSubscriber(pc)
+    this.reportState()
+    // 按此刻最新的 wanted 拉（重建期间可能有人进出）；已经没有想收的就不用等了
+    if (!this.wanted.size) this.endRepair('cancelled')
+    this.scheduleSync()
+  }
+
+  private repairTimedOut(token: number): void {
+    if (this.repair?.token === token) this.fail(this.repair.reason, 'subscribe')
+  }
+
+  private endRepair(outcome: SubscriberRepairOutcome): void {
+    const repair = this.repair
+    if (!repair) return
+    clearTimeout(repair.timer)
+    this.repair = null
+    this.notify(() => this.handlers.onSubscriberRepairEnd?.(outcome))
+    if (outcome !== 'fallback') this.reportState()
   }
 
   private reportState(): void {
     // 还没协商过的那条连接停在 new，不算
     const states = [this.pub, this.sub].map((pc) => pc.connectionState).filter((s) => s !== 'new')
-    const next: MediaState = states.some((s) => s === 'disconnected' || s === 'failed')
+    // 订阅侧重建当中：发布那条好好的，但收不到对方，算不稳定
+    const next: MediaState = this.repair || states.some((s) => s === 'disconnected' || s === 'failed')
       ? 'unstable'
       : states.length > 0 && states.every((s) => s === 'connected') ? 'connected' : 'connecting'
     if (next !== this.state) {
@@ -479,6 +683,8 @@ export class RealtimeSession {
   private fail(reason: string, connection: 'publish' | 'subscribe'): void {
     if (this.lost || this.closed) return
     this.lost = true
+    // 单独重建没成：先报结束，再整体重连
+    this.endRepair('fallback')
     this.handlers.onConnectionLost(reason, connection)
   }
 
@@ -488,6 +694,9 @@ export class RealtimeSession {
     this.closed = true
     this.pubQueue.close()
     this.subQueue.close()
+    // 关掉的会话不再回调：重建中被关的由调用方自己收尾
+    if (this.repair) clearTimeout(this.repair.timer)
+    this.repair = null
     clearTimeout(this.retryTimer)
     for (const t of this.disconnectTimers.values()) clearTimeout(t)
     this.disconnectTimers.clear()

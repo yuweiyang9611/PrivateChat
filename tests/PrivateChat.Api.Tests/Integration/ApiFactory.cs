@@ -72,6 +72,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     /// <summary>发往推送服务的请求。</summary>
     public CapturingPush Push { get; } = new();
 
+    public bool SubscriptionRepairEnabled { get; init; }
+
     public ApiFactory(bool realtimeConfigured = true, bool turnConfigured = true, IInterceptor? interceptor = null)
     {
         _realtimeConfigured = realtimeConfigured;
@@ -100,6 +102,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("CloudflareRealtime:AppSecret", _realtimeConfigured ? FakeRealtime.AppSecret : "");
         builder.UseSetting("CloudflareRealtime:TurnKeyId", _turnConfigured ? FakeRealtime.TurnKeyId : "");
         builder.UseSetting("CloudflareRealtime:TurnApiToken", _turnConfigured ? FakeRealtime.TurnToken : "");
+        builder.UseSetting("CloudflareRealtime:SubscriptionRepairEnabled", SubscriptionRepairEnabled.ToString());
         builder.ConfigureTestServices(services =>
         {
             if (_interceptor is not null)
@@ -229,7 +232,7 @@ public sealed class HubListener : IAsyncDisposable
     private static readonly string[] Events =
     [
         "IncomingCall", "CallUpdated", "CallDeclined", "ParticipantJoined", "ParticipantLeft", "ParticipantUpdated",
-        "TrackPublished", "TrackUnpublished", "MessageReceived", "ReadReceipt", "ConversationUpdated", "PostChanged", "AlbumChanged",
+        "TrackPublished", "TrackUnpublished", "ScreenReceptionPoor", "MessageReceived", "ReadReceipt", "ConversationUpdated", "PostChanged", "AlbumChanged",
         "RemoteSessionChanged", "DeviceChanged",
     ];
 

@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using PrivateChat.Api.Domain;
 using PrivateChat.Api.Features.Chat;
 using PrivateChat.Api.Features.Notifications;
@@ -15,11 +16,16 @@ namespace PrivateChat.Api.Features.Calls;
 /// </summary>
 public sealed class CallLocks
 {
+    // 订阅协商只按用户串行，绝不在通话状态锁内等外部信令。嵌套顺序始终为订阅 → 通话。
+    private readonly SemaphoreSlim[] _pulls = Enumerable.Range(0, 128).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly SemaphoreSlim[] _stripes = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
-    public async Task<IDisposable> AcquireAsync(Guid key, CancellationToken ct)
+    public Task<IDisposable> AcquirePullAsync(Guid user, CancellationToken ct) => AcquireAsync(_pulls, user, ct);
+    public Task<IDisposable> AcquireAsync(Guid key, CancellationToken ct) => AcquireAsync(_stripes, key, ct);
+
+    private static async Task<IDisposable> AcquireAsync(SemaphoreSlim[] stripes, Guid key, CancellationToken ct)
     {
-        var stripe = _stripes[(key.GetHashCode() & int.MaxValue) % _stripes.Length];
+        var stripe = stripes[(key.GetHashCode() & int.MaxValue) % stripes.Length];
         await stripe.WaitAsync(ct);
         return new Releaser(stripe);
     }
@@ -48,6 +54,7 @@ public sealed class CallService(
     PushService push,
     CallLocks locks,
     CallCleanupQueue cleanupQueue,
+    IOptions<CloudflareRealtimeOptions> options,
     IServiceScopeFactory scopes,
     ILogger<CallService> logger)
 {
@@ -272,7 +279,8 @@ public sealed class CallService(
             logger.LogWarning(ex, "收掉通话 {CallId} 的响铃通知失败", call.Id);
         }
 
-        return new JoinResponse(participant.Id, iceServers, CallDto.From(call));
+        return new JoinResponse(participant.Id, iceServers, CallDto.From(call),
+            options.Value.SubscriptionRepairEnabled ? participant.PullGeneration : null);
     }
 
     /// <summary>拒接。单聊里拒接直接结束通话；群聊里只是告诉大家"我不接"，通话继续。</summary>
@@ -466,14 +474,46 @@ public sealed class CallService(
         return new UnpublishResponse(cf.SessionDescription);
     }
 
+    private async Task<CallParticipant> SubscriptionAsync(Guid me, Guid callId, Guid? participantId, int? generation, CancellationToken ct)
+    {
+        if (generation.HasValue && !participantId.HasValue) throw ApiException.BadRequest("缺少参与者身份");
+        var p = await MyParticipantAsync(me, callId, participantId, ct);
+        if (p.PullGeneration != (generation ?? 0)) throw ApiException.Conflict("订阅连接已更换");
+        return p;
+    }
+
+    /// <summary>只作废接收连接。旧代的清理始终绑定旧会话，首次重新拉流时才建新会话。</summary>
+    public async Task<PullResetResponse> ResetPullAsync(Guid me, Guid callId, Guid? participantId, int? generation, CancellationToken ct)
+    {
+        if (!options.Value.SubscriptionRepairEnabled) throw ApiException.Conflict("未开启订阅重建");
+        if (participantId is null || generation is null) throw ApiException.BadRequest("缺少参与者身份或订阅代号");
+        using var pullLock = await locks.AcquirePullAsync(me, ct);
+        var p = await SubscriptionAsync(me, callId, participantId, generation, ct);
+        if (p.CfPullSessionId is not { } old || p.CfSessionId is null)
+            throw ApiException.Conflict("没有可以重建的订阅连接");
+        var iceServers = await realtime.GenerateIceServersAsync(ct);
+        using var callLock = await locks.AcquireAsync(callId, ct);
+        var next = checked(p.PullGeneration + 1);
+        var now = DateTimeOffset.UtcNow;
+        var changed = await db.CallParticipants
+            .Where(x => x.Id == p.Id && x.LeftAt == null && x.PullGeneration == p.PullGeneration && x.CfPullSessionId == old)
+            .ExecuteUpdateAsync(u => u.SetProperty(x => x.CfPullSessionId, (string?)null)
+                .SetProperty(x => x.PullGeneration, next).SetProperty(x => x.PulledMids, new List<string>())
+                .SetProperty(x => x.LastSeenAt, now), ct);
+        if (changed == 0) throw await NotInCallAsync(me, callId, p.Id, ct);
+        Cleanup([new CallCleanup(old, p.PulledMids.Distinct().ToList())]);
+        return new PullResetResponse(next, iceServers);
+    }
+
     /// <summary>
     /// 订阅别人的轨道。客户端给参与者 Id + 轨道名，这里换成对方的 Cloudflare 会话：只能拉同一通通话里、还在发布的轨道。
     /// Cloudflare 返回带新轨道的 offer，浏览器回 answer 后调 renegotiate 才算完成。
     /// </summary>
-    public async Task<PullResponse> PullAsync(Guid me, Guid callId, PullRequest req, CancellationToken ct, Guid? participantId = null)
+    public async Task<PullResponse> PullAsync(Guid me, Guid callId, PullRequest req, CancellationToken ct, Guid? participantId = null, int? pullGeneration = null)
     {
         if (req.Tracks is not { Count: >= 1 and <= 32 }) throw ApiException.BadRequest("一次订阅 1–32 条轨道");
-        var p = await MyParticipantAsync(me, callId, participantId, ct);
+        using var pullLock = await locks.AcquirePullAsync(me, ct);
+        var p = await SubscriptionAsync(me, callId, participantId, pullGeneration, ct);
         var others = await db.CallParticipants.AsNoTracking().Include(x => x.Tracks)
             .Where(x => x.CallId == callId && x.LeftAt == null && x.Id != p.Id).ToListAsync(ct);
 
@@ -511,7 +551,7 @@ public sealed class CallService(
         {
             using var _ = await locks.AcquireAsync(callId, ct);
             var updated = await db.Database.ExecuteSqlInterpolatedAsync(
-                $"UPDATE call_participants SET pulled_mids = array_cat(pulled_mids, {mids}), last_seen_at = {DateTimeOffset.UtcNow} WHERE id = {p.Id} AND left_at IS NULL", ct);
+                $"UPDATE call_participants SET pulled_mids = array_cat(pulled_mids, {mids}), last_seen_at = {DateTimeOffset.UtcNow} WHERE id = {p.Id} AND left_at IS NULL AND pull_generation = {p.PullGeneration} AND cf_pull_session_id = {sessionId}", ct);
             if (updated == 0)
             {
                 Cleanup([new CallCleanup(sessionId, [.. mids])]);
@@ -522,20 +562,22 @@ public sealed class CallService(
     }
 
     /// <summary>订阅会话的 answer 交给 Cloudflare，完成一次订阅协商。</summary>
-    public async Task RenegotiateAsync(Guid me, Guid callId, SessionDescription answer, CancellationToken ct, Guid? participantId = null)
+    public async Task RenegotiateAsync(Guid me, Guid callId, SessionDescription answer, CancellationToken ct, Guid? participantId = null, int? pullGeneration = null)
     {
         ValidateSdp(answer, "answer");
-        var p = await MyParticipantAsync(me, callId, participantId, ct);
+        using var pullLock = await locks.AcquirePullAsync(me, ct);
+        var p = await SubscriptionAsync(me, callId, participantId, pullGeneration, ct);
         if (p.CfPullSessionId is not { } sessionId) throw ApiException.Conflict("还没有订阅会话");
         await CfAsync("协商", async () => { await realtime.RenegotiateAsync(sessionId, answer, ct); return true; });
         await HeartbeatAsync(me, callId, ct, p.Id);
     }
 
     /// <summary>不再接收某些轨道（对方取消发布 / 离开后）：强制关闭，不需要协商。</summary>
-    public async Task ClosePulledAsync(Guid me, Guid callId, ClosePulledRequest req, CancellationToken ct, Guid? participantId = null)
+    public async Task ClosePulledAsync(Guid me, Guid callId, ClosePulledRequest req, CancellationToken ct, Guid? participantId = null, int? pullGeneration = null)
     {
         if (req.Mids is not { Count: >= 1 and <= 64 }) return;
-        var p = await MyParticipantAsync(me, callId, participantId, ct);
+        using var pullLock = await locks.AcquirePullAsync(me, ct);
+        var p = await SubscriptionAsync(me, callId, participantId, pullGeneration, ct);
         if (p.CfPullSessionId is null) return;
         // 浏览器自己要求不再接收：这条订阅会话还在用，关闭要排在它之后的订阅变更前面（Cloudflare 要求同一会话上的变更串行），
         // 所以这里同步关——但不在通话锁里，超时也短
@@ -550,7 +592,7 @@ public sealed class CallService(
             logger.LogInformation("关闭订阅的轨道没有成功（忽略，Cloudflare 会自行回收）：{Message}", ex.Message);
         }
         var mids = req.Mids.ToArray();
-        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE call_participants SET pulled_mids = ARRAY(SELECT unnest(pulled_mids) EXCEPT SELECT unnest({mids})) WHERE id = {p.Id}", ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE call_participants SET pulled_mids = ARRAY(SELECT unnest(pulled_mids) EXCEPT SELECT unnest({mids})) WHERE id = {p.Id} AND pull_generation = {p.PullGeneration} AND cf_pull_session_id = {p.CfPullSessionId}", ct);
     }
 
     public async Task SetStateAsync(Guid me, Guid callId, ParticipantStateRequest req, CancellationToken ct, Guid? participantId = null)

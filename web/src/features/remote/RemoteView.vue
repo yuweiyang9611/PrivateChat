@@ -15,6 +15,7 @@ import {
   type MonitorInfo, type QualityPreset, type VideoSettings,
 } from './protocol'
 import { loadSavedLine, saveLine } from './savedLine'
+import type { FastLineSuggestionReason } from './fastLineAdvisor'
 import { formatKbps } from './format'
 import { useRemoteInput } from './useRemoteInput'
 import { useRemoteCursor } from './useRemoteCursor'
@@ -57,18 +58,31 @@ const features = ref(0)
 const SOUND_KEY = 'remote.sound'
 const sound = ref(loadSound())
 const audioState = ref<AudioState>('off')
+const session = computed(() => remote.sessions[props.id])
+const targetDeviceId = computed(() => session.value?.targetDeviceId ?? null)
+const state = computed(() => session.value?.state)
+const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
+
 /**
  * 画面和声音走哪条线路：快速（经 Cloudflare Realtime，不绕回家里的服务器）还是标准（经服务器中继）。
- * 记在这台设备上，默认快速。两条线路之间不自动换：快速线路出了问题只提示（lineProblem），要不要切到标准线路由用户决定。
+ * 按目标电脑（deviceId）记在这台设备上，默认快速。两条线路之间不自动换：快速线路出了问题只提示（lineProblem / lineSuggestion），
+ * 要不要切到标准线路由用户决定。
  */
-const fast = ref(loadFast())
+const fast = ref(loadFast(targetDeviceId.value))
 /**
- * 这次从标准线路开始，只是因为这个浏览器上次选了它（存法不变：整个浏览器一个值）。用户常常忘了以前切过，以为快速线路坏了，
+ * 这次从标准线路开始，只是因为上次在这台电脑上选了它（或旧全局兜底）。用户常常忘了以前切过，以为快速线路坏了，
  * 所以在线路按钮旁边说一句；在这个页面上自己选过一次就不再说
  */
 const lineFromLastTime = ref(!fast.value)
+let userChoseLine = false
+let userChoicePersisted = true
+let loadedLineForDevice: string | null = targetDeviceId.value
 const line = ref<LineState>('relay')
 const lineProblem = ref<LineProblem | null>(null)
+/** 快速线路持续实际高丢包或卡顿时给出的一次性切线建议；null = 不显示 */
+const lineSuggestion = ref<FastLineSuggestionReason | null>(null)
+/** 本次会话里已展示过一次建议：忽略、切线或恢复后不再重复弹出 */
+let lineSuggestionShown = false
 /** 对方电脑在中继上已经静了几秒（RemoteClient 的 quiet 事件，≥ 5 才有）；0 = 没静 */
 const peerQuiet = ref(0)
 /** 已经排上去播放的声音（采样点数、最近的峰值）：端到端测试靠它确认真的解出了声音 */
@@ -77,10 +91,6 @@ const fullscreen = ref(false)
 const now = ref(Date.now())
 let client: RemoteClient | null = null
 let tick: number | undefined
-
-const session = computed(() => remote.sessions[props.id])
-const state = computed(() => session.value?.state)
-const secureDesktop = computed(() => blocked.value?.code === StatusCode.SecureDesktop)
 
 let endingOnLeave = false
 const { telemetryFor, reportTelemetry, finishSession } = useViewerTelemetry({
@@ -159,6 +169,16 @@ const canFast = computed(() => (features.value & Features.Realtime) !== 0 && rea
 const showQuiet = computed(() => peerQuiet.value > 0 && state.value === 'Active' && !replaced.value && !unsupported.value
   && !secureDesktop.value && !blocked.value && link.value === 'streaming')
 /**
+ * 快速线路持续实际高丢包或卡顿时克制展示一次的切线建议：不挡画面操作，也不干扰失败重试、权限暂停、截屏失败或断线重连。
+ */
+const showLineSuggestion = computed(() => lineSuggestion.value !== null && state.value === 'Active' && !replaced.value && !unsupported.value
+  && !secureDesktop.value && !blocked.value && !pausedDesktop.value && link.value === 'streaming' && !!video.value
+  && line.value === 'realtime' && canFast.value && fast.value)
+const lineSuggestionText = computed(() => (
+  lineSuggestion.value === 'loss' ? t('remote.viewer.lineSuggestLoss')
+    : lineSuggestion.value === 'stutter' ? t('remote.viewer.lineSuggestStutter') : ''
+))
+/**
  * 告诉用户画面糊是因为网络：自动画质因为网速降了分辨率，或者码率被压到了档位上限的四成以下而且不到 2 Mbps
  * （上限高的档位，5 Mbps 也够看清楚了，不算慢）
  */
@@ -232,8 +252,20 @@ function loadVideo(): { current: VideoSettings; custom: VideoSettings } {
   }
 }
 
-function loadFast(): boolean {
-  return loadSavedLine() !== 'relay'
+function loadFast(deviceId: string | null): boolean {
+  return loadSavedLine(deviceId) !== 'relay'
+}
+
+function syncSavedLine(force = false): void {
+  const deviceId = targetDeviceId.value
+  if (!deviceId) return
+  if (!force && (userChoseLine || loadedLineForDevice === deviceId)) return
+  if (force && userChoseLine && !userChoicePersisted) return
+  const next = loadFast(deviceId)
+  const changed = next !== fast.value
+  fast.value = next
+  loadedLineForDevice = deviceId
+  if (!userChoseLine || changed) lineFromLastTime.value = !next
 }
 
 function loadSound(): boolean {
@@ -291,6 +323,13 @@ watch(() => props.id, (id, old) => {
   audioState.value = 'off'
   line.value = 'relay'
   lineProblem.value = null
+  lineSuggestion.value = null
+  lineSuggestionShown = false
+  userChoseLine = false
+  userChoicePersisted = true
+  loadedLineForDevice = targetDeviceId.value
+  fast.value = loadFast(targetDeviceId.value)
+  lineFromLastTime.value = !fast.value
   peerQuiet.value = 0
   monitors.value = []
   stats.value = null
@@ -300,6 +339,10 @@ watch(() => props.id, (id, old) => {
   textOpen.value = false
   customOpen.value = false
   void remote.get(id).catch(() => (notFound.value = true))
+})
+
+watch(targetDeviceId, () => {
+  syncSavedLine()
 })
 
 watch([state, canvas], async ([s]) => {
@@ -316,10 +359,12 @@ watch([state, canvas], async ([s]) => {
 
 function startClient(): void {
   if (!canvas.value) return
+  syncSavedLine()
   audioState.value = 'off'
   audioInfo.value = { scheduled: 0, peak: 0 }
   line.value = 'relay'
   lineProblem.value = null
+  lineSuggestion.value = null
   peerQuiet.value = 0
   input.resetDesktop()
   remoteCursor.reset()
@@ -401,6 +446,16 @@ function startClient(): void {
     quiet: (seconds) => {
       if (client === c) peerQuiet.value = seconds
     },
+    lineSuggestion: (reason) => {
+      if (client !== c) return
+      if (!reason) {
+        lineSuggestion.value = null
+        return
+      }
+      if (lineSuggestionShown) return
+      lineSuggestionShown = true
+      lineSuggestion.value = reason
+    },
   }, data)
   client = c
   // 画质按这台设备上记着的来：先交给它记着，对方连上来就发（老版本的程序按最接近的那一档）
@@ -416,6 +471,7 @@ function stopClient(): void {
   if (!client) return
   client.close()
   client = null
+  lineSuggestion.value = null
   peerQuiet.value = 0
   input.clearPendingInput()
   remoteCursor.reset()
@@ -425,6 +481,7 @@ function stopClient(): void {
 function takeOver(): void {
   replaced.value = false
   link.value = 'connecting'
+  syncSavedLine(true)
   if (state.value === 'Active' && !client) startClient()
 }
 
@@ -531,14 +588,31 @@ function closeCustom(): void {
   stage.value?.focus()
 }
 
-/** source：在菜单里选的（menu），还是在"没接上 / 暂停"的提示上点的"用标准线路"（overlay）——遥测分开记 */
+/** source：在菜单里选的（menu），还是在"没接上 / 暂停 / 卡顿建议"的提示上点的"用标准线路"（overlay）——遥测分开记 */
 function setFast(value: boolean, source: 'menu' | 'overlay' = 'menu'): void {
+  // 快速线路不可用时（旧被控端、浏览器不支持 WebRTC、或服务端关闭快速线路）不得把用户偏好误覆盖成标准线路
+  const fastAvailable = canFast.value || line.value !== 'relay'
+  const serverOff = lineProblem.value?.kind?.code === 'serverOff'
+  if (!fastAvailable) return
   if (value !== fast.value) telemetryFor(props.id).lineChosen(value, source)
   fast.value = value
   lineFromLastTime.value = false
-  // 无痕窗口等存不了也没关系：这次会话里照样生效
-  saveLine(value ? 'realtime' : 'relay')
+  lineSuggestion.value = null
+  userChoseLine = true
+  // 无痕窗口等存不了也没关系：这次会话里照样生效；服务端未开启快速线路时只切本次会话，不覆盖偏好
+  if (value || !serverOff) {
+    userChoicePersisted = saveLine(targetDeviceId.value, value ? 'realtime' : 'relay')
+  } else {
+    userChoicePersisted = false
+  }
   client?.setTransport(value)
+  stage.value?.focus()
+}
+
+function dismissLineSuggestion(): void {
+  lineSuggestionShown = true
+  lineSuggestion.value = null
+  client?.dismissLineSuggestion?.()
   stage.value?.focus()
 }
 
@@ -840,6 +914,17 @@ function onFullscreenChange(): void {
       >
         <div class="max-w-xl rounded px-3 py-1.5 text-center text-sm" style="background: rgba(92, 69, 20, 0.92); color: #ffe2a8">
           {{ t('remote.viewer.peerQuiet', { n: peerQuiet }) }}
+        </div>
+      </div>
+      <!-- 快速线路持续实际高丢包或卡顿时克制提示一次：不自动换线、不挡操作，可手动切到标准线路或忽略，恢复后消失 -->
+      <div
+        v-if="showLineSuggestion" class="pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center px-3"
+        role="status" :data-reason="lineSuggestion" data-testid="remote-line-suggest"
+      >
+        <div class="pointer-events-auto flex max-w-2xl flex-wrap items-center justify-center gap-2 rounded px-3 py-1.5 text-sm shadow" style="background: rgba(92, 69, 20, 0.94); color: #ffe2a8">
+          <span data-testid="remote-line-suggest-text">{{ lineSuggestionText }}</span>
+          <el-button round size="small" type="primary" data-testid="remote-line-suggest-standard" @click="setFast(false, 'overlay')">{{ t('remote.viewer.lineUseStandard') }}</el-button>
+          <el-button round size="small" text style="color: #ffe2a8" data-testid="remote-line-suggest-dismiss" @click="dismissLineSuggestion">{{ t('remote.viewer.lineSuggestDismiss') }}</el-button>
         </div>
       </div>
     </div>

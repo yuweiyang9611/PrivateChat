@@ -86,21 +86,25 @@ public sealed class CallsController(CallService calls) : ControllerBase
 
     /// <summary>订阅他人轨道：返回 Cloudflare 的 offer，浏览器回 answer 后调 renegotiate。</summary>
     [HttpPost("{id:guid}/pull")]
-    public async Task<ActionResult<PullResponse>> Pull(Guid id, [FromBody] PullRequest req, [FromQuery] Guid? participantId, CancellationToken ct)
-        => await calls.PullAsync(User.UserId(), id, req, ct, participantId);
+    public async Task<ActionResult<PullResponse>> Pull(Guid id, [FromBody] PullRequest req, [FromQuery] Guid? participantId, [FromQuery] int? pullGeneration, CancellationToken ct)
+        => await calls.PullAsync(User.UserId(), id, req, ct, participantId, pullGeneration);
+
+    [HttpPost("{id:guid}/pull/reset")]
+    public async Task<ActionResult<PullResetResponse>> ResetPull(Guid id, [FromQuery] Guid? participantId, [FromQuery] int? pullGeneration, CancellationToken ct)
+        => await calls.ResetPullAsync(User.UserId(), id, participantId, pullGeneration, ct);
 
     [HttpPost("{id:guid}/renegotiate")]
-    public async Task<IActionResult> Renegotiate(Guid id, [FromBody] RenegotiateApiRequest req, [FromQuery] Guid? participantId, CancellationToken ct)
+    public async Task<IActionResult> Renegotiate(Guid id, [FromBody] RenegotiateApiRequest req, [FromQuery] Guid? participantId, [FromQuery] int? pullGeneration, CancellationToken ct)
     {
-        await calls.RenegotiateAsync(User.UserId(), id, req.Answer, ct, participantId);
+        await calls.RenegotiateAsync(User.UserId(), id, req.Answer, ct, participantId, pullGeneration);
         return NoContent();
     }
 
     /// <summary>不再接收某些轨道（按订阅会话里的 mid）。</summary>
     [HttpPost("{id:guid}/pull/close")]
-    public async Task<IActionResult> ClosePulled(Guid id, [FromBody] ClosePulledRequest req, [FromQuery] Guid? participantId, CancellationToken ct)
+    public async Task<IActionResult> ClosePulled(Guid id, [FromBody] ClosePulledRequest req, [FromQuery] Guid? participantId, [FromQuery] int? pullGeneration, CancellationToken ct)
     {
-        await calls.ClosePulledAsync(User.UserId(), id, req, ct, participantId);
+        await calls.ClosePulledAsync(User.UserId(), id, req, ct, participantId, pullGeneration);
         return NoContent();
     }
 

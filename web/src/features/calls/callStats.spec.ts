@@ -37,6 +37,39 @@ it('重建后首帧以实际解码为准，只收到视频包不算，摄像头�
   expect(c.sample(input(3000, { session: 'new', sub: video('2', 1), remoteCamOn: false })).videoDecoded).toBe(true)
 })
 
+it('屏幕持续丢包才建议降档，静止、换代和短时波动不会误报，持续异常时限频', () => {
+  const c = createCallStats()
+  const sample = (n: number, gen: number, active = true) => c.sample(input(n * 2000, {
+    subGeneration: gen,
+    sub: report({ id: 'share', type: 'inbound-rtp', kind: 'video', mid: '2',
+      packetsReceived: active ? n * 90 : 0, packetsLost: n * 10, freezeCount: n }),
+  })).screenStruggling
+  for (let n = 0; n <= 9; n++) expect(sample(n, 0, false)).toBeUndefined()
+  for (let n = 10; n <= 14; n++) expect(sample(n, 1)).toBeUndefined()
+  for (let n = 15; n <= 22; n++) expect(sample(n, 2)).toBeUndefined()
+  expect(sample(23, 2)).toBe('2')
+  expect(sample(24, 2)).toBeUndefined()
+})
+
+it('新订阅同名计数器不能串代；发布包判断和收到声音后的重建间隔仍连续', () => {
+  const c = createCallStats()
+  function tick(at: number, gen: number, n: number) {
+    return c.sample(input(at, {
+      subGeneration: gen, sub: report(voiceIn({ packetsReceived: n })),
+      pub: report({ id: 'out', type: 'outbound-rtp', mid: '0', kind: 'audio', packetsSent: at / 10 }),
+    }))
+  }
+  tick(0, 0, 10)
+  tick(1000, 0, 20)
+  expect(c.packetSnapshot(1100)).toEqual({ sent: true, received: true, ageMs: 100 })
+  c.beginRebuild(1200, true)
+  expect(tick(2000, 1, 0).voicePackets).toBe(false)
+  expect(c.packetSnapshot(2000)).toMatchObject({ sent: true, received: null })
+  expect(tick(3000, 1, 5).voicePackets).toBe(true)
+  expect(c.report().audio?.rebuildGapMs).toBe(1800)
+  expect(c.packetSnapshot(20000)).toBeUndefined()
+})
+
 describe('收到的声音', () => {
   it('丢包‰、丢包补偿‰（不含静音补偿）、抖动缓冲按两次采样之间的增量算', () => {
     const c = createCallStats()
@@ -234,6 +267,21 @@ describe('线路', () => {
     { id: 'L1', type: 'local-candidate', candidateType: localType, protocol: 'udp', address: '198.51.100.7', port: 50000, url: 'turn:turn.example:3478', ...extra },
     { id: 'R1', type: 'remote-candidate', candidateType: 'host', address: '203.0.113.9', port: 3478 },
   ]
+
+  it('按实际观测窗口记录路径，不把缺测、冻结或切换间隔归到任一条路径', () => {
+    const c = createCallStats()
+    const sub = report(...candidates('relay', { relayProtocol: 'tcp' }))
+    c.sample(input(0, { sub }))
+    c.sample(input(2000, { sub }))
+    c.sample(input(4000))
+    c.sample(input(6000, { sub }))
+    c.sample(input(7000, { sub }))
+    c.sample(input(40000, { sub: report(...candidates('srflx')) }))
+    c.sample(input(42000, { sub: report(...candidates('srflx')) }))
+    expect(c.report().path?.segments?.map(s => [s.sub?.localType, s.seconds])).toEqual([
+      ['relay', 2], ['relay', 1], ['srflx', 2],
+    ])
+  })
 
   it('只取选中的本地候选的类型和协议，不带地址；往返取两条里大的', () => {
     const c = createCallStats()

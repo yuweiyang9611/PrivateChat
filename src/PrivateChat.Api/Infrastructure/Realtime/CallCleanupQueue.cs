@@ -42,6 +42,7 @@ public sealed class CallCleanupWorker(CallCleanupQueue queue, IServiceScopeFacto
     public static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
     private const int Concurrency = 4;
     private static readonly TimeSpan SlowThreshold = TimeSpan.FromSeconds(2);
+    private long _attempts, _successes, _timeouts;
 
     protected override Task ExecuteAsync(CancellationToken ct)
         => Task.WhenAll(Enumerable.Range(0, Concurrency).Select(_ => ConsumeAsync(ct)));
@@ -74,13 +75,16 @@ public sealed class CallCleanupWorker(CallCleanupQueue queue, IServiceScopeFacto
         timeout.CancelAfter(CloseTimeout);
         var watch = Stopwatch.StartNew();
         string outcome;
+        bool timedOut = false;
         try
         {
             var res = await realtime.CloseTracksAsync(item.SessionId, item.Mids, null, timeout.Token);
-            outcome = res.ErrorCode is null ? "ok" : $"error {res.ErrorCode}";
+            var error = res.ErrorCode ?? res.Tracks?.FirstOrDefault(t => t.ErrorCode is not null)?.ErrorCode;
+            outcome = error is null ? "ok" : $"error {error}";
         }
         catch (OperationCanceledException) when (!stopping.IsCancellationRequested)
         {
+            timedOut = true;
             outcome = $"timeout after {CloseTimeout.TotalSeconds:0}s";
         }
         catch (Exception ex) when (ex is CloudflareRealtimeException or HttpRequestException)
@@ -88,7 +92,13 @@ public sealed class CallCleanupWorker(CallCleanupQueue queue, IServiceScopeFacto
             outcome = ex.Message;
         }
         watch.Stop();
-        // 用 Information：这是 Cloudflare 侧的偶发慢，不是我们的错误；记下来用于弄清它什么时候会卡
+        // 以前只有慢请求和失败日志，缺少成功的分母。只输出进程内累计批次数，不记录用户或轨道内容。
+        var total = Interlocked.Increment(ref _attempts);
+        if (outcome == "ok") Interlocked.Increment(ref _successes);
+        if (timedOut) Interlocked.Increment(ref _timeouts);
+        if (total % 20 == 0 || outcome != "ok")
+            logger.LogInformation("通话轨道清理累计 {Total} 批，成功 {Success}，超时 {Timeout}",
+                total, Interlocked.Read(ref _successes), Interlocked.Read(ref _timeouts));
         if (watch.Elapsed >= SlowThreshold || outcome != "ok")
             logger.LogInformation("关闭 Cloudflare 轨道 {Session} {Count} 条：{Outcome}，用时 {Elapsed} ms",
                 item.SessionId, item.Mids.Count, outcome, watch.ElapsedMilliseconds);

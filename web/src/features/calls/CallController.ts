@@ -1,6 +1,6 @@
 import type { Ref } from 'vue'
 import { callsApi, isReplaced, type CallDto, type ParticipantDto } from './api'
-import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type PublishItem, type RemoteTrackRef, type TrackKind } from './rtc/RealtimeSession'
+import { RealtimeSession, SignalingError, type IceServerConfig, type MediaState, type PublishItem, type RemoteTrackRef, type SubscriberRepairOutcome, type TrackKind } from './rtc/RealtimeSession'
 import { getCamera, getMicrophone, getScreenShare, mediaFailure, placeholderVideo, setScreenFrameRate, stopTrack, type Facing, type PlaceholderVideo } from './rtc/media'
 import { saveScreenQuality, SCREEN_PROFILES, type ScreenQuality } from './rtc/screenQuality'
 import { startRingtone, stopRingtone } from './ringtone'
@@ -138,6 +138,19 @@ export function createCallController(host: CallControllerHost) {
   let firstReported = false
   let firstPublished = false
   let lastUploadAt = 0
+  /** 正在进行订阅侧单独重建（遥测里那一条还没结束） */
+  let repairOpen = false
+
+  /** 订阅侧单独重建的遥测收尾：只收一次，出错不影响通话 */
+  function endRepair(outcome: SubscriberRepairOutcome): void {
+    if (!repairOpen) return
+    repairOpen = false
+    try {
+      telemetry.endSubscriptionRepair(outcome)
+    } catch {
+      // ignore
+    }
+  }
 
   /** 遥测上报：连同步抛错也吞掉，不能让它影响通话 */
   function uploadTelemetry(callId: string, participantId: string, keepalive = false): void {
@@ -255,7 +268,7 @@ export function createCallController(host: CallControllerHost) {
       restartRounds = 0
       if (ringing) startRingtone('outgoing')
       void acquireWakeLock()
-      startSession(callId, joined.participantId, joined.iceServers)
+      startSession(callId, joined.participantId, joined.iceServers, joined.pullGeneration)
       startHeartbeat(callId, joined.participantId)
       scheduleStats()
       const publishStart = Date.now()
@@ -291,6 +304,8 @@ export function createCallController(host: CallControllerHost) {
     const cur = current.value
     // close() 会结算仍在进行的断开片段，先记入统计再生成离开报告。
     closeSession()
+    // 订阅侧重建当中挂断 / 被顶掉 / 通话结束：关掉的会话不再回调，在这里收尾
+    endRepair('cancelled')
     if (cur) {
       logCall(`通话收场${noticeKey ? `：${noticeKey}` : ''}`)
       telemetry.abortPending()
@@ -332,7 +347,7 @@ export function createCallController(host: CallControllerHost) {
 
   // ---------------------------------------------------------------- 媒体连接
 
-  function startSession(callId: string, participantId: string, iceServers: IceServerConfig[]): void {
+  function startSession(callId: string, participantId: string, iceServers: IceServerConfig[], pullGeneration?: number | null): void {
     sessionLost = false
     session = new RealtimeSession(iceServers, callsApi.signaling(callId, participantId), {
       onRemoteTrack: (r, track) => {
@@ -366,7 +381,29 @@ export function createCallController(host: CallControllerHost) {
           // 遥测出错不影响通话
         }
       },
-    })
+      // 订阅那条断了、发布那条还好：会话自己只换订阅连接，身份、发布、麦克风、心跳都不动
+      onSubscriberRepairStart: (reason, pub, sub) => {
+        if (!current.value || restarting) return
+        logCall(`订阅连接断开（${reason}），只重建订阅`)
+        repairOpen = true
+        try {
+          telemetry.beginSubscriptionRepair(reason, expectingVoice())
+          telemetry.failureState(pub, sub)
+        } catch {
+          // 遥测出错不影响通话
+        }
+        scheduleStats(STATS_DISCONNECTED_MS)
+      },
+      onSubscriberRepairEnd: (outcome) => {
+        // fallback：紧接着 onConnectionLost 走整体重连（那边照旧 telemetry.begin）
+        endRepair(outcome)
+        const cur = current.value
+        if (outcome === 'ok' && cur && !restarting) {
+          logCall('订阅连接重建完成')
+          uploadTelemetry(cur.callId, cur.participantId)
+        }
+      },
+    }, { pullGeneration })
     syncSubscriptions()
   }
 
@@ -433,7 +470,11 @@ export function createCallController(host: CallControllerHost) {
     const cur = current.value
     if (!cur || restarting) return
     restarting = true
+    // 订阅侧重建还没结束就要整体重建（后台回来、被服务器清理等）：那一次算作废
+    endRepair('cancelled')
     telemetry.begin(reason, connection, expectingVoice())
+    const failure = session?.connectionStates?.()
+    if (failure) telemetry.failureState(failure.pub, failure.sub)
     const gen = generation
     const callId = cur.callId
     const stale = (): boolean => gen !== generation || current.value !== cur
@@ -470,7 +511,7 @@ export function createCallController(host: CallControllerHost) {
         const latest = host.saveSnapshot(joined.call, true)
         cur.participantId = joined.participantId
         telemetry.joined(joinMs)
-        startSession(callId, joined.participantId, joined.iceServers)
+        startSession(callId, joined.participantId, joined.iceServers, joined.pullGeneration)
         startHeartbeat(callId, joined.participantId)
         const publishStart = Date.now()
         const ok = await publishLocal(callId)
@@ -998,6 +1039,17 @@ export function createCallController(host: CallControllerHost) {
             remoteCamOn: others.value.some((p) => p.camOn),
             remoteVoiceActive: expectingVoice(),
           })
+          telemetry.sampled()
+          // 同时多人共享时不能把接收问题归到另一位发布者。只发一次建议，绝不代替用户换档。
+          if (res.screenStruggling && document.visibilityState === 'visible' && !restarting && !repairOpen) {
+            const screens = others.value.flatMap(p => p.tracks.filter(t => t.kind === 'Screen'))
+            const only = screens.length === 1 ? screens[0] : undefined
+            if (only && s.receivingScreen?.(res.screenStruggling, only.trackName)) {
+              void import('@/realtime/connection').then(({ reportScreenReception }) => {
+                if (current.value === cur && session === s) return reportScreenReception(cur.callId, cur.participantId, only.trackName)
+              }).catch(() => undefined)
+            }
+          }
           // 重新发布和 ontrack 都可能早于首包。同一拍采到的音频包和解码帧一起上报。
           const audio = res.voicePackets && telemetry.mark('firstAudioPacketMs')
           const video = res.videoDecoded && telemetry.mark('firstVideoFrameMs')

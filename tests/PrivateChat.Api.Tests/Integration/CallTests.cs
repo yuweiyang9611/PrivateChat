@@ -37,9 +37,9 @@ public class CallTests
             => App.WithDbAsync(db => db.CallSessions.Include(c => c.Participants).ThenInclude(p => p.Tracks).AsNoTracking().FirstAsync(c => c.Id == id));
     }
 
-    private static async Task<Ctx> SetupAsync(bool realtimeConfigured = true, bool turnConfigured = true, IInterceptor? interceptor = null)
+    private static async Task<Ctx> SetupAsync(bool realtimeConfigured = true, bool turnConfigured = true, IInterceptor? interceptor = null, bool repair = false)
     {
-        var app = new ApiFactory(realtimeConfigured, turnConfigured, interceptor);
+        var app = new ApiFactory(realtimeConfigured, turnConfigured, interceptor) { SubscriptionRepairEnabled = repair };
         var admin = await app.LoginAsync("admin@example.com");
         var adminId = (await (await admin.GetAsync("/api/auth/me")).ReadAsync<Features.Auth.UserDto>()).Id;
         var bob = await app.AddUserAsync("bob", UserRole.Member);
@@ -928,6 +928,98 @@ public class CallTests
         await x.BobClient.PostJsonAsync($"/api/calls/{call.Id}/pull/close", new ClosePulledRequest([pulled.Tracks[0].Mid!]));
         var bobPull = (await x.CallAsync(call.Id)).Participants.Single(p => p.UserId == x.Bob.Id).CfPullSessionId!;
         Assert.Equal([pulled.Tracks[0].Mid!], x.App.Realtime.ClosedMids(bobPull));
+    }
+
+    [PgFact]
+    public async Task Screen_reception_hint_only_reaches_the_current_sharer_and_is_rate_limited()
+    {
+        await using var x = await SetupAsync();
+        var call = await StartAsync(x.Admin, await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id));
+        var owner = await JoinAsync(x.Admin, call.Id);
+        var viewer = await JoinAsync(x.BobClient, call.Id);
+        await using var sender = await x.App.ConnectHubAsync("admin@example.com");
+        await using var receiver = await x.App.ConnectHubAsync("bob");
+        await using var outsider = await x.App.ConnectHubAsync("carol");
+        var screen = (await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Screen))).Tracks.Single().TrackName;
+        var req = new PullRequest([new PullTrackInput(owner.ParticipantId, screen)]);
+        (await x.BobClient.PostJsonAsync($"/api/calls/{call.Id}/pull", req)).EnsureSuccessStatusCode();
+        await outsider.Connection.InvokeAsync("ReportScreenReception", call.Id, viewer.ParticipantId, screen);
+        await receiver.Connection.InvokeAsync("ReportScreenReception", call.Id, viewer.ParticipantId, screen);
+        await receiver.Connection.InvokeAsync("ReportScreenReception", call.Id, viewer.ParticipantId, screen);
+        var hint = await sender.WaitAsync<System.Text.Json.JsonElement>("ScreenReceptionPoor");
+        Assert.Equal(owner.ParticipantId, hint.GetProperty("participantId").GetGuid());
+        Assert.Equal(screen, hint.GetProperty("trackName").GetString());
+        Assert.Single(sender.All("ScreenReceptionPoor"));
+        Assert.Empty(receiver.All("ScreenReceptionPoor"));
+    }
+
+    [PgFact]
+    public async Task Disabled_repair_does_not_offer_or_accept_subscription_reset()
+    {
+        await using var x = await SetupAsync();
+        var call = await StartAsync(x.Admin, await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id));
+        var sender = await JoinAsync(x.Admin, call.Id);
+        Assert.Null(sender.PullGeneration);
+        var result = await x.Admin.PostAsync($"/api/calls/{call.Id}/pull/reset?participantId={sender.ParticipantId}&pullGeneration=0", null);
+        Assert.Equal(HttpStatusCode.Conflict, result.StatusCode);
+    }
+
+    [PgFact]
+    public async Task Pull_reset_is_atomic_preserves_publication_and_rejects_late_signaling()
+    {
+        await using var x = await SetupAsync(repair: true);
+        var conv = await ConversationAsync(x.Admin, ConversationType.Direct, x.Bob.Id);
+        var call = await StartAsync(x.Admin, conv);
+        var sender = await JoinAsync(x.Admin, call.Id);
+        var receiver = await JoinAsync(x.BobClient, call.Id);
+        Assert.Equal(0, receiver.PullGeneration);
+        var sent = await PublishAsync(x.Admin, call.Id, ("0", TrackKind.Audio));
+        var outgoing = await PublishAsync(x.BobClient, call.Id, ("0", TrackKind.Audio));
+        var wanted = new PullRequest([new PullTrackInput(sender.ParticipantId, sent.Tracks.Single().TrackName)]);
+        var answer = new RenegotiateApiRequest(Answer);
+        var url = $"/api/calls/{call.Id}/";
+        var pid = $"?participantId={receiver.ParticipantId}";
+        var old = pid + "&pullGeneration=0";
+        var fresh = pid + "&pullGeneration=1";
+        async Task<CallParticipant> ReadReceiver() => (await x.CallAsync(call.Id)).Participants.Single(p => p.Id == receiver.ParticipantId);
+        var first = await (await x.BobClient.PostJsonAsync(url + "pull" + old, wanted)).ReadAsync<PullResponse>();
+        (await x.BobClient.PostJsonAsync(url + "renegotiate" + old, answer)).EnsureSuccessStatusCode();
+        var before = await ReadReceiver();
+        Assert.NotNull(before.CfPullSessionId);
+        Assert.Equal(HttpStatusCode.BadRequest, (await x.BobClient.PostAsync(url + "pull/reset" + pid, null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Gone, (await x.Admin.PostAsync(url + "pull/reset" + old, null)).StatusCode);
+
+        var resets = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => x.BobClient.PostAsync(url + "pull/reset" + old, null)));
+        Assert.Single(resets, r => r.StatusCode == HttpStatusCode.Conflict);
+        var reset = await resets.Single(r => r.IsSuccessStatusCode).ReadAsync<PullResetResponse>();
+        Assert.Equal(1, reset.PullGeneration);
+        Assert.NotEmpty(reset.IceServers);
+        var empty = await ReadReceiver();
+        Assert.Null(empty.CfPullSessionId);
+        Assert.Empty(empty.PulledMids);
+        Assert.Null(empty.LeftAt);
+        Assert.Equal(before.CfSessionId, empty.CfSessionId);
+        Assert.Equal(outgoing.Tracks.Single().TrackName,
+            (await GetAsync(x.Admin, call.Id)).Participants.Single(p => p.Id == receiver.ParticipantId).Tracks.Single().TrackName);
+        await EventuallyAsync(() => x.App.Realtime.ClosedMids(before.CfPullSessionId).Contains(first.Tracks.Single().Mid!), "清理旧代订阅");
+
+        var second = await (await x.BobClient.PostJsonAsync(url + "pull" + fresh, wanted)).ReadAsync<PullResponse>();
+        var active = await ReadReceiver();
+        Assert.NotNull(active.CfPullSessionId);
+        Assert.NotEqual(before.CfPullSessionId, active.CfPullSessionId);
+        var mids = new ClosePulledRequest([second.Tracks.Single().Mid!]);
+        foreach (var stale in new[] { old, pid, "" })
+        {
+            Assert.Equal(HttpStatusCode.Conflict, (await x.BobClient.PostJsonAsync(url + "pull" + stale, wanted)).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await x.BobClient.PostJsonAsync(url + "renegotiate" + stale, answer)).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await x.BobClient.PostJsonAsync(url + "pull/close" + stale, mids)).StatusCode);
+        }
+        Assert.Single(x.App.Realtime.CallsTo("/renegotiate"));
+        Assert.Empty(x.App.Realtime.ClosedMids(active.CfPullSessionId));
+        Assert.Equal(active.PulledMids, (await ReadReceiver()).PulledMids);
+        (await x.BobClient.PostJsonAsync(url + "renegotiate" + fresh, answer)).EnsureSuccessStatusCode();
+        (await x.BobClient.PostJsonAsync(url + "pull/close" + fresh, mids)).EnsureSuccessStatusCode();
+        Assert.Empty((await ReadReceiver()).PulledMids);
     }
 
     [PgFact]

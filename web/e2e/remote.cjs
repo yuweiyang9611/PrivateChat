@@ -567,14 +567,17 @@ async function moveOnCanvas(page, fx, fy) {
     await sleep(1500)
     const draws = await fresh.evaluate(() => window.__draws)
     const stored = await fresh.evaluate(() => localStorage.getItem('remote.transport'))
+    const perDeviceLine = (page) => page.evaluate(id => JSON.parse(localStorage.getItem('remote.transport.devices') || '{}')[id] ?? null, deviceId)
     check('没选过线路的浏览器默认走快速线路，从头只画这条线路的画面（中继上来的画面帧不画）',
-      !!freshFast && draws.fast > 0 && draws.relay === 0 && freshRelayFrames > 0 && stored === null,
+      !!freshFast && draws.fast > 0 && draws.relay === 0 && freshRelayFrames > 0 && stored === null && await perDeviceLine(fresh) === null,
       { line: await freshLine(), draws, relayFramesIgnored: freshRelayFrames, stored })
     // 回到原来的窗口（它选的也是快速线路）：按它的选择重新接上
     // 短窗口不再覆盖原窗口的长汇总，直接从接手窗口的请求核对其首帧。
     const freshReport = fresh.waitForResponse(res => res.request().method() === 'POST'
       && res.url().endsWith('/sessions/' + sessionId + '/viewer-telemetry'), { timeout: 15000 }).catch(() => null)
     await admin.locator('[data-testid=remote-take-over]').click()
+    check('原窗口只为本机保存快速线路，不改旧全局偏好', await perDeviceLine(admin) === 'realtime'
+      && (await admin.evaluate(() => localStorage.getItem('remote.transport'))) === 'relay')
     await fresh.locator('[data-testid=remote-replaced]').waitFor({ timeout: 15000 })
     const response = await freshReport
     freshViewer = await fresh.evaluate(async () => window.__viewerBody ? JSON.parse(await window.__viewerBody.text()) : null)
@@ -736,7 +739,7 @@ async function moveOnCanvas(page, fx, fy) {
     const waitingCover = await admin.locator('[data-testid=remote-line-wait]').count()
     check('快速线路接不上时点"切到标准线路"：画面回到中继，记住了这个选择，不再去接快速线路',
       !!standardNow && !!picture && (await lineNow()) === 'relay' && waitingCover === 0
-        && (await admin.evaluate(() => localStorage.getItem('remote.transport'))) === 'relay' && sentAfterFallback.includes(0) && !sentAfterFallback.includes(1),
+        && await perDeviceLine(admin) === 'relay' && sentAfterFallback.includes(0) && !sentAfterFallback.includes(1),
       { standardNow: !!standardNow, picture: !!picture, waitingCover, sentAfterFallback, line: await lineNow(), fps: await fpsNow(), stored: await admin.evaluate(() => localStorage.getItem('remote.transport')) })
     const soundAfter = await until(async () => {
       const a = await audioNow()

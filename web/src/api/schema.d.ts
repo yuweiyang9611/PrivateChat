@@ -2952,6 +2952,7 @@ export interface paths {
             parameters: {
                 query?: {
                     participantId?: string;
+                    pullGeneration?: number;
                 };
                 header?: never;
                 path: {
@@ -2986,6 +2987,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/calls/{id}/pull/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: {
+                    participantId?: string;
+                    pullGeneration?: number;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/plain": components["schemas"]["PullResetResponse"];
+                        "application/json": components["schemas"]["PullResetResponse"];
+                        "text/json": components["schemas"]["PullResetResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/calls/{id}/renegotiate": {
         parameters: {
             query?: never;
@@ -2999,6 +3042,7 @@ export interface paths {
             parameters: {
                 query?: {
                     participantId?: string;
+                    pullGeneration?: number;
                 };
                 header?: never;
                 path: {
@@ -3042,6 +3086,7 @@ export interface paths {
             parameters: {
                 query?: {
                     participantId?: string;
+                    pullGeneration?: number;
                 };
                 header?: never;
                 path: {
@@ -4174,7 +4219,12 @@ export interface components {
             /** Format: uuid */
             usedBy: null | string;
         };
+        PullResetResponse: {
+            pullGeneration: number;
+            iceServers: components["schemas"]["IceServer"][];
+        };
         JoinResponse: {
+            pullGeneration?: number | null;
             /** Format: uuid */
             participantId: string;
             iceServers: components["schemas"]["IceServer"][];

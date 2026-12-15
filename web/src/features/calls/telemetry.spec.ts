@@ -25,6 +25,26 @@ describe('原因代码', () => {
 })
 
 describe('createCallTelemetry', () => {
+  it('单侧修复区分接通和首包，回退之后不把新一轮的首包算进失败的修复', () => {
+    const c = clock()
+    const t = createCallTelemetry(c.now)
+    t.reset()
+    t.beginSubscriptionRepair('ice-disconnected', true)
+    t.failureState('connected', 'disconnected')
+    c.advance(400)
+    t.mark('subConnectedMs')
+    t.endSubscriptionRepair('ok')
+    c.advance(150)
+    expect(t.mark('firstAudioPacketMs')).toBe(true)
+    expect(t.report().events[0]).toMatchObject({ repair: 'ok', readyMs: 400, firstAudioPacketMs: 550,
+      pubState: 'connected', subState: 'disconnected', joinMs: null, publishMs: null })
+    t.beginSubscriptionRepair('ice-failed', true)
+    t.endSubscriptionRepair('fallback')
+    t.begin('ice-failed', 'subscribe')
+    t.mark('firstAudioPacketMs')
+    expect(t.report().events[1]).toMatchObject({ outcome: 'failed', repair: 'fallback', firstAudioPacketMs: null })
+    expect(t.report().events[2]?.repair).toBeUndefined()
+  })
   it('一次重建：加入后第几秒、各阶段耗时、对方媒体到达的时间', () => {
     const c = clock()
     const t = createCallTelemetry(c.now)

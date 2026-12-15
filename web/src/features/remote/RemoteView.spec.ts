@@ -1,5 +1,5 @@
 import { createApp, nextTick, ref } from 'vue'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 import { DesktopKind, DesktopReason, Features, FrameType, StatusCode, type DesktopState } from './protocol'
@@ -7,6 +7,7 @@ import type { RemoteClientEvents } from './RemoteClient'
 import { telemetryApi } from './telemetryApi'
 import { ViewerTelemetry } from './viewerTelemetry'
 import { requestedSessionRoute } from './viewerStartup'
+import { DEVICE_LINES_KEY, LEGACY_LINE_KEY, loadSavedLine, saveLine } from './savedLine'
 import RemoteView from './RemoteView.vue'
 
 let events: RemoteClientEvents
@@ -14,17 +15,25 @@ let clientTelemetry: ViewerTelemetry
 const send = vi.fn()
 const selectMonitor = vi.fn()
 const setAudio = vi.fn((on: boolean) => events.audio(on ? 'playing' : 'off'))
+const setTransport = vi.fn()
+const dismissLineSuggestion = vi.fn()
 const end = vi.fn(async () => {})
+const getSession = vi.fn(async () => {})
+const startSession = vi.fn(async () => ({ id: 'next', mode: 'Control', state: 'Active', targetDeviceId: 'target' }))
+const routerReplace = vi.fn(async () => {})
 let leave: () => void
 const devices = ref<{ id: string; online: boolean; agentMode: string; agentFeatures: string[] | null }[]>([])
+const sessions = ref<Record<string, { mode: string; state: string; targetDeviceId: string; consent?: string; endedAt?: string | null; endReason?: string | null }>>({
+  demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' },
+})
 const load = vi.fn(async () => {})
 vi.mock('@/stores/remote', () => ({ useRemoteStore: () => ({
-  sessions: { demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' } },
-  get: vi.fn(async () => {}), end, load,
+  get sessions() { return sessions.value },
+  get: getSession, start: startSession, end, load,
   get devices() { return devices.value },
 }) }))
 vi.mock('@/stores/family', () => ({ useFamilyStore: () => ({ load: vi.fn() }) }))
-vi.mock('vue-router', () => ({ useRouter: () => ({}), onBeforeRouteLeave: (guard: () => void) => { leave = guard } }))
+vi.mock('vue-router', () => ({ useRouter: () => ({ replace: routerReplace, push: vi.fn() }), onBeforeRouteLeave: (guard: () => void) => { leave = guard } }))
 vi.mock('./RemoteAudio', () => ({ audioSupported: () => true }))
 vi.mock('./RemoteClient', () => ({
   webCodecsSupported: () => true,
@@ -40,7 +49,8 @@ vi.mock('./RemoteClient', () => ({
     send = send
     setAudio = setAudio
     setVideo() {}
-    setTransport() {}
+    setTransport = setTransport
+    dismissLineSuggestion = dismissLineSuggestion
     resumeAudio() {}
     close() { this.data.stop(performance.now()) }
   },
@@ -763,11 +773,246 @@ it.each([
     byId('remote-line-standard')!.querySelector('input')!.click()
     await nextTick()
     expect(localStorage.getItem('remote.transport')).toBe('relay')
+    expect(loadSavedLine('target')).toBe('relay')
     expect(byId('remote-line-remembered')).toBeNull()
   } finally {
     app.unmount()
     root.remove()
-    localStorage.removeItem('remote.transport')
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('按目标 deviceId 独立记忆线路偏好，刷新异步加载会话与接手保持一致，不改写旧全局键', async () => {
+  vi.stubGlobal('RTCPeerConnection', class {})
+  localStorage.clear()
+  localStorage.setItem(LEGACY_LINE_KEY, 'relay')
+  saveLine('dev-fast', 'realtime')
+  saveLine('dev-std', 'relay')
+  setTransport.mockClear()
+
+  // 模拟刷新页面：挂载时 store 里还没有该会话，由 remote.get 异步带回 targetDeviceId
+  sessions.value = {}
+  getSession.mockImplementationOnce(async () => {
+    sessions.value = { refresh1: { mode: 'Control', state: 'Active', targetDeviceId: 'dev-fast' } }
+  })
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'refresh1' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  try {
+    app.mount(root)
+    await vi.waitFor(() => expect(setTransport).toHaveBeenCalledWith(true))
+    expect(byId('remote-line-remembered')).toBeNull()
+    expect(localStorage.getItem(LEGACY_LINE_KEY)).toBe('relay')
+
+    // 另一标签页把这个设备切成了标准线路，本页被顶掉后再点“在这里继续”接手：沿用该设备最新偏好
+    saveLine('dev-fast', 'relay')
+    events.ended('replaced')
+    await nextTick()
+    setTransport.mockClear()
+    byId('remote-take-over')!.click()
+    await nextTick()
+    expect(setTransport).toHaveBeenCalledWith(false)
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    await nextTick()
+    expect(byId('remote-line-remembered')).not.toBeNull()
+    // 切换 dev-fast 回快速：只更新 dev-fast，dev-std 与旧全局键不受影响
+    byId('remote-line-fast')!.querySelector('input')!.click()
+    await nextTick()
+    expect(loadSavedLine('dev-fast')).toBe('realtime')
+    expect(loadSavedLine('dev-std')).toBe('relay')
+    expect(localStorage.getItem(LEGACY_LINE_KEY)).toBe('relay')
+  } finally {
+    app.unmount()
+    root.remove()
+    sessions.value = { demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' } }
+    getSession.mockReset().mockResolvedValue(undefined)
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('快速线路不可用（旧被控端 / 无 WebRTC / 服务端未开启 serverOff）时，不得误覆盖用户偏好', async () => {
+  localStorage.clear()
+  saveLine('target', 'realtime')
+  setTransport.mockClear()
+
+  const root = document.body.appendChild(document.createElement('div'))
+  let app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  try {
+    // 1. 浏览器无 RTCPeerConnection / 对方老版本不支持 Features.Realtime：不显示切线按钮，不覆写偏好
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: 0 })
+    await nextTick()
+    expect(byId('remote-line-fast')).toBeNull()
+    expect(loadSavedLine('target')).toBe('realtime')
+    app.unmount()
+
+    // 2. 服务端关闭快速线路（serverOff）：用户点遮罩上的“切到标准线路”只切本次会话，不覆盖偏好
+    vi.stubGlobal('RTCPeerConnection', class {})
+    app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('connecting', { reason: '服务器没有开快速线路', kind: { code: 'serverOff' }, retrying: false, phase: 'stopped', attempt: 1, max: 5 })
+    await nextTick()
+    setTransport.mockClear()
+    byId('remote-line-use-standard')!.click()
+    await nextTick()
+    expect(setTransport).toHaveBeenCalledWith(false)
+    expect(loadSavedLine('target')).toBe('realtime')
+    expect(JSON.parse(localStorage.getItem(DEVICE_LINES_KEY)!)).toEqual({ target: 'realtime' })
+    leave()
+  } finally {
+    if (root.childNodes.length) app.unmount()
+    root.remove()
+    localStorage.clear()
+    end.mockClear()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('Ended 页“再试一次”（含 PIN 会话）按原 targetDeviceId 发起新会话', async () => {
+  startSession.mockClear()
+  routerReplace.mockClear()
+  const prompt = vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: '246810', action: 'confirm' } as never)
+  sessions.value = { endedPin: { mode: 'Control', state: 'Ended', targetDeviceId: 'dev-pin', consent: 'Unattended', endedAt: '2026-12-15T00:00:00Z', endReason: 'disconnected' } }
+  const root = document.body.appendChild(document.createElement('div'))
+  const app = createApp(RemoteView, { id: 'endedPin' }).use(i18n).use(ElementPlus)
+  try {
+    app.mount(root)
+    await nextTick()
+    const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-testid="remote-ended"] button'))
+    buttons[1]!.click()
+    await vi.waitFor(() => expect(startSession).toHaveBeenCalledWith('dev-pin', 'Control', '246810'))
+    expect(routerReplace).toHaveBeenCalledOnce()
+  } finally {
+    prompt.mockRestore()
+    app.unmount()
+    root.remove()
+    sessions.value = { demo: { mode: 'Control', state: 'Active', targetDeviceId: 'target' } }
+  }
+})
+
+it('快速线路持续高丢包或卡顿提示：中英文齐全、可手动切线并记住偏好、可忽略、恢复后消失且仅提示一次、不干扰暂停与失败重试', async () => {
+  vi.stubGlobal('RTCPeerConnection', class {})
+  localStorage.clear()
+  setTransport.mockClear()
+  dismissLineSuggestion.mockClear()
+  const locale = i18n.global.locale.value
+
+  const root = document.body.appendChild(document.createElement('div'))
+  let app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+  const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+  try {
+    // 场景 A：提示出现 → 权限暂停 / 失败重试时不显示 → 英文文案 → 手动点击切到标准线路接入原逻辑
+    app.mount(root)
+    await nextTick()
+    const canvas = byId('remote-canvas')!
+    Object.defineProperty(canvas, 'getContext', { value: () => ({ clearRect: vi.fn() }) })
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('realtime')
+    events.lineSuggestion('loss')
+    await nextTick()
+    expect(byId('remote-line-suggest')?.dataset.reason).toBe('loss')
+    expect(byId('remote-line-suggest-text')?.textContent).toBe('快速线路持续丢包较多，可以切到标准线路试试')
+
+    // 权限暂停（安全桌面）与快速线路重连等待时，不干扰已有遮罩
+    events.status(StatusCode.SecureDesktop, '')
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    events.status(StatusCode.Ok, '')
+    await nextTick()
+    expect(byId('remote-line-suggest')).not.toBeNull()
+    events.line('connecting', { reason: '连接断开', kind: { code: 'disconnected' }, retrying: true, phase: 'waiting', attempt: 1, max: 5 })
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    expect(byId('remote-line-problem')).not.toBeNull()
+    events.line('realtime')
+    await nextTick()
+
+    // 英文文案检查
+    i18n.global.locale.value = 'en'
+    await nextTick()
+    expect(byId('remote-line-suggest-text')?.textContent).toBe('The fast connection has sustained packet loss. Try switching to the standard connection.')
+    expect(byId('remote-line-suggest-standard')?.textContent?.trim()).toBe('Use standard connection')
+    expect(byId('remote-line-suggest-dismiss')?.textContent?.trim()).toBe('Dismiss')
+    i18n.global.locale.value = 'zh-CN'
+    await nextTick()
+
+    // 点击手动按钮：切到标准线路、记住该设备偏好、记入 overlayToRelay 遥测、收起提示
+    const env = { browser: 'Edge 158', platform: 'Windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, hardwareConcurrency: 8 }
+    const beforeOverlay = clientTelemetry.snapshot(performance.now(), env, false).lines?.overlayToRelay ?? 0
+    setTransport.mockClear()
+    byId('remote-line-suggest-standard')!.click()
+    await nextTick()
+    expect(setTransport).toHaveBeenCalledWith(false)
+    expect(loadSavedLine('target')).toBe('relay')
+    expect(byId('remote-line-suggest')).toBeNull()
+    expect(clientTelemetry.snapshot(performance.now(), env, false).lines?.overlayToRelay).toBe(beforeOverlay + 1)
+    leave()
+    app.unmount()
+
+    // 场景 B：stutter 提示 → 恢复后消失 → 同一会话再次触发（含接手后）不再弹出
+    localStorage.clear()
+    app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('realtime')
+    events.lineSuggestion('stutter')
+    await nextTick()
+    expect(byId('remote-line-suggest-text')?.textContent).toBe('快速线路持续卡顿，可以切到标准线路试试')
+    i18n.global.locale.value = 'en'
+    await nextTick()
+    expect(byId('remote-line-suggest-text')?.textContent).toBe('The fast connection keeps stuttering. Try switching to the standard connection.')
+    i18n.global.locale.value = 'zh-CN'
+    await nextTick()
+
+    // 恢复后消失
+    events.lineSuggestion(null)
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    // 同一会话（包括被顶掉再接手后）不再弹出第二次
+    events.lineSuggestion('loss')
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    events.ended('replaced')
+    await nextTick()
+    byId('remote-take-over')!.click()
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('realtime')
+    events.lineSuggestion('loss')
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    app.unmount()
+
+    // 场景 C：点击忽略立即收起并通知客户端，不再弹出
+    app = createApp(RemoteView, { id: 'demo' }).use(i18n).use(ElementPlus)
+    app.mount(root)
+    await nextTick()
+    events.config({ width: 640, height: 480, fps: 30, monitor: 0, features: Features.Realtime })
+    events.line('realtime')
+    events.lineSuggestion('loss')
+    await nextTick()
+    expect(byId('remote-line-suggest')).not.toBeNull()
+    byId('remote-line-suggest-dismiss')!.click()
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    expect(dismissLineSuggestion).toHaveBeenCalledOnce()
+    events.lineSuggestion('stutter')
+    await nextTick()
+    expect(byId('remote-line-suggest')).toBeNull()
+    leave()
+  } finally {
+    i18n.global.locale.value = locale
+    if (root.childNodes.length) app.unmount()
+    root.remove()
+    localStorage.clear()
+    end.mockClear()
     vi.unstubAllGlobals()
   }
 })

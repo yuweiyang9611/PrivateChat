@@ -118,12 +118,16 @@ export const callsApi = {
   /** 一个 RealtimeSession 绑定一个参与者身份：重连换了身份就换一套信令 */
   signaling(id: string, participantId: string): Signaling {
     const q = as(id, participantId)
+    /** 订阅相关的接口带上发出那一刻的订阅代号（服务器没开订阅侧单独重建时是 null，不带） */
+    const sub = (pullGeneration?: number | null) =>
+      pullGeneration == null ? q : { params: { path: { id }, query: { participantId, pullGeneration } } }
     return {
       publish: (offer, tracks) => unwrap(api.POST('/api/calls/{id}/publish', { ...q, body: { offer, tracks } })),
       unpublish: (trackNames, offer) => unwrap(api.POST('/api/calls/{id}/unpublish', { ...q, body: { trackNames, offer: offer ?? null } })),
-      pull: (tracks) => unwrap(api.POST('/api/calls/{id}/pull', { ...q, body: { tracks } })),
-      renegotiate: async (answer) => { await unwrap(api.POST('/api/calls/{id}/renegotiate', { ...q, body: { answer } })) },
-      closePulled: async (mids) => { await unwrap(api.POST('/api/calls/{id}/pull/close', { ...q, body: { mids } })) },
+      pull: (tracks, gen) => unwrap(api.POST('/api/calls/{id}/pull', { ...sub(gen), body: { tracks } })),
+      renegotiate: async (answer, gen) => { await unwrap(api.POST('/api/calls/{id}/renegotiate', { ...sub(gen), body: { answer } })) },
+      closePulled: async (mids, gen) => { await unwrap(api.POST('/api/calls/{id}/pull/close', { ...sub(gen), body: { mids } })) },
+      resetPull: (gen) => unwrap(api.POST('/api/calls/{id}/pull/reset', sub(gen))),
     }
   },
 }

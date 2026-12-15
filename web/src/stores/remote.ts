@@ -83,7 +83,7 @@ export const useRemoteStore = defineStore('remote', () => {
   }
 
   async function start(deviceId: string, mode: RemoteSessionMode, pin?: string): Promise<RemoteSessionDto> {
-    const s = await unwrap(api.POST('/api/remote/sessions', { body: { targetDeviceId: deviceId, mode, pin: pin || null, startLine: loadSavedLine() } }))
+    const s = await unwrap(api.POST('/api/remote/sessions', { body: { targetDeviceId: deviceId, mode, pin: pin || null, startLine: loadSavedLine(deviceId) } }))
     remember(s)
     return s
   }
