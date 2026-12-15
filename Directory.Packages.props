@@ -18,6 +18,7 @@
     <PackageVersion Include="EFCore.NamingConventions" Version="10.0.1" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <!-- EF Core 先留在 10.x（net11.0 上照常运行）：Npgsql.EntityFrameworkCore.PostgreSQL 10.x 跑在 EF Core 11 上会抛
          MissingMethodException，它的 11.0 还只有 RC，EFCore.NamingConventions 也还没有 11.x。
          两者出正式版后，EF Core 三个包和它们一起升到 11。 -->
